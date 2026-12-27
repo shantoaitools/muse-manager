@@ -121,7 +121,28 @@ const RESTORE_BACKOFF_MS: [u64; 3] = [2_000, 5_000, 12_000];
 /// showing this long after first detection (the probe loop runs every 5s,
 /// so at least two sightings) before the watchdog reloads it. Switch-back
 /// detection is immediate instead: the page was already settled while away.
-const ERROR_BOUNDARY_GRACE_MS: i64 = 8_000;
+const ERROR_BOUNDARY_GRACE_MS: i64 = 4_500;
+/// How long a working / needs-auth flag may veto recovery of the exact
+/// error-boundary page. That page has no composer and no chat, so a real
+/// generation or approval prompt cannot be on it: the flag is necessarily
+/// stale (a leftover aria-busy shell, stop button, or approval helper
+/// matching dead DOM) and must not block recovery forever. The probe
+/// already clears these flags on the exact page; this is the native
+/// backstop for a stuck bot-state / older probe result.
+const ERROR_BOUNDARY_STUCK_WORKING_MS: i64 = 15_000;
+/// Same backstop for native busy flags (Transfer / Skills / Muse Network /
+/// group turn / sync): a flow still claiming the account this long after
+/// the page crashed to the error boundary cannot be making progress in a
+/// page with no composer, so recovery may proceed (still bounded).
+const ERROR_BOUNDARY_STUCK_BUSY_MS: i64 = 60_000;
+/// Consecutive watchdog probe failures (eval timeout / dead JS) on the
+/// shown account before the bounded restore sequence is started anyway:
+/// a page that cannot even answer the health probe is not healthy.
+const ERROR_BOUNDARY_PROBE_FAILURE_LIMIT: u32 = 3;
+/// A restore sequence runs bounded sleeps/evals only; one still marked
+/// in-progress after this long is wedged and must not suppress recovery
+/// for the rest of the session.
+const RESTORE_IN_PROGRESS_STALE_MS: i64 = 180_000;
 
 /// What the error-boundary watchdog/switch-back check should do with one
 /// health-probe result.
@@ -140,11 +161,20 @@ enum ErrorBoundaryDecision {
 }
 
 /// Pure decision for the exact "Something went wrong" / "Application Error"
-/// error-boundary page. Reload only when the probe classified it unhealthy
-/// with reason "error_page" (short page, heading line, no composer, no
-/// chat), nothing protected/busy is in flight, the exhausted-cooldown has
-/// passed, and either this is a switch-back (immediate) or the foreground
-/// grace period has elapsed since first sighting.
+/// error-boundary page (short page, heading line, no composer, no chat).
+/// Reload when the exhausted-cooldown has passed and either this is a
+/// switch-back (immediate) or the foreground grace period has elapsed
+/// since first sighting of this episode.
+///
+/// Protection is split in two:
+/// - Hard protection never expires: a typed draft, a sign-in/blocked page,
+///   or a page that still has a composer/chat (a real working chat that
+///   merely contains the phrase is never reloaded).
+/// - Soft protection expires: working / needs-auth / native busy flags on
+///   a page with no composer and no chat cannot describe real work in
+///   that page, so after a bounded age (measured from the episode's
+///   first sighting, which the caller keeps across Protected sightings)
+///   they stop vetoing recovery instead of blocking it forever.
 fn error_boundary_decision(
   health: &Value,
   busy: bool,
@@ -157,17 +187,46 @@ fn error_boundary_decision(
   if !flag("errorBoundary") {
     return ErrorBoundaryDecision::Ignore;
   }
-  if flag("protected") || flag("working") || flag("needsAuth") || flag("draft") || busy {
-    return ErrorBoundaryDecision::Protected;
-  }
-  if health.get("readyState").and_then(|v| v.as_str()) == Some("loading") {
-    // Still loading after a load/switch: grace restarts once it settles.
-    return ErrorBoundaryDecision::Ignore;
-  }
   let state = health.get("state").and_then(|v| v.as_str()).unwrap_or("");
   let reason = health.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-  if state != "unhealthy" || reason != "error_page" {
-    // Sign-in page or still loading: a reload cannot fix it / must not race it.
+  // Hard protection: never reload a draft, a sign-in/blocked page, or a
+  // page whose composer/chat is still alive.
+  if flag("draft")
+    || reason == "draft"
+    || reason == "blocked"
+    || reason == "sign_in"
+    || flag("hasComposer")
+    || flag("hasChat")
+  {
+    return ErrorBoundaryDecision::Protected;
+  }
+  let episode_age_ms = first_seen_ms.map(|first| now_ms - first);
+  // Soft protection with a bounded lifetime (see above).
+  let soft_protected = flag("protected") || flag("working") || flag("needsAuth");
+  if soft_protected || busy {
+    let limit = if busy {
+      ERROR_BOUNDARY_STUCK_BUSY_MS
+    } else {
+      ERROR_BOUNDARY_STUCK_WORKING_MS
+    };
+    match episode_age_ms {
+      Some(age) if age >= limit => {}
+      _ => return ErrorBoundaryDecision::Protected,
+    }
+  }
+  if health.get("readyState").and_then(|v| v.as_str()) == Some("loading") {
+    // Still loading after a load/switch: wait out the grace period with
+    // the episode clock running, so a document stuck in "loading" on the
+    // error page is reloaded instead of ignored forever.
+    match episode_age_ms {
+      Some(age) if age >= ERROR_BOUNDARY_GRACE_MS => {}
+      _ => return ErrorBoundaryDecision::Wait,
+    }
+  }
+  let reloadable = (state == "unhealthy" && reason == "error_page")
+    || (state == "protected" && (reason == "working" || reason == "needs_auth"));
+  if !reloadable {
+    // Sign-in page or some other classification a reload cannot fix.
     return ErrorBoundaryDecision::Ignore;
   }
   if exhausted_until_ms > now_ms {
@@ -176,8 +235,8 @@ fn error_boundary_decision(
   if immediate {
     return ErrorBoundaryDecision::Reload;
   }
-  match first_seen_ms {
-    Some(first) if now_ms - first >= ERROR_BOUNDARY_GRACE_MS => ErrorBoundaryDecision::Reload,
+  match episode_age_ms {
+    Some(age) if age >= ERROR_BOUNDARY_GRACE_MS => ErrorBoundaryDecision::Reload,
     _ => ErrorBoundaryDecision::Wait,
   }
 }
@@ -253,12 +312,19 @@ struct InnerState {
   /// recovered on switch-back regardless of how long they were away.
   pending_error_page_checks: HashSet<String>,
   restore_in_progress: HashSet<String>,
+  /// When each in-progress restore sequence started, so a wedged sequence
+  /// can be recognised as stale and stopped from suppressing recovery.
+  restore_started_ms: HashMap<String, i64>,
   restore_cooldown_until_ms: HashMap<String, i64>,
-  /// Foreground watchdog: when the error-boundary page was first seen on
-  /// the shown account, and until when a just-exhausted recovery sequence
-  /// suppresses another one (same cooldown as restore checks).
+  /// Foreground watchdog episode state: when the error-boundary page was
+  /// first seen on the shown account (kept across Protected/Cooldown
+  /// sightings so stuck soft-protection flags age out), until when a
+  /// just-exhausted recovery sequence suppresses another one (same
+  /// cooldown as restore checks), and how many consecutive watchdog
+  /// probes went unanswered.
   error_boundary_first_seen_ms: HashMap<String, i64>,
   error_boundary_exhausted_until_ms: HashMap<String, i64>,
+  error_boundary_probe_failures: HashMap<String, u32>,
   account_errors: HashMap<String, String>,
   account_bot_states: HashMap<String, String>,
   account_auto_approve_counts: HashMap<String, u32>,
@@ -478,9 +544,11 @@ impl AppManager {
         pending_restore_checks: HashSet::new(),
         pending_error_page_checks: HashSet::new(),
         restore_in_progress: HashSet::new(),
+        restore_started_ms: HashMap::new(),
         restore_cooldown_until_ms: HashMap::new(),
         error_boundary_first_seen_ms: HashMap::new(),
         error_boundary_exhausted_until_ms: HashMap::new(),
+        error_boundary_probe_failures: HashMap::new(),
         account_errors: HashMap::new(),
         account_bot_states: HashMap::new(),
         account_auto_approve_counts: HashMap::new(),
@@ -885,9 +953,12 @@ impl AppManager {
             .background_since_ms
             .map(|since| layout_now_ms - since)
             .unwrap_or(0);
-          if entry.ready && background_ms >= RESTORE_IDLE_THRESHOLD_MS {
+          // No entry.ready gate: a view whose PageLoad Finished never
+          // fired must still be health-checked on return (the checks
+          // themselves wait out loading pages).
+          if background_ms >= RESTORE_IDLE_THRESHOLD_MS {
             st.pending_restore_checks.insert(acc_id.clone());
-          } else if entry.ready {
+          } else {
             // Short absence: no full restore check, but the exact
             // error-boundary page is still recovered on switch-back.
             st.pending_error_page_checks.insert(acc_id.clone());
@@ -1064,6 +1135,41 @@ impl AppManager {
     false
   }
 
+  /// True while a restore sequence for the account is genuinely running.
+  /// A sequence still marked in-progress past the stale bound is wedged
+  /// (its task died or an await never resolved): clear the flag so it
+  /// cannot suppress error-page recovery for the rest of the session.
+  fn restore_running_locked(st: &mut InnerState, account_id: &str) -> bool {
+    if !st.restore_in_progress.contains(account_id) {
+      return false;
+    }
+    let started = st.restore_started_ms.get(account_id).copied().unwrap_or(0);
+    if started > 0 && now_ms() - started < RESTORE_IN_PROGRESS_STALE_MS {
+      return true;
+    }
+    st.restore_in_progress.remove(account_id);
+    st.restore_started_ms.remove(account_id);
+    false
+  }
+
+  /// Whether native busy flags veto a restore reload right now. For an
+  /// error-boundary episode older than the stuck-busy bound they no
+  /// longer do: the watchdog decision already aged them out, and the
+  /// restore sequence must not re-veto the recovery it was started for.
+  fn busy_vetoes_restore_locked(st: &InnerState, account_id: &str, error_boundary: bool) -> bool {
+    if !Self::account_busy_locked(st, account_id) {
+      return false;
+    }
+    if error_boundary {
+      if let Some(first) = st.error_boundary_first_seen_ms.get(account_id) {
+        if now_ms() - first >= ERROR_BOUNDARY_STUCK_BUSY_MS {
+          return false;
+        }
+      }
+    }
+    true
+  }
+
   fn spawn_restore_check(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1105,17 +1211,17 @@ impl AppManager {
   ) {
     let label = {
       let mut st = self.inner.lock().await;
-      if Self::account_busy_locked(&st, account_id) {
-        // Busy sightings reset the grace clock: recovery after the busy
-        // flow ends must earn a fresh grace period, not fire at once.
-        st.error_boundary_first_seen_ms.remove(account_id);
+      if Self::restore_running_locked(&mut st, account_id) {
         return;
       }
-      if st.restore_in_progress.contains(account_id) {
-        return;
-      }
+      // Note: no entry.ready gate. `ready` is only set by a PageLoad
+      // Finished event, so a view whose load never finished (or crashed
+      // before it) would otherwise be invisible to the watchdog forever;
+      // the probe + grace period judge loading pages themselves. Busy
+      // accounts are probed too (read-only): the decision ages stuck
+      // busy flags out instead of the episode clock being reset here.
       match st.warm_pool.get(account_id) {
-        Some(entry) if entry.ready && entry.is_foreground => entry.webview_label.clone(),
+        Some(entry) if entry.is_foreground => entry.webview_label.clone(),
         _ => return,
       }
     };
@@ -1125,15 +1231,43 @@ impl AppManager {
     let Some(wv) = app.get_webview(&label) else {
       return;
     };
-    let Some(health) =
-      Self::eval_json_timeout(&wv, muse_scripts::RESTORE_HEALTH_PROBE_JS, 3_000).await
-    else {
+    let health =
+      Self::eval_json_timeout(&wv, muse_scripts::RESTORE_HEALTH_PROBE_JS, 3_000).await;
+    let Some(health) = health else {
+      // The page did not answer the probe at all. A few consecutive
+      // failures on the shown account mean dead JS / a hung renderer,
+      // not a healthy page: start the bounded restore sequence (which
+      // re-probes and only reloads if it stays unresponsive/unhealthy).
+      let escalate = {
+        let mut st = self.inner.lock().await;
+        if Self::restore_running_locked(&mut st, account_id)
+          || Self::account_busy_locked(&st, account_id)
+        {
+          false
+        } else {
+          let failures = st
+            .error_boundary_probe_failures
+            .entry(account_id.to_string())
+            .or_insert(0);
+          *failures += 1;
+          if *failures >= ERROR_BOUNDARY_PROBE_FAILURE_LIMIT {
+            *failures = 0;
+            true
+          } else {
+            false
+          }
+        }
+      };
+      if escalate && self.restore_target_still_foreground(account_id).await {
+        self.spawn_restore_check(app, account_id, false, true);
+      }
       return;
     };
     let now = now_ms();
     let decision = {
       let mut st = self.inner.lock().await;
-      if st.restore_in_progress.contains(account_id) {
+      st.error_boundary_probe_failures.remove(account_id);
+      if Self::restore_running_locked(&mut st, account_id) {
         return;
       }
       let busy = Self::account_busy_locked(&st, account_id);
@@ -1146,17 +1280,23 @@ impl AppManager {
       let decision =
         error_boundary_decision(&health, busy, first_seen, exhausted_until, now, immediate);
       match decision {
-        ErrorBoundaryDecision::Wait => {
+        ErrorBoundaryDecision::Wait
+        | ErrorBoundaryDecision::Protected
+        | ErrorBoundaryDecision::Cooldown
+        | ErrorBoundaryDecision::Reload => {
+          // Keep the episode clock running across protected/cooldown
+          // sightings: stuck soft-protection flags age out against it,
+          // a page still on the error boundary when a cooldown ends is
+          // reloaded promptly instead of earning a fresh grace, and the
+          // restore sequence can tell an expired stuck-busy episode from
+          // a fresh busy flow. It clears on recovery below.
           st.error_boundary_first_seen_ms
             .entry(account_id.to_string())
             .or_insert(now);
         }
-        ErrorBoundaryDecision::Ignore
-        | ErrorBoundaryDecision::Protected
-        | ErrorBoundaryDecision::Cooldown
-        | ErrorBoundaryDecision::Reload => {
-          // Healthy/protected/cooldown sightings reset the grace clock, so
-          // a later episode always earns a fresh grace period.
+        ErrorBoundaryDecision::Ignore => {
+          // Healthy/other-page sightings end the episode, so a later one
+          // always earns a fresh grace period.
           st.error_boundary_first_seen_ms.remove(account_id);
         }
       }
@@ -1195,12 +1335,13 @@ impl AppManager {
     cold_start: bool,
     error_boundary: bool,
   ) {
+    let mut restore_started_at_ms = 0i64;
     let previous_error = {
       let mut st = self.inner.lock().await;
-      if st.restore_in_progress.contains(&account_id) {
+      if Self::restore_running_locked(&mut st, &account_id) {
         return;
       }
-      if Self::account_busy_locked(&st, &account_id) {
+      if Self::busy_vetoes_restore_locked(&st, &account_id, error_boundary) {
         // Transfer / Skills / Network / group work owns the page right now.
         return;
       }
@@ -1228,6 +1369,9 @@ impl AppManager {
         return;
       }
       st.restore_in_progress.insert(account_id.clone());
+      restore_started_at_ms = now_ms();
+      st.restore_started_ms
+        .insert(account_id.clone(), restore_started_at_ms);
       st.pending_restore_checks.remove(&account_id);
       // A stale error from before the account went away must not keep
       // showing while we check; a genuine failure re-surfaces below.
@@ -1245,7 +1389,16 @@ impl AppManager {
     let mut pending_checks = 0usize;
     let mut eval_failures = 0usize;
     let mut last_error_boundary = error_boundary;
+    let mut last_href = String::new();
     let outcome: &'static str = loop {
+      {
+        // Superseded by a newer sequence after this one was declared
+        // stale: stop instead of interleaving reloads with it.
+        let st = self.inner.lock().await;
+        if st.restore_started_ms.get(&account_id).copied() != Some(restore_started_at_ms) {
+          break "aborted";
+        }
+      }
       if !self.restore_target_still_foreground(&account_id).await {
         break "aborted";
       }
@@ -1266,19 +1419,33 @@ impl AppManager {
       let state = match &health {
         Some(obj) => {
           if let Some(href) = obj.get("href").and_then(|v| v.as_str()) {
+            last_href = href.to_string();
             let mut st = self.inner.lock().await;
             Self::remember_account_url_locked(&mut st, &account_id, href);
           }
-          last_error_boundary = obj
-            .get("errorBoundary")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            && obj.get("reason").and_then(|v| v.as_str()) == Some("error_page");
-          obj
+          let flag = |key: &str| obj.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+          let reason = obj.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+          last_error_boundary = flag("errorBoundary")
+            && matches!(reason, "error_page" | "working" | "needs_auth");
+          let state = obj
             .get("state")
             .and_then(|v| v.as_str())
-            .unwrap_or("unhealthy")
-            .to_string()
+            .unwrap_or("unhealthy");
+          // Soft protection only (working / needs-auth) on the exact
+          // error-boundary page is a stale flag, not real work: the page
+          // has no composer or chat to work in. A draft, sign-in, or
+          // blocked page stays protected and is never reloaded.
+          if state == "protected"
+            && flag("errorBoundary")
+            && !flag("draft")
+            && !flag("hasComposer")
+            && !flag("hasChat")
+            && matches!(reason, "working" | "needs_auth")
+          {
+            "unhealthy".to_string()
+          } else {
+            state.to_string()
+          }
         }
         None => {
           // No answer at all: the page may still be navigating, or it may
@@ -1313,7 +1480,7 @@ impl AppManager {
       }
       {
         let st = self.inner.lock().await;
-        if Self::account_busy_locked(&st, &account_id) {
+        if Self::busy_vetoes_restore_locked(&st, &account_id, last_error_boundary) {
           break "protected";
         }
       }
@@ -1330,18 +1497,32 @@ impl AppManager {
       let Some(wv) = app.get_webview(&label) else {
         break "aborted";
       };
-      match Url::parse(&target) {
-        Ok(url) => {
-          if wv.navigate(url).is_err() {
-            let js = format!(
-              "location.href = {};",
-              serde_json::to_string(&target).unwrap_or_else(|_| "\"https://muse.ai/\"".into())
-            );
-            let _ = wv.eval(&js);
+      // Navigating to the URL the error page is already on can be a
+      // same-document no-op in WebView2, leaving the crashed SPA mounted;
+      // location.reload() unambiguously tears it down. A different
+      // remembered chat URL is navigated to explicitly.
+      let same_url = !last_href.is_empty()
+        && last_href.trim_end_matches('/') == target.trim_end_matches('/');
+      if same_url {
+        if wv.eval("location.reload();").is_err() {
+          if let Ok(url) = Url::parse(&target) {
+            let _ = wv.navigate(url);
           }
         }
-        Err(_) => {
-          let _ = wv.eval("location.href = 'https://muse.ai/';");
+      } else {
+        match Url::parse(&target) {
+          Ok(url) => {
+            if wv.navigate(url).is_err() {
+              let js = format!(
+                "location.href = {};",
+                serde_json::to_string(&target).unwrap_or_else(|_| "\"https://muse.ai/\"".into())
+              );
+              let _ = wv.eval(&js);
+            }
+          }
+          Err(_) => {
+            let _ = wv.eval("location.href = 'https://muse.ai/';");
+          }
         }
       }
       reload_attempts += 1;
@@ -1352,7 +1533,11 @@ impl AppManager {
 
     {
       let mut st = self.inner.lock().await;
-      st.restore_in_progress.remove(&account_id);
+      if st.restore_started_ms.get(&account_id).copied() == Some(restore_started_at_ms) {
+        st.restore_in_progress.remove(&account_id);
+        st.restore_started_ms.remove(&account_id);
+      }
+      st.error_boundary_probe_failures.remove(&account_id);
       match outcome {
         "healthy" | "protected" => {
           // Recovered (or never needed recovery): clear any stale error
@@ -1375,7 +1560,10 @@ impl AppManager {
           if st.active_account_id.as_deref() == Some(account_id.as_str()) {
             st.notice = Some(message);
           }
-          st.error_boundary_first_seen_ms.remove(&account_id);
+          // Keep the episode clock: the budget resets when the cooldown
+          // below expires, and a page still showing the error boundary
+          // then starts a fresh bounded sequence without re-earning
+          // grace / stuck-flag age. Recovery clears it above.
           if last_error_boundary {
             st.error_boundary_exhausted_until_ms
               .insert(account_id.clone(), now_ms() + RESTORE_COOLDOWN_MS);
@@ -2621,29 +2809,39 @@ impl AppManager {
           idle_ticks = 0;
         }
         if let Some(id) = fg.clone() {
-          mgr_probe.probe_account_view(&app_probe, &id).await;
-          // Foreground watchdog: an error-boundary page that appears while
-          // the account is already shown (not only on switch-back) is
-          // recovered after a short grace period of repeated sightings.
-          if !window_hidden {
+          // Foreground watchdog first, before the heavier identity probe:
+          // an error-boundary page that appears while the account is
+          // already shown (not only on switch-back) is recovered after a
+          // short grace period of repeated sightings. It also runs on
+          // throttled hidden-window ticks (every ~20s), so an account
+          // left active in a minimized window is already recovered when
+          // the user returns; protected/draft/busy pages are untouched.
+          mgr_probe
+            .check_foreground_error_boundary(&app_probe, &id, false)
+            .await;
+          let secondary = {
+            let st = mgr_probe.inner.lock().await;
+            st.split_secondary_account_id
+              .clone()
+              .filter(|sid| fg.as_deref() != Some(sid.as_str()))
+          };
+          if let Some(sid) = secondary {
             mgr_probe
-              .check_foreground_error_boundary(&app_probe, &id, false)
+              .check_foreground_error_boundary(&app_probe, &sid, false)
               .await;
-            let secondary = {
-              let st = mgr_probe.inner.lock().await;
-              st.split_secondary_account_id
-                .clone()
-                .filter(|sid| fg.as_deref() != Some(sid.as_str()))
-            };
-            if let Some(sid) = secondary {
-              mgr_probe
-                .check_foreground_error_boundary(&app_probe, &sid, false)
-                .await;
-            }
           }
+          mgr_probe.probe_account_view(&app_probe, &id).await;
         }
+        // Background probes run concurrently: sequentially awaiting each
+        // one (up to its 5s eval timeout on a suspended view) could
+        // starve the watchdog tick for tens of seconds with many warm
+        // accounts.
         for bg in bg_ids {
-          mgr_probe.probe_background_bot_status(&app_probe, &bg).await;
+          let mgr_bg = Arc::clone(&mgr_probe);
+          let app_bg = app_probe.clone();
+          tauri::async_runtime::spawn(async move {
+            mgr_bg.probe_background_bot_status(&app_bg, &bg).await;
+          });
         }
         let freed = {
           let mut st = mgr_probe.inner.lock().await;
@@ -3288,6 +3486,8 @@ impl AppManager {
           st.restore_cooldown_until_ms.remove(&id);
           st.error_boundary_first_seen_ms.remove(&id);
           st.error_boundary_exhausted_until_ms.remove(&id);
+          st.error_boundary_probe_failures.remove(&id);
+          st.restore_started_ms.remove(&id);
           if let Some(relay) = st.proxy_relays.remove(&id) {
             relay.stop();
           }
@@ -3360,6 +3560,8 @@ impl AppManager {
           st.restore_cooldown_until_ms.remove(&id);
           st.error_boundary_first_seen_ms.remove(&id);
           st.error_boundary_exhausted_until_ms.remove(&id);
+          st.error_boundary_probe_failures.remove(&id);
+          st.restore_started_ms.remove(&id);
           st.account_errors.remove(&id);
           st.notice = Some("Cleared this account's session; please sign in again".into());
           safe_profile_dir(&st.user_data_dir, &id)?
@@ -15145,7 +15347,8 @@ mod tests {
       error_boundary_decision(&health, false, None, 200_000, 100_000, true),
       ErrorBoundaryDecision::Cooldown
     );
-    // Busy with Transfer/Skills/Network/group work: never reload.
+    // Busy with Transfer/Skills/Network/group work: protected while the
+    // busy flow is fresh.
     assert_eq!(
       error_boundary_decision(&health, true, None, 0, 100_000, true),
       ErrorBoundaryDecision::Protected
@@ -15176,14 +15379,25 @@ mod tests {
         "{key}"
       );
     }
-    // Still loading after a load/switch: never race it.
+    // Still loading after a load/switch: wait out the grace period with
+    // the episode clock running (never race a fresh load)...
     let loading = serde_json::json!({
       "state": "unhealthy", "reason": "error_page", "errorBoundary": true,
       "readyState": "loading"
     });
     assert_eq!(
-      error_boundary_decision(&loading, false, Some(0), 0, 100_000, true),
-      ErrorBoundaryDecision::Ignore
+      error_boundary_decision(&loading, false, None, 0, 100_000, true),
+      ErrorBoundaryDecision::Wait
+    );
+    assert_eq!(
+      error_boundary_decision(&loading, false, Some(100_000), 0, 100_000 + ERROR_BOUNDARY_GRACE_MS - 1, false),
+      ErrorBoundaryDecision::Wait
+    );
+    // ...but a document stuck in "loading" on the error page reloads
+    // once the grace period has elapsed instead of being ignored forever.
+    assert_eq!(
+      error_boundary_decision(&loading, false, Some(100_000), 0, 100_000 + ERROR_BOUNDARY_GRACE_MS, false),
+      ErrorBoundaryDecision::Reload
     );
     // Sign-in page carrying the phrase is not reload-worthy.
     let sign_in = serde_json::json!({
@@ -15192,6 +15406,76 @@ mod tests {
     });
     assert_eq!(
       error_boundary_decision(&sign_in, false, None, 0, 100_000, true),
+      ErrorBoundaryDecision::Protected
+    );
+  }
+
+  #[test]
+  fn error_boundary_decision_stuck_flags_age_out_but_draft_never_does() {
+    // The reported failure: ACTIVE account on the exact error page, but a
+    // stuck working flag vetoed every watchdog tick forever. Soft flags
+    // (working / needs-auth / protected) expire against the episode age.
+    for (key, reason) in [("working", "working"), ("needsAuth", "needs_auth")] {
+      let mut h = serde_json::json!({
+        "state": "protected", "reason": reason, "errorBoundary": true,
+        "hasComposer": false, "hasChat": false, "draft": false
+      });
+      h[key] = serde_json::json!(true);
+      h["protected"] = serde_json::json!(true);
+      // Fresh episode: still protected.
+      assert_eq!(
+        error_boundary_decision(&h, false, Some(100_000), 0, 100_000 + ERROR_BOUNDARY_STUCK_WORKING_MS - 1, false),
+        ErrorBoundaryDecision::Protected,
+        "{key} fresh"
+      );
+      // Stuck past the bound: reload (watchdog and switch-back alike).
+      assert_eq!(
+        error_boundary_decision(&h, false, Some(100_000), 0, 100_000 + ERROR_BOUNDARY_STUCK_WORKING_MS, false),
+        ErrorBoundaryDecision::Reload,
+        "{key} stuck"
+      );
+      assert_eq!(
+        error_boundary_decision(&h, false, Some(100_000), 0, 100_000 + ERROR_BOUNDARY_STUCK_WORKING_MS, true),
+        ErrorBoundaryDecision::Reload,
+        "{key} stuck switch-back"
+      );
+      // Cooldown still bounds the retry budget after expiry.
+      assert_eq!(
+        error_boundary_decision(&h, false, Some(100_000), 900_000, 100_000 + ERROR_BOUNDARY_STUCK_WORKING_MS, false),
+        ErrorBoundaryDecision::Cooldown,
+        "{key} stuck cooldown"
+      );
+    }
+    // Stuck native busy flags age out on the longer bound.
+    let health = serde_json::json!({
+      "state": "unhealthy", "reason": "error_page", "errorBoundary": true,
+      "hasComposer": false, "hasChat": false
+    });
+    assert_eq!(
+      error_boundary_decision(&health, true, Some(100_000), 0, 100_000 + ERROR_BOUNDARY_STUCK_BUSY_MS - 1, false),
+      ErrorBoundaryDecision::Protected
+    );
+    assert_eq!(
+      error_boundary_decision(&health, true, Some(100_000), 0, 100_000 + ERROR_BOUNDARY_STUCK_BUSY_MS, false),
+      ErrorBoundaryDecision::Reload
+    );
+    // A draft is hard protection: it never ages out.
+    let draft = serde_json::json!({
+      "state": "protected", "reason": "draft", "errorBoundary": true,
+      "hasComposer": false, "hasChat": false, "draft": true, "protected": true
+    });
+    assert_eq!(
+      error_boundary_decision(&draft, false, Some(0), 0, 10_000_000, true),
+      ErrorBoundaryDecision::Protected
+    );
+    // A real working page (composer/chat alive) never ages out either,
+    // even if some probe variant flags the error boundary on it.
+    let working_chat = serde_json::json!({
+      "state": "protected", "reason": "working", "errorBoundary": true,
+      "hasComposer": true, "hasChat": true, "working": true, "protected": true
+    });
+    assert_eq!(
+      error_boundary_decision(&working_chat, false, Some(0), 0, 10_000_000, true),
       ErrorBoundaryDecision::Protected
     );
   }

@@ -2019,7 +2019,11 @@ pub const RESTORE_HEALTH_PROBE_JS: &str = r####"  (() => {
           if (r.width < 80 || r.height < 14) return false;
           if (el.closest && el.closest('header, nav')) return false;
           const type = ((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
-          return type !== 'email' && type !== 'password' && type !== 'search';
+          if (type === 'email' || type === 'password' || type === 'search') return false;
+          // A search/filter box is not a chat composer and must not mask
+          // the error page (it often has no type="search").
+          const label = (((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('aria-placeholder'))) || '') + '').toLowerCase();
+          return !/\b(search|find|filter)\b/.test(label);
         });
       out.hasComposer = composers.length > 0;
       out.draft = composers.some((el) => {
@@ -2030,9 +2034,16 @@ pub const RESTORE_HEALTH_PROBE_JS: &str = r####"  (() => {
         return text !== placeholder;
       });
 
+      const errorHeadingRe = /(?:^|\n)\s*(?:Something went wrong|Application Error)\b[^.!?\n]{0,80}[.!?]?\s*(?:\n|$)/i;
       const chatNodes = Array.from(document.querySelectorAll('[data-message-author-role], article, [data-testid*="message" i]'));
-      out.hasChat = chatNodes.some((el) => ((el.innerText || el.textContent || '').trim().length >= 2));
-      const hasChrome = Boolean(document.querySelector('[data-hatch-avatar-host], nav a[href*="/settings"], a[href*="/spaces"], button[aria-label*="New chat" i], nav, header'));
+      // An <article> wrapping the error card itself is not chat content:
+      // a short node whose own line is the error heading does not count.
+      out.hasChat = chatNodes.some((el) => {
+        const text = ((el.innerText || el.textContent || '') + '').trim();
+        return text.length >= 2 && !(text.length <= 300 && errorHeadingRe.test(text));
+      });
+      const hasAppChrome = Boolean(document.querySelector('[data-hatch-avatar-host], nav a[href*="/settings"], a[href*="/spaces"], button[aria-label*="New chat" i]'));
+      const hasChrome = hasAppChrome || Boolean(document.querySelector('nav, header'));
 
       try {
         out.needsAuth = Boolean(
@@ -2042,7 +2053,18 @@ pub const RESTORE_HEALTH_PROBE_JS: &str = r####"  (() => {
       } catch (_) {}
       if (!out.needsAuth) {
         out.working = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[data-testid*="stop" i], [aria-busy="true"]'))
-          .some((el) => isVisible(el));
+          .some((el) => {
+            if (!isVisible(el)) return false;
+            // A viewport-sized aria-busy shell (the app root left busy by
+            // the crash) is not a generation in progress.
+            try {
+              const r = el.getBoundingClientRect();
+              const vw = window.innerWidth || 0;
+              const vh = window.innerHeight || 0;
+              if (vw > 0 && vh > 0 && r.width >= vw * 0.9 && r.height >= vh * 0.9) return false;
+            } catch (_) {}
+            return true;
+          });
       }
 
       const bannerRe = /(connecting|reconnecting|trying to reconnect|you(?:'re| are) offline|offline|no internet|internet connection (?:lost|unavailable)|connection (?:lost|interrupted)|network error)/i;
@@ -2062,10 +2084,28 @@ pub const RESTORE_HEALTH_PROBE_JS: &str = r####"  (() => {
       // so a short page whose own line is the error heading, with no
       // composer and no chat content, is that page even without a retry
       // control. A healthy chat merely containing the phrase keeps its
-      // composer/chat and never matches.
+      // composer/chat and never matches. The heading element is checked
+      // too (innerText can be empty for a not-yet-painted page), and a
+      // somewhat longer error page still matches when no app chrome
+      // (avatar/settings/spaces/new-chat) survived the crash.
+      const headingText = Array.from(document.querySelectorAll('h1, h2, [role="heading"], [role="alert"]'))
+        .map((el) => ((el.innerText || el.textContent || '') + '').trim())
+        .filter(Boolean)
+        .join('\n');
+      const pageTextLen = Math.max(textLen, headingText.length);
       out.errorBoundary = isMuse && !out.hasComposer && !out.hasChat &&
-        textLen > 0 && textLen <= 300 &&
-        /(?:^|\n)\s*(?:Something went wrong|Application Error)\s*[.!?]?\s*(?:\n|$)/i.test(bodyText);
+        pageTextLen > 0 &&
+        (pageTextLen <= 300 || (pageTextLen <= 1000 && !hasAppChrome)) &&
+        (errorHeadingRe.test(bodyText) || errorHeadingRe.test(headingText));
+      if (out.errorBoundary) {
+        // No composer and no chat: a generation or approval prompt
+        // cannot be live on this page, so working/needs-auth flags are
+        // stale leftovers (aria-busy shell, dead approval helper) and
+        // must not veto recovery. A draft cannot exist without a
+        // composer either, but it is left untouched out of caution.
+        out.working = false;
+        out.needsAuth = false;
+      }
       out.errorPage = out.errorBoundary || (!out.hasComposer && (
         location.protocol === 'about:' ||
         location.protocol === 'chrome-error:' ||
