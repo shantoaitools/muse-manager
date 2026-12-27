@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="./icons/muse-manager-logo.png" alt="Muse Manager logo" width="168" />
+
 <img src="./docs/assets/muse-manager-banner.svg" alt="Muse Manager — every Muse account in one calm workspace" width="100%" />
 
 # Muse Manager
@@ -28,7 +30,7 @@ you can attach to any chat. English-only, on computer and mobile, with no Electr
   <a href="https://github.com/shantoaitools/muse-manager/issues">Issues</a>
 </p>
 
-<sub>Current version: <strong>1.9.9-custom.3</strong> · Windows 10/11 native (Rust + Tauri v2, ~4.5 MB) · macOS 14+ native (Swift 6 + WebKit, ~4 MB) · Android native (Kotlin + Compose, ~5 MB) · Zero Electron</sub>
+<sub>Current version: <strong>1.9.9-custom.4</strong> · Windows 10/11 native (Rust + Tauri v2, ~4.5 MB) · macOS 14+ native (Swift 6 + WebKit, ~4 MB) · Android native (Kotlin + Compose, ~5 MB) · Zero Electron</sub>
 
 </div>
 
@@ -119,7 +121,7 @@ documentation, and release notes are **English-only**.
 
 Installers are published on this repo's
 **[GitHub Releases](https://github.com/shantoaitools/muse-manager/releases/latest)**
-page. Current version: **1.9.9-custom.3**.
+page. Current version: **1.9.9-custom.4**.
 
 | Platform | Release asset | Notes |
 | :--- | :--- | :--- |
@@ -156,7 +158,7 @@ Muse Manager is a customized build, so updates are handled deliberately:
   preserving all customizations (English-only, Muse Network, Transfer, Skills, reliability
   fixes, rename), then verified and built. A release is published **only if checks and builds
   succeed**; otherwise the blocker is reported instead of shipping something broken.
-- **Version scheme**: `<upstream core>-custom.<n>` — this build is `1.9.9-custom.3`, based on
+- **Version scheme**: `<upstream core>-custom.<n>` — this build is `1.9.9-custom.4`, based on
   upstream core `1.9.9`.
 
 Full details, endpoints, and maintainer steps: **[UPDATING.md](./UPDATING.md)**.

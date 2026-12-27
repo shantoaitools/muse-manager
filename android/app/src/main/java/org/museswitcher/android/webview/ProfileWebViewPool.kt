@@ -107,6 +107,7 @@ class ProfileWebViewPool(
         var errorBoundaryExhaustedUntilMs: Long = 0L
         var errorBoundaryToastShown: Boolean = false
         var pendingErrorBoundaryRecheck: Runnable? = null
+        var errorBoundaryProbeFailures: Int = 0
     }
 
     private val pageRecoveryByAccount = HashMap<String, PageRecoveryState>()
@@ -251,8 +252,25 @@ class ProfileWebViewPool(
         if (!isMuseOrigin(wv.url)) return
         wv.evaluateJavascript(ErrorPageRecovery.PROBE_JS) { raw ->
             if (accountId != activeAccountId || warmViews[accountId] !== wv) return@evaluateJavascript
-            val probe = ErrorPageRecovery.parseProbe(raw) ?: return@evaluateJavascript
             val state = recoveryState(accountId)
+            val probe = ErrorPageRecovery.parseProbe(raw)
+            if (probe == null) {
+                // The page did not answer the probe at all. A few
+                // consecutive failures on the shown account mean dead JS,
+                // not a healthy page: start bounded recovery (attempts +
+                // cooldown still apply; never while a flow is busy).
+                state.errorBoundaryProbeFailures += 1
+                if (state.errorBoundaryProbeFailures >=
+                    ErrorPageRecovery.PROBE_FAILURE_LIMIT &&
+                    !isBusyForErrorRecovery(accountId) &&
+                    state.errorBoundaryExhaustedUntilMs <= System.currentTimeMillis()
+                ) {
+                    state.errorBoundaryProbeFailures = 0
+                    reloadErrorBoundaryPage(accountId, wv)
+                }
+                return@evaluateJavascript
+            }
+            state.errorBoundaryProbeFailures = 0
             if (probe.isHealthy) {
                 state.errorBoundaryAttempt = 0
                 state.errorBoundaryFirstSeenMs = null
@@ -272,21 +290,25 @@ class ProfileWebViewPool(
                 trigger = trigger,
             )
             when (decision) {
-                ErrorPageRecovery.Decision.WAIT -> {
+                ErrorPageRecovery.Decision.WAIT,
+                ErrorPageRecovery.Decision.PROTECTED,
+                ErrorPageRecovery.Decision.COOLDOWN,
+                ErrorPageRecovery.Decision.RELOAD -> {
+                    // Keep the episode clock running across protected /
+                    // cooldown sightings: stuck soft-protection flags age
+                    // out against it, and a page still on the error
+                    // boundary when a cooldown ends reloads promptly with
+                    // a fresh attempt budget. Healthy clears it above.
                     if (state.errorBoundaryFirstSeenMs == null) {
                         state.errorBoundaryFirstSeenMs = now
                     }
+                    if (decision == ErrorPageRecovery.Decision.RELOAD) {
+                        reloadErrorBoundaryPage(accountId, wv)
+                    }
                 }
-                ErrorPageRecovery.Decision.IGNORE,
-                ErrorPageRecovery.Decision.PROTECTED,
-                ErrorPageRecovery.Decision.COOLDOWN -> {
-                    // Reset the grace clock so a later episode earns a
-                    // fresh grace period.
+                ErrorPageRecovery.Decision.IGNORE -> {
+                    // Healthy/other-page sightings end the episode.
                     state.errorBoundaryFirstSeenMs = null
-                }
-                ErrorPageRecovery.Decision.RELOAD -> {
-                    state.errorBoundaryFirstSeenMs = null
-                    reloadErrorBoundaryPage(accountId, wv)
                 }
             }
         }
@@ -531,7 +553,9 @@ class ProfileWebViewPool(
             state.errorToastShown = false
             state.errorBoundaryAttempt = 0
             state.errorBoundaryFirstSeenMs = null
+            state.errorBoundaryExhaustedUntilMs = 0L
             state.errorBoundaryToastShown = false
+            state.errorBoundaryProbeFailures = 0
             wv.loadUrl(state.lastMuseUrl ?: MUSE_HOME_URL)
         }
         if (existed && reloadIfExisting) {
@@ -804,6 +828,7 @@ class ProfileWebViewPool(
             errorBoundaryFirstSeenMs = null
             errorBoundaryExhaustedUntilMs = 0L
             errorBoundaryToastShown = false
+            errorBoundaryProbeFailures = 0
             cancelErrorBoundaryRecheck(this)
         }
         if (recoveryState(accountId).failedUrl != null) {

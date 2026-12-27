@@ -17,14 +17,31 @@ import org.museswitcher.android.data.MuseJson
  * macOS restoreHealthProbeJs) and their bounded recovery policy: switch-back
  * recovery is immediate, the foreground watchdog requires a grace period of
  * repeated sightings, reloads are bounded with backoff, and an exhausted
- * sequence cools down before another may start. Working / needs-auth /
- * draft / busy (Transfer, Skills attach, Muse Network) pages are protected
- * and never reloaded.
+ * sequence cools down before another may start. A draft / auth page /
+ * page with a live composer or chat is never reloaded; working /
+ * needs-auth / busy flags on the exact error page (no composer, no chat)
+ * are stale by construction and age out instead of blocking forever.
  */
 object ErrorPageRecovery {
 
     /** Foreground watchdog grace before reloading a newly seen error page. */
-    const val GRACE_MS: Long = 8_000L
+    const val GRACE_MS: Long = 4_500L
+
+    /**
+     * How long a working / needs-auth flag may veto recovery of the exact
+     * error page. That page has no composer and no chat, so the flag is
+     * necessarily stale (leftover aria-busy shell, stop button, approval
+     * helper, or a stuck native bot-state) and must not block forever.
+     * The probe already clears these flags on the exact page; this is the
+     * native backstop.
+     */
+    const val STUCK_WORKING_MS: Long = 15_000L
+
+    /** Same backstop for native busy flags (Transfer / Skills / Network). */
+    const val STUCK_BUSY_MS: Long = 60_000L
+
+    /** Consecutive unanswered watchdog probes before bounded recovery. */
+    const val PROBE_FAILURE_LIMIT: Int = 3
 
     /** Cooldown after a bounded recovery sequence exhausts its attempts. */
     const val EXHAUSTED_COOLDOWN_MS: Long = 90_000L
@@ -53,7 +70,7 @@ object ErrorPageRecovery {
         /** Not the error-boundary page (healthy chat, loading, other page). */
         IGNORE,
 
-        /** Error page, but working / needs-auth / draft / busy: never reload. */
+        /** Error page, but protected (draft/auth, or soft flags not yet aged out). */
         PROTECTED,
 
         /** Error page seen; waiting out the grace period. */
@@ -100,13 +117,36 @@ object ErrorPageRecovery {
     ): Decision {
         if (!isActive) return Decision.IGNORE
         if (!probe.errorBoundary) return Decision.IGNORE
-        if (probe.isProtected || busy) return Decision.PROTECTED
-        if (probe.readyState == "loading") return Decision.IGNORE
+        // Hard protection never expires: a typed draft, an auth/blocked
+        // page, or a page whose composer/chat is still alive (a real
+        // working chat merely containing the phrase).
+        if (probe.draft || probe.isAuthPage || probe.hasComposer || probe.hasChat) {
+            return Decision.PROTECTED
+        }
+        val episodeAgeMs = firstSeenMs?.let { nowMs - it }
+        // Soft protection expires: working / needs-auth / busy on a page
+        // with no composer and no chat cannot describe real work there.
+        // The caller keeps firstSeenMs across Protected sightings so the
+        // episode ages against it.
+        if (probe.working || probe.needsAuth || busy) {
+            val limit = if (busy) STUCK_BUSY_MS else STUCK_WORKING_MS
+            if (episodeAgeMs == null || episodeAgeMs < limit) {
+                return Decision.PROTECTED
+            }
+        }
+        if (probe.readyState == "loading") {
+            // Wait out the grace period with the episode clock running, so
+            // a document stuck in "loading" on the error page reloads
+            // instead of being ignored forever.
+            if (episodeAgeMs == null || episodeAgeMs < GRACE_MS) {
+                return Decision.WAIT
+            }
+        }
         if (exhaustedUntilMs > nowMs) return Decision.COOLDOWN
         return when (trigger) {
             Trigger.SWITCH_BACK, Trigger.RETRY -> Decision.RELOAD
             Trigger.WATCHDOG, Trigger.PAGE_LOADED ->
-                if (firstSeenMs != null && nowMs - firstSeenMs >= GRACE_MS) {
+                if (episodeAgeMs != null && episodeAgeMs >= GRACE_MS) {
                     Decision.RELOAD
                 } else {
                     Decision.WAIT
@@ -180,7 +220,11 @@ object ErrorPageRecovery {
           if (r.width < 80 || r.height < 14) return false;
           if (el.closest && el.closest('header, nav')) return false;
           const type = ((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
-          return type !== 'email' && type !== 'password' && type !== 'search';
+          if (type === 'email' || type === 'password' || type === 'search') return false;
+          const label = (((el.getAttribute &&
+            (el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
+             el.getAttribute('aria-placeholder'))) || '') + '').toLowerCase();
+          return !/\b(search|find|filter)\b/.test(label);
         });
         out.hasComposer = composers.length > 0;
         out.draft = composers.some((el) => {
@@ -191,9 +235,18 @@ object ErrorPageRecovery {
             (el.getAttribute('aria-placeholder') || el.getAttribute('data-placeholder'))) || '').trim();
           return text !== placeholder;
         });
+        const errorHeadingRe =
+          /(?:^|\n)\s*(?:Something went wrong|Application Error)\b[^.!?\n]{0,80}[.!?]?\s*(?:\n|$)/i;
+        // An <article> wrapping the error card itself is not chat content.
         out.hasChat = Array.from(
           document.querySelectorAll('[data-message-author-role], article, [data-testid*="message" i]')
-        ).some((el) => ((el.innerText || el.textContent || '').trim().length >= 2));
+        ).some((el) => {
+          const text = ((el.innerText || el.textContent || '') + '').trim();
+          return text.length >= 2 && !(text.length <= 300 && errorHeadingRe.test(text));
+        });
+        const hasAppChrome = Boolean(document.querySelector(
+          '[data-hatch-avatar-host], nav a[href*="/settings"], a[href*="/spaces"], ' +
+          'button[aria-label*="New chat" i]'));
         try {
           out.needsAuth = Boolean(
             (typeof window.__museHasPendingApproval === 'function' && window.__museHasPendingApproval()) ||
@@ -203,15 +256,41 @@ object ErrorPageRecovery {
         if (!out.needsAuth) {
           out.working = Array.from(
             document.querySelectorAll('button[aria-label*="Stop" i], button[data-testid*="stop" i], [aria-busy="true"]')
-          ).some((el) => isVisible(el));
+          ).some((el) => {
+            if (!isVisible(el)) return false;
+            // A viewport-sized aria-busy shell left busy by the crash is
+            // not a generation in progress.
+            try {
+              const r = el.getBoundingClientRect();
+              const vw = window.innerWidth || 0;
+              const vh = window.innerHeight || 0;
+              if (vw > 0 && vh > 0 && r.width >= vw * 0.9 && r.height >= vh * 0.9) {
+                return false;
+              }
+            } catch (_) {}
+            return true;
+          });
         }
         out.isAuthPage = !isMuse || /^\/(login|signin|signup|auth|blocked)\b/.test(path) ||
           (!out.hasComposer &&
             Boolean(document.querySelector('input[type="email"], input[name="email"], input[autocomplete="email"], input[autocomplete="username"], input[autocomplete="one-time-code"]')) &&
             /log in|sign in|continue with/i.test(bodyText.slice(0, 2000)));
+        const headingText = Array.from(
+          document.querySelectorAll('h1, h2, [role="heading"], [role="alert"]')
+        ).map((el) => ((el.innerText || el.textContent || '') + '').trim())
+          .filter(Boolean)
+          .join('\n');
+        const pageTextLen = Math.max(bodyText.length, headingText.length);
         out.errorBoundary = isMuse && !out.hasComposer && !out.hasChat &&
-          bodyText.length > 0 && bodyText.length <= 300 &&
-          /(?:^|\n)\s*(?:Something went wrong|Application Error)\s*[.!?]?\s*(?:\n|$)/i.test(bodyText);
+          pageTextLen > 0 &&
+          (pageTextLen <= 300 || (pageTextLen <= 1000 && !hasAppChrome)) &&
+          (errorHeadingRe.test(bodyText) || errorHeadingRe.test(headingText));
+        if (out.errorBoundary) {
+          // No composer and no chat: working/needs-auth flags are stale
+          // leftovers and must not veto recovery. Draft is left as-is.
+          out.working = false;
+          out.needsAuth = false;
+        }
       } catch (_) {}
       return JSON.stringify(out);
     })();

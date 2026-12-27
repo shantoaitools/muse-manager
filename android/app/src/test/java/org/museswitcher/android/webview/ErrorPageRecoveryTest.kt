@@ -79,7 +79,7 @@ class ErrorPageRecoveryTest {
     }
 
     @Test
-    fun protectedAndBusyPagesAreNeverReloaded() {
+    fun protectedAndBusyPagesAreNotReloadedWhileFresh() {
         assertEquals(Decision.PROTECTED, decide(busy = true))
         assertEquals(Decision.PROTECTED, decide(probe = screenshotProbe.copy(working = true)))
         assertEquals(Decision.PROTECTED, decide(probe = screenshotProbe.copy(needsAuth = true)))
@@ -88,12 +88,110 @@ class ErrorPageRecoveryTest {
     }
 
     @Test
+    fun stuckWorkingAndBusyFlagsAgeOutButDraftNeverDoes() {
+        // The reported failure: active account on the exact error page,
+        // but a stuck working flag vetoed every watchdog tick forever.
+        for (probe in listOf(
+            screenshotProbe.copy(working = true),
+            screenshotProbe.copy(needsAuth = true),
+        )) {
+            assertEquals(
+                Decision.PROTECTED,
+                decide(
+                    probe = probe,
+                    firstSeenMs = 100_000L,
+                    nowMs = 100_000L + ErrorPageRecovery.STUCK_WORKING_MS - 1,
+                    trigger = Trigger.WATCHDOG,
+                ),
+            )
+            assertEquals(
+                Decision.RELOAD,
+                decide(
+                    probe = probe,
+                    firstSeenMs = 100_000L,
+                    nowMs = 100_000L + ErrorPageRecovery.STUCK_WORKING_MS,
+                    trigger = Trigger.WATCHDOG,
+                ),
+            )
+            // Cooldown still bounds the retry budget after expiry.
+            assertEquals(
+                Decision.COOLDOWN,
+                decide(
+                    probe = probe,
+                    firstSeenMs = 100_000L,
+                    exhaustedUntilMs = 900_000L,
+                    nowMs = 100_000L + ErrorPageRecovery.STUCK_WORKING_MS,
+                    trigger = Trigger.WATCHDOG,
+                ),
+            )
+        }
+        // Stuck native busy flags age out on the longer bound.
+        assertEquals(
+            Decision.PROTECTED,
+            decide(
+                busy = true,
+                firstSeenMs = 100_000L,
+                nowMs = 100_000L + ErrorPageRecovery.STUCK_BUSY_MS - 1,
+                trigger = Trigger.WATCHDOG,
+            ),
+        )
+        assertEquals(
+            Decision.RELOAD,
+            decide(
+                busy = true,
+                firstSeenMs = 100_000L,
+                nowMs = 100_000L + ErrorPageRecovery.STUCK_BUSY_MS,
+                trigger = Trigger.WATCHDOG,
+            ),
+        )
+        // A draft and an auth page are hard protection: never age out.
+        assertEquals(
+            Decision.PROTECTED,
+            decide(
+                probe = screenshotProbe.copy(draft = true),
+                firstSeenMs = 0L,
+                nowMs = 10_000_000L,
+            ),
+        )
+        assertEquals(
+            Decision.PROTECTED,
+            decide(
+                probe = screenshotProbe.copy(isAuthPage = true),
+                firstSeenMs = 0L,
+                nowMs = 10_000_000L,
+            ),
+        )
+        // A real working page (composer/chat alive) never ages out.
+        assertEquals(
+            Decision.PROTECTED,
+            decide(
+                probe = screenshotProbe.copy(
+                    working = true, hasComposer = true, hasChat = true,
+                ),
+                firstSeenMs = 0L,
+                nowMs = 10_000_000L,
+            ),
+        )
+    }
+
+    @Test
     fun cooldownAndBackgroundAndLoadingSuppressReload() {
         assertEquals(Decision.COOLDOWN, decide(exhaustedUntilMs = 200_000L))
         assertEquals(Decision.IGNORE, decide(isActive = false))
+        // Loading waits out the grace period with the episode clock
+        // running; stuck in "loading" past grace reloads.
         assertEquals(
-            Decision.IGNORE,
+            Decision.WAIT,
             decide(probe = screenshotProbe.copy(readyState = "loading")),
+        )
+        assertEquals(
+            Decision.RELOAD,
+            decide(
+                probe = screenshotProbe.copy(readyState = "loading"),
+                firstSeenMs = 100_000L,
+                nowMs = 100_000L + ErrorPageRecovery.GRACE_MS,
+                trigger = Trigger.WATCHDOG,
+            ),
         )
     }
 

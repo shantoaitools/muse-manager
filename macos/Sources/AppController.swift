@@ -618,7 +618,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   /// be showing this long after first detection (the probe timer runs
   /// every 5s, so at least two sightings) before the watchdog reloads it.
   /// Switch-back detection is immediate instead.
-  static let errorBoundaryGraceMs: Int64 = 8 * 1000
+  static let errorBoundaryGraceMs: Int64 = 4_500
+  /// How long a working / needs-auth flag may veto recovery of the exact
+  /// error-boundary page. That page has no composer and no chat, so the
+  /// flag is necessarily stale (leftover aria-busy shell, stop button,
+  /// approval helper, or a stuck native bot-state) and must not block
+  /// recovery forever. The probe already clears these flags on the exact
+  /// page; this is the native backstop.
+  static let errorBoundaryStuckWorkingMs: Int64 = 15_000
+  /// Same backstop for native busy flags (Transfer / Skills / Network /
+  /// group turn / sync).
+  static let errorBoundaryStuckBusyMs: Int64 = 60_000
+  /// Cooldown after an exhausted error-boundary sequence; the attempt
+  /// budget resets when it expires (matches Windows/Android).
+  static let errorBoundaryExhaustedCooldownMs: Int64 = 90_000
+  /// Consecutive unanswered watchdog probes before bounded recovery.
+  static let errorBoundaryProbeFailureLimit = 3
 
   private var window: NSWindow!
   var mainWindow: NSWindow? { window }
@@ -664,6 +679,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   /// first sighting (grace clock) and exhausted-sequence cooldown.
   private var errorBoundaryFirstSeenMs: [String: Int64] = [:]
   private var errorBoundaryExhaustedUntilMs: [String: Int64] = [:]
+  private var errorBoundaryProbeFailures: [String: Int] = [:]
   private var appBackgroundedAtMs: Int64 = 0
   private var accountBotStates: [String: String] = [:]
   private var syncingAccountIds: Set<String> = []
@@ -1131,6 +1147,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   private func makeVectorTrayIcon() -> NSImage {
+    // Supplied Muse Manager logo mark, shipped as a template image
+    // (icons/trayTemplate.png + @2x, copied into Resources by build-app.sh).
+    if let img = NSImage(named: "trayTemplate") {
+      img.isTemplate = true
+      img.size = NSSize(width: 18, height: 18)
+      return img
+    }
     let size = NSSize(width: 18, height: 18)
     let img = NSImage(size: size, flipped: false) { rect in
       guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
@@ -1591,6 +1614,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     var isSettingsPage = false
     var isBlockedPage = false
     var bodyTextLength = 0
+    /// The probe JS itself could not run (dead WebContent / hung page).
+    var probeFailed = false
 
     var isHealthy: Bool {
       !blank && !recoveryCard && !connecting && !pageError && !errorBoundary
@@ -1601,6 +1626,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     /// or on an auth/blocked page a reload cannot fix.
     var isProtected: Bool {
       isAuthPage || isBlockedPage || needsAuth || botWorking || hasDraft
+    }
+
+    /// Hard protection on the exact error-boundary page; never expires:
+    /// a draft, an auth/blocked page, or a composer/chat still alive (a
+    /// real working chat merely containing the phrase).
+    var isHardProtectedForErrorBoundary: Bool {
+      hasDraft || isAuthPage || isBlockedPage || hasComposer || hasChatContent
+    }
+
+    /// Only soft flags (working / needs-auth) protect this exact error
+    /// page, which has no composer or chat to work in: they are stale
+    /// and age out instead of vetoing recovery forever.
+    var isSoftProtectedOnly: Bool {
+      errorBoundary && !isHardProtectedForErrorBoundary && (botWorking || needsAuth)
     }
   }
 
@@ -1658,11 +1697,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     entry: WarmMuseView,
     reason: AccountRestoreReason,
     initialError: String? = nil,
-    force: Bool = false
+    force: Bool = false,
+    stuckBotBypass: Bool = false,
+    stuckBusyBypass: Bool = false
   ) {
     guard !isQuitting, warmPool[accountId] === entry else { return }
     guard !restoreInProgressIds.contains(accountId) else { return }
-    guard !accountBusyForRestore(accountId) else { return }
+    guard stuckBusyBypass || !accountBusyForRestore(accountId) else { return }
     // The exact error-boundary page bypasses the generic restore cooldown
     // (a healthy check moments ago must not leave it stuck), but a
     // just-exhausted error-boundary sequence still cools down.
@@ -1670,7 +1711,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       if (errorBoundaryExhaustedUntilMs[accountId] ?? 0) > nowMs() { return }
     } else if !force, (restoreCooldownUntilMs[accountId] ?? 0) > nowMs() { return }
     let bot = accountBotStates[accountId] ?? "idle"
-    if bot == "working" || bot == "needs_auth" { return }
+    if !stuckBotBypass, bot == "working" || bot == "needs_auth" { return }
     restoreInProgressIds.insert(accountId)
     let generation = (restoreGeneration[accountId] ?? 0) + 1
     restoreGeneration[accountId] = generation
@@ -1679,7 +1720,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       guard let self, let entry else { return }
       await self.performAccountRestore(
         accountId, entry: entry, reason: reason,
-        initialError: initialError, generation: generation
+        initialError: initialError, generation: generation,
+        stuckBotBypass: stuckBotBypass, stuckBusyBypass: stuckBusyBypass
       )
     }
   }
@@ -1698,6 +1740,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     // Recovered: clear the watchdog's episode state (stale error below).
     errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
     errorBoundaryExhaustedUntilMs.removeValue(forKey: accountId)
+    errorBoundaryProbeFailures.removeValue(forKey: accountId)
     rememberAccountUrl(accountId, entry.webView.url)
     if accountErrors.removeValue(forKey: accountId) != nil {
       emitSnapshot()
@@ -1714,8 +1757,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let message: String
     if health.errorBoundary {
       message = "This account's page showed \"Something went wrong\" and could not recover after several attempts. Check your network connection and try Reload."
-      errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
-      errorBoundaryExhaustedUntilMs[accountId] = nowMs() + Self.restoreCooldownMs
+      // Keep the episode clock: the budget resets when the cooldown
+      // expires, and the watchdog then starts a fresh bounded sequence
+      // (recovery card included) without re-earning grace/stuck age.
+      errorBoundaryExhaustedUntilMs[accountId] = nowMs() + Self.errorBoundaryExhaustedCooldownMs
     } else if let detail, !detail.isEmpty {
       message = "Page failed to load after several attempts (\(detail)). Check your network connection and try Reload."
     } else {
@@ -1754,6 +1799,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       // JS unreachable (blank page, dead WebContent process, recovery card):
       // treat as unhealthy so the bounded reload path runs.
       health.blank = true
+      health.probeFailed = true
       return health
     }
     let flag: (String) -> Bool = { key in
@@ -1777,6 +1823,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     return health
   }
 
+  /// Whether this health snapshot vetoes a restore reload. Hard
+  /// protection (draft/auth/composer/chat) always does; soft
+  /// working/needs-auth flags on the exact error page do not, and native
+  /// busy/bot flags stop vetoing once the watchdog aged them out.
+  private func restoreReloadVetoed(
+    _ accountId: String,
+    health: RestoreHealth,
+    stuckBotBypass: Bool,
+    stuckBusyBypass: Bool
+  ) -> Bool {
+    if health.errorBoundary && health.isHardProtectedForErrorBoundary { return true }
+    if health.isProtected && !health.isSoftProtectedOnly { return true }
+    if !stuckBusyBypass && accountBusyForRestore(accountId) { return true }
+    let bot = accountBotStates[accountId] ?? "idle"
+    if !stuckBotBypass && !health.isSoftProtectedOnly,
+       bot == "working" || bot == "needs_auth" { return true }
+    return false
+  }
+
   /// Wake, health-check, and only if unhealthy reload the remembered URL
   /// with bounded retries/backoff, re-checking health between attempts.
   /// Never reloads a healthy page, and skips auth pages, working or
@@ -1786,7 +1851,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     entry: WarmMuseView,
     reason: AccountRestoreReason,
     initialError: String?,
-    generation: Int
+    generation: Int,
+    stuckBotBypass: Bool = false,
+    stuckBusyBypass: Bool = false
   ) async {
     defer {
       if restoreGeneration[accountId] == generation {
@@ -1822,12 +1889,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
       let health = await evaluateRestoreHealth(entry)
       guard restoreStillValid(accountId, entry: entry, generation: generation) else { return }
-      if health.isProtected || accountBusyForRestore(accountId) {
-        errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+      if restoreReloadVetoed(accountId, health: health, stuckBotBypass: stuckBotBypass, stuckBusyBypass: stuckBusyBypass) {
+        // Hard protection ends the episode; a fresh busy/bot veto keeps
+        // the episode clock so stuck flags still age out in the watchdog.
+        if health.isHardProtectedForErrorBoundary {
+          errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+        }
         return
       }
-      let bot = accountBotStates[accountId] ?? "idle"
-      if bot == "working" || bot == "needs_auth" { return }
       if health.isHealthy {
         finishRestoreSuccess(accountId, entry: entry)
         return
@@ -1858,8 +1927,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           finishRestoreSuccess(accountId, entry: entry)
           return
         }
-        if pre.isProtected || accountBusyForRestore(accountId) {
-          errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+        if restoreReloadVetoed(accountId, health: pre, stuckBotBypass: stuckBotBypass, stuckBusyBypass: stuckBusyBypass) {
+          if pre.isHardProtectedForErrorBoundary {
+            errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+          }
           return
         }
       }
@@ -1906,15 +1977,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       guard !self.isQuitting,
             self.warmPool[accountId] === entry,
             entry.isForeground else { return }
-      if !entry.webView.isLoading, !self.accountBusyForRestore(accountId) {
+      if !entry.webView.isLoading {
         let health = await self.evaluateRestoreHealth(entry)
         guard !self.isQuitting, self.warmPool[accountId] === entry, entry.isForeground else { return }
-        if health.errorBoundary && !health.isProtected && !health.isHealthy {
-          self.errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
-          self.scheduleAccountRestore(accountId, entry: entry, reason: .errorPage)
-          return
-        }
-        if health.isHealthy || health.isProtected {
+        if health.errorBoundary && !health.isHealthy {
+          if health.isHardProtectedForErrorBoundary {
+            self.errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+          } else {
+            // Start/keep the episode clock even if a fresh busy flow
+            // vetoes scheduling right now, so stuck flags age out in
+            // the watchdog instead of resetting on every switch-back.
+            if self.errorBoundaryFirstSeenMs[accountId] == nil {
+              self.errorBoundaryFirstSeenMs[accountId] = nowMs()
+            }
+            self.scheduleAccountRestore(
+              accountId, entry: entry, reason: .errorPage,
+              stuckBotBypass: health.isSoftProtectedOnly
+            )
+            return
+          }
+        } else if health.isHealthy {
           self.errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
         }
       }
@@ -1940,51 +2022,87 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   /// Foreground watchdog, run from the 5s probe timer for the shown
   /// account(s): an error-boundary page that appears while the account is
   /// already in the foreground (not only on switch-back) is recovered
-  /// after a grace period of repeated sightings. Never reloads while
-  /// working/generating, holding a draft, needing auth, or busy with
-  /// Transfer / Skills / Muse Network / group work; bounded by the
-  /// restore sequence's attempts, backoff, and exhausted cooldown.
+  /// after a grace period of repeated sightings. Never reloads a healthy
+  /// page, a draft, or an auth page; working/needs-auth/busy flags on the
+  /// exact error page age out (they cannot describe real work in a page
+  /// with no composer or chat) instead of blocking forever. Bounded by
+  /// the restore sequence's attempts, backoff, and exhausted cooldown.
   private func checkForegroundErrorBoundaryWatchdog() async {
     var ids: [String] = []
     if let id = activeAccountId { ids.append(id) }
     if let sec = splitSecondaryAccountId, sec != activeAccountId { ids.append(sec) }
     for accountId in ids {
-      guard !isQuitting, let entry = warmPool[accountId], entry.isForeground, entry.ready,
+      // No entry.ready gate: a view whose load never finished (or which
+      // an exhausted sequence left on the recovery card with ready=false)
+      // must stay visible to the watchdog; the probe judges the page.
+      guard !isQuitting, let entry = warmPool[accountId], entry.isForeground,
             !restoreInProgressIds.contains(accountId) else { continue }
-      if entry.webView.isLoading || accountBusyForRestore(accountId) {
-        // Loading/busy sightings reset the grace clock, so recovery after
-        // a load or busy flow earns a fresh grace period.
-        errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
-        continue
-      }
-      let bot = accountBotStates[accountId] ?? "idle"
-      if bot == "working" || bot == "needs_auth" {
-        errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
-        continue
-      }
       let health = await evaluateRestoreHealth(entry)
       guard !isQuitting, warmPool[accountId] === entry, entry.isForeground,
-            !restoreInProgressIds.contains(accountId),
-            !accountBusyForRestore(accountId) else { continue }
-      guard health.errorBoundary, !health.isProtected, !health.isHealthy else {
-        // Healthy chat (even one containing the phrase), protected page,
-        // or anything else: reset the grace clock.
-        errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
-        continue
-      }
-      if (errorBoundaryExhaustedUntilMs[accountId] ?? 0) > nowMs() {
-        errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
-        continue
-      }
+            !restoreInProgressIds.contains(accountId) else { continue }
       let now = nowMs()
-      if let first = errorBoundaryFirstSeenMs[accountId] {
-        if now - first >= Self.errorBoundaryGraceMs {
-          errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+      if health.probeFailed {
+        // The page did not answer the probe at all. A few consecutive
+        // failures on the shown account mean dead JS, not a healthy
+        // page: start bounded recovery (never while a flow is busy).
+        let failures = (errorBoundaryProbeFailures[accountId] ?? 0) + 1
+        errorBoundaryProbeFailures[accountId] = failures
+        if failures >= Self.errorBoundaryProbeFailureLimit,
+           !accountBusyForRestore(accountId),
+           (errorBoundaryExhaustedUntilMs[accountId] ?? 0) <= now {
+          errorBoundaryProbeFailures[accountId] = 0
           scheduleAccountRestore(accountId, entry: entry, reason: .errorPage)
         }
-      } else {
-        errorBoundaryFirstSeenMs[accountId] = now
+        continue
       }
+      errorBoundaryProbeFailures.removeValue(forKey: accountId)
+      if health.isHealthy {
+        errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+        continue
+      }
+      if health.recoveryCard && !health.errorBoundary {
+        // An exhausted sequence replaced the page with the recovery
+        // card. After the cooldown the budget resets: retry a bounded
+        // sequence instead of leaving the card up forever.
+        if (errorBoundaryExhaustedUntilMs[accountId] ?? 0) <= now {
+          let first = errorBoundaryFirstSeenMs[accountId] ?? now
+          errorBoundaryFirstSeenMs[accountId] = first
+          if now - first >= Self.errorBoundaryGraceMs {
+            scheduleAccountRestore(accountId, entry: entry, reason: .errorPage)
+          }
+        }
+        continue
+      }
+      guard health.errorBoundary else {
+        // Other page: end the episode, unless it is merely still loading
+        // (keep the clock so a stuck-loading error page ages out).
+        if !entry.webView.isLoading {
+          errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+        }
+        continue
+      }
+      if health.isHardProtectedForErrorBoundary {
+        errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+        continue
+      }
+      // Episode clock: kept across protected/cooldown sightings so stuck
+      // soft flags age out and a page still crashed when a cooldown ends
+      // reloads promptly with a fresh attempt budget.
+      let first = errorBoundaryFirstSeenMs[accountId] ?? now
+      errorBoundaryFirstSeenMs[accountId] = first
+      let age = now - first
+      let busy = accountBusyForRestore(accountId)
+      let bot = accountBotStates[accountId] ?? "idle"
+      let soft = health.botWorking || health.needsAuth
+        || bot == "working" || bot == "needs_auth"
+      if busy && age < Self.errorBoundaryStuckBusyMs { continue }
+      if soft && !busy && age < Self.errorBoundaryStuckWorkingMs { continue }
+      if (errorBoundaryExhaustedUntilMs[accountId] ?? 0) > now { continue }
+      if age < Self.errorBoundaryGraceMs { continue }
+      scheduleAccountRestore(
+        accountId, entry: entry, reason: .errorPage,
+        stuckBotBypass: soft, stuckBusyBypass: busy
+      )
     }
   }
 
@@ -2183,6 +2301,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       entry.restoreTask = nil
       restoreInProgressIds.remove(accountId)
       errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+      errorBoundaryExhaustedUntilMs.removeValue(forKey: accountId)
+      errorBoundaryProbeFailures.removeValue(forKey: accountId)
       restoreGeneration[accountId] = (restoreGeneration[accountId] ?? 0) + 1
       entry.webView.stopLoading()
       entry.webView.removeFromSuperview()
@@ -2874,11 +2994,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         } else {
           self.probeIdleTickCount = 0
         }
+        // Watchdog first, before the heavier identity probe, and also on
+        // throttled hidden-window ticks (every ~20s) so an account left
+        // active in a minimized window is already recovered on return.
+        await self.checkForegroundErrorBoundaryWatchdog()
         if let id = self.activeAccountId, self.warmPool[id] != nil {
           await self.probeAccountView(id, forceQuota: false)
-        }
-        if !windowHidden {
-          await self.checkForegroundErrorBoundaryWatchdog()
         }
         // Lightweight (<1ms, zero network) check on ALL ready background warm views so pending approvals are NEVER missed!
         for (bgId, entry) in self.warmPool where bgId != self.activeAccountId && entry.ready {
