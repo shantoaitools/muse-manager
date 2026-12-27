@@ -189,6 +189,13 @@ export function ensureBuiltinPlugins(existing: PluginRecord[]): PluginRecord[] {
       result.push({
         ...def,
         ...prev,
+        // Built-in display copy always follows the shipped (English)
+        // defaults; user state (enabled, config, custom CSS) is preserved.
+        name: def.name,
+        description: def.description,
+        author: def.author,
+        category: def.category,
+        slashCommands: def.slashCommands,
         builtin: true,
         config: { ...def.config, ...(prev.config || {}) },
       });

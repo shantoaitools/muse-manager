@@ -15,7 +15,13 @@ class AccountStore(context: Context) {
         if (!stateFile.exists()) return PersistedAppState()
         return try {
             val raw = stateFile.readText(Charsets.UTF_8)
-            MuseJson.decodeFromString(PersistedAppState.serializer(), raw)
+            val parsed = MuseJson.decodeFromString(PersistedAppState.serializer(), raw)
+            parsed.copy(
+                settings = parsed.settings.copy(
+                    quickPrompts = migrateLegacyQuickPrompts(parsed.settings.quickPrompts),
+                ),
+                skills = migrateLegacyDefaultSkills(parsed.skills),
+            )
         } catch (_: Exception) {
             PersistedAppState()
         }

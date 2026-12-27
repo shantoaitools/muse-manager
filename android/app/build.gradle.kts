@@ -7,8 +7,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
-val appVersionName: String = providers.gradleProperty("appVersionName").orElse("1.9.9-custom.1").get()
-val appVersionCode: Int = providers.gradleProperty("appVersionCode").map { it.toInt() }.orElse(1090901).get()
+val appVersionName: String = providers.gradleProperty("appVersionName").orElse("1.9.9-custom.2").get()
+val appVersionCode: Int = providers.gradleProperty("appVersionCode").map { it.toInt() }.orElse(1090902).get()
 
 android {
     namespace = "org.museswitcher.android"

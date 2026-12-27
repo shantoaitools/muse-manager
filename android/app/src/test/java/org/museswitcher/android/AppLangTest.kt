@@ -6,7 +6,11 @@ import org.junit.Test
 import org.museswitcher.android.data.BackupCrypto
 import org.museswitcher.android.data.CookieParser
 import org.museswitcher.android.data.DEFAULT_QUICK_PROMPTS
+import org.museswitcher.android.data.QuickPromptRecord
+import org.museswitcher.android.data.SkillRecord
 import org.museswitcher.android.data.localizedFor
+import org.museswitcher.android.data.migrateLegacyDefaultSkills
+import org.museswitcher.android.data.migrateLegacyQuickPrompts
 import org.museswitcher.android.data.WebDavConfig
 import org.museswitcher.android.data.WebDavSync
 import org.museswitcher.android.net.AccountProxyManager
@@ -39,6 +43,31 @@ class AppLangTest {
         // Unmodified built-in persisted by an older version migrates to English.
         val legacy = builtIn.copy(label = "Legacy / Summarize", content = "legacy content")
         assertEquals(builtIn, legacy.localizedFor(UiLocale.ENGLISH))
+    }
+
+    @Test
+    fun legacyChineseDefaultsMigrateCustomUntouched() {
+        // Legacy copy built from escapes so this file stays free of Han/Hangul.
+        val zh = "\u6df1\u5ea6"
+        val prompts = migrateLegacyQuickPrompts(
+            listOf(
+                QuickPromptRecord("qp-summary", zh, zh),
+                QuickPromptRecord("qp-table", zh, zh),
+                QuickPromptRecord("custom-1", zh, zh),
+            ),
+        )
+        assertEquals("Summarize", prompts[0].label)
+        assertEquals("Convert to a table", prompts[1].label)
+        assertEquals(zh, prompts[2].label)
+        val skills = migrateLegacyDefaultSkills(
+            listOf(
+                SkillRecord("skill-concise-cn", zh, "concise-cn", zh, zh, zh, enabled = false),
+                SkillRecord("my-skill", zh, "my", zh, zh, zh),
+            ),
+        )
+        assertEquals("concise-expression", skills[0].slug)
+        assertEquals(false, skills[0].enabled)
+        assertEquals(zh, skills[1].name)
     }
 
     @Test

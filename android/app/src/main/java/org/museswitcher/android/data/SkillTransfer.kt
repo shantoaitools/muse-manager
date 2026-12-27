@@ -117,6 +117,44 @@ data class SkillRecord(
     val updatedAtMs: Long = System.currentTimeMillis(),
 )
 
+/**
+ * Migrates legacy Chinese/Korean seeded default skills (desktop `skill-*`
+ * and `preset-*` ids, incl. legacy concise-cn/concise-zh) to English.
+ * Only known default ids whose stored copy contains Han/Hangul are replaced;
+ * user-created skills are never touched. Enabled/scope/links are preserved.
+ */
+fun migrateLegacyDefaultSkills(skills: List<SkillRecord>): List<SkillRecord> {
+    fun rep(id: String, name: String, slug: String, description: String, category: String, content: String) =
+        SkillRecord(id, name, slug, description, category, content)
+    val replacements = listOf(
+        rep("skill-research-brief", "In-depth research brief", "research-brief", "Lead with the conclusion, then present sections on facts, data sources, competitor comparison, risks, and recommendations.", "Research & analysis", "# In-depth research brief guidelines\n- Open with the core conclusion in 3 sentences or fewer.\n- Distinguish [verified facts] from [reasonable inferences], and cite sources or evidence for key conclusions.\n- List at least 2 counterarguments or potential risks.\n- End with an actionable next-steps checklist."),
+        rep("skill-code-reviewer", "Strict code review", "code-reviewer", "Locate security vulnerabilities, concurrency races, and edge-case defects by P0/P1/P2 priority and provide minimal fix patches.", "Engineering", "# Strict code review checklist\n- Grade findings as P0 (blocking/security), P1 (logic defects/performance), or P2 (maintainability).\n- Focus on null/empty edge cases, concurrency locks, authorization bypasses, swallowed errors, and resource leaks.\n- For each issue, give the exact code location and the smallest viable fix."),
+        rep("skill-concise-cn", "Concise expression", "concise-expression", "Cut filler and pleasantries, get straight to the point, and prefer short sentences and structured lists.", "Writing & formatting", "# Concise expression constraints\n- No opening pleasantries and no restating the question.\n- Prefer numbered lists and Markdown tables for complex information.\n- If a key premise is missing, give the best default answer first, then add 1-2 clarifying questions."),
+        rep("preset-concise-en", "Ultra-Concise English", "concise", "Reply with conclusions and key points only; no pleasantries or preamble.", "General", "Always reply in English; lead with the conclusion, key evidence, and actionable plan. No pleasantries or redundant preamble."),
+        rep("preset-concise-zh", "Ultra-Concise English", "concise", "Reply with conclusions and key points only; no pleasantries or preamble.", "General", "Always reply in English; lead with the conclusion, key evidence, and actionable plan. No pleasantries or redundant preamble."),
+        rep("preset-arch-review", "Architecture & Risk Review", "arch-review", "Review across stability, edge cases, security, and performance.", "Engineering", "When analyzing a technical plan, check edge cases, concurrency races, permission security, and resource usage first; call out trade-offs, potential risks, and actionable fixes."),
+        rep("preset-fact-check", "Cross Fact-Check", "fact-check", "Flag flaws in prior statements or premises before adding new conclusions.", "Review", "If the shared context or prior members' statements contain factual errors, logical contradictions, flawed assumptions, or omissions, point them out and correct them one by one before giving your additional judgment."),
+        rep("preset-deep-research", "Deep Research Report", "research", "Structured background, multi-dimension comparison table, core conclusions, and sources.", "Research", "Answer as a structured research report: 1) core conclusion summary (max 3); 2) key-dimension comparison table; 3) risks and blind spots; 4) recommended next actions."),
+        rep("preset-code-refactor", "Code Refactoring Expert", "refactor", "Focus on readability, modularity, type safety, and minimal-change principles.", "Engineering", "When reviewing or refactoring code, follow minimal-change principles: eliminate hidden bugs, edge-case flaws, and duplicated logic first, keep interfaces backward compatible, and include key change notes and test suggestions."),
+    )
+    return skills.map { sk ->
+        val legacy = containsCjk(sk.name) || containsCjk(sk.description) ||
+            containsCjk(sk.category) || containsCjk(sk.content) || containsCjk(sk.slug)
+        val replacement = if (legacy) replacements.firstOrNull { it.id == sk.id } else null
+        if (replacement == null) {
+            sk
+        } else {
+            sk.copy(
+                name = replacement.name,
+                slug = replacement.slug,
+                description = replacement.description,
+                category = replacement.category,
+                content = replacement.content,
+            )
+        }
+    }
+}
+
 /** A skill can be attached only while it is enabled in the library. */
 fun isSkillAttachSelectable(skill: SkillRecord?): Boolean =
     skill != null && skill.id.isNotEmpty() && skill.enabled

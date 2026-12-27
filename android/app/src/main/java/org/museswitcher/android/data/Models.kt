@@ -81,15 +81,36 @@ val DEFAULT_QUICK_PROMPTS = listOf(
     ),
 )
 
+/** True when text contains Han or Hangul (legacy pre-English-only copy). */
+fun containsCjk(text: String): Boolean = text.any { c ->
+    c in '\u4e00'..'\u9fff' || c in '\u3400'..'\u4dbf' || c in '\uac00'..'\ud7a3'
+}
+
+/** English replacements for every quick-prompt id ever seeded by default. */
+val LEGACY_QUICK_PROMPT_REPLACEMENTS: List<QuickPromptRecord> = DEFAULT_QUICK_PROMPTS + listOf(
+    QuickPromptRecord("qp-verify", "Verify sources", "Verify the key facts and data sources in the above conclusions one by one, and flag anything uncertain:"),
+    QuickPromptRecord("qp-table", "Convert to a table", "Organize the above information into a structured Markdown comparison table highlighting the differences and conclusions:"),
+    QuickPromptRecord("qp-continue", "Go deeper", "Continue developing the current line of thinking in detail, adding an actionable plan and potential risks:"),
+    QuickPromptRecord("qp-deep", "Go deeper", "Based on the conclusion just reached, analyze the underlying causes, potential risks, and actionable options in greater depth."),
+)
+
 // English-only UI: user-created prompts are used exactly as stored and
-// backups stay portable. Unmodified built-in prompts persisted by older
-// versions (bilingual labels ending in " / <English label>") are migrated
-// to the current English defaults.
+// backups stay portable. Built-in prompts persisted by older versions
+// (bilingual labels, or Chinese/Korean copy under a known default id) are
+// migrated to the current English defaults; custom prompts never change.
 @Suppress("UNUSED_PARAMETER")
 fun QuickPromptRecord.localizedFor(locale: UiLocale): QuickPromptRecord {
-    val englishDefault = DEFAULT_QUICK_PROMPTS.firstOrNull { it.id == id } ?: return this
-    return if (label.endsWith(" / ${englishDefault.label}")) englishDefault else this
+    val englishDefault = LEGACY_QUICK_PROMPT_REPLACEMENTS.firstOrNull { it.id == id } ?: return this
+    return if (label.endsWith(" / ${englishDefault.label}") || containsCjk(label) || containsCjk(content)) {
+        englishDefault
+    } else {
+        this
+    }
 }
+
+/** Migrates legacy seeded quick prompts to English; custom ones untouched. */
+fun migrateLegacyQuickPrompts(prompts: List<QuickPromptRecord>): List<QuickPromptRecord> =
+    prompts.map { it.localizedFor(UiLocale.ENGLISH) }
 
 @Serializable
 data class CookieSpec(

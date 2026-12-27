@@ -8204,6 +8204,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       store.plugins.append(pl); s.mergedPlugins += 1
     }
     store.plugins = ensureBuiltinPlugins(store.plugins)
+    store.skills = migrateLegacyDefaultSkills(store.skills)
+    store.quickPrompts = migrateLegacyQuickPrompts(store.quickPrompts)
     if activeAccountId == nil { activeAccountId = store.accounts.first?.id }
     await syncPluginsToAllViews()
     return s

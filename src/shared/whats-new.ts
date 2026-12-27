@@ -29,6 +29,19 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
+    version: "1.9.9-custom.2",
+    headline: "What's New in v1.9.9-custom.2",
+    items: [
+      {
+        id: "english-legacy-defaults",
+        badge: "ENGLISH ONLY",
+        title: "Legacy Defaults Now English",
+        desc: "Built-in skills, quick prompts and plugin descriptions saved by older versions in Chinese or Korean are automatically migrated to English on launch. Your own custom skills and prompts are never changed.",
+        actionLabel: "Got it",
+      },
+    ],
+  },
+  {
     version: "1.9.9-custom.1",
     headline: "What's New in v1.9.9-custom.1",
     items: [
