@@ -29,6 +29,19 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
+    version: "1.9.9-custom.5",
+    headline: "What's New in v1.9.9-custom.5",
+    items: [
+      {
+        id: "windows-icon-logo",
+        badge: "BRANDING",
+        title: "New Logo on Taskbar and Installer",
+        desc: "The Windows taskbar, tray, shortcuts and installer now use the new Muse Manager logo everywhere, including the setup wizard images.",
+        actionLabel: "Nice",
+      },
+    ],
+  },
+  {
     version: "1.9.9-custom.4",
     headline: "What's New in v1.9.9-custom.4",
     items: [

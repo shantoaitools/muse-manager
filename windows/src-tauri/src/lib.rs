@@ -103,7 +103,11 @@ pub fn run() {
             toggle_main_window(tray.app_handle());
           }
         });
-      if let Some(icon) = app.default_window_icon() {
+      // Explicit embedded logo so tray/taskbar never fall back to a stale
+      // default icon cached from an older install.
+      if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png")) {
+        tray_builder = tray_builder.icon(icon);
+      } else if let Some(icon) = app.default_window_icon() {
         tray_builder = tray_builder.icon(icon.clone());
       }
       let _ = tray_builder.build(app)?;
