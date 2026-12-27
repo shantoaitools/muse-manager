@@ -93,7 +93,7 @@ final class McpGatewayServer: @unchecked Sendable {
     stop()
     do {
       guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
-        setError("无效端口: \(port)")
+        setError("Invalid port: \(port)")
         return
       }
       let params = NWParameters.tcp
@@ -315,7 +315,7 @@ final class McpGatewayServer: @unchecked Sendable {
         "result": [
           "protocolVersion": "2024-11-05",
           "capabilities": ["tools": [:]],
-          "serverInfo": ["name": "muse-switcher-mcp-gateway", "version": "1.0.0"]
+          "serverInfo": ["name": "muse-manager-mcp-gateway", "version": "1.0.0"]
         ]
       ])
     case "notifications/initialized":
@@ -363,7 +363,7 @@ final class McpGatewayServer: @unchecked Sendable {
     return [
       [
         "name": "muse_list_accounts",
-        "description": "List signed-in Meta Muse accounts in Muse Switcher with remaining quota and current status.",
+        "description": "List signed-in Meta Muse accounts in Muse Manager with remaining quota and current status.",
         "inputSchema": ["type": "object", "properties": [:]]
       ],
       [
@@ -391,7 +391,7 @@ final class McpGatewayServer: @unchecked Sendable {
       ],
       [
         "name": "muse_switch_account",
-        "description": "Switch the active foreground account in Muse Switcher.",
+        "description": "Switch the active foreground account in Muse Manager.",
         "inputSchema": [
           "type": "object",
           "properties": [

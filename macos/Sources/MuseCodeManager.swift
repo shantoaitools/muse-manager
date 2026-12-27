@@ -159,7 +159,7 @@ enum MuseCodeManager {
     if let p = provider {
       let cleanBase = normalizeBaseUrl(p.baseUrl)
       if cleanBase.isEmpty {
-        throw NSError(domain: "MuseCode", code: 1, userInfo: [NSLocalizedDescriptionKey: "Base URL 不能为空"])
+        throw NSError(domain: "MuseCode", code: 1, userInfo: [NSLocalizedDescriptionKey: "Base URL must not be empty"])
       }
       if let pBase = proxyBaseUrl, !pBase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         root["endpoint_transport"] = [
@@ -201,7 +201,7 @@ enum MuseCodeManager {
     let settingsURL = settingsFileURL()
     let backupURL = backupFileURL()
     guard fm.fileExists(atPath: backupURL.path) else {
-      throw NSError(domain: "MuseCode", code: 2, userInfo: [NSLocalizedDescriptionKey: "未找到自动备份文件"])
+      throw NSError(domain: "MuseCode", code: 2, userInfo: [NSLocalizedDescriptionKey: "No automatic backup file found"])
     }
     let data = try Data(contentsOf: backupURL)
     try fm.createDirectory(at: settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -229,7 +229,7 @@ enum MuseCodeManager {
           let scheme = url.scheme?.lowercased(),
           scheme == "http" || scheme == "https",
           let host = url.host, !host.isEmpty else {
-      return MuseCodeTestResult(ok: false, latencyMs: 0, statusCode: nil, models: [], message: "Base URL 仅支持有效的 http/https 地址")
+      return MuseCodeTestResult(ok: false, latencyMs: 0, statusCode: nil, models: [], message: "Base URL must be a valid http/https address")
     }
     var req = URLRequest(url: url)
     req.httpMethod = "GET"
@@ -271,8 +271,8 @@ enum MuseCodeManager {
         }
       }
       let msg = models.isEmpty
-        ? "连接成功（\(elapsed)ms），未返回模型列表"
-        : "连接成功（\(elapsed)ms），拉取到 \(models.count) 个模型"
+        ? "Connected (\(elapsed)ms); no model list returned"
+        : "Connected (\(elapsed)ms); fetched \(models.count) models"
       return MuseCodeTestResult(ok: true, latencyMs: elapsed, statusCode: statusCode, models: models, message: msg)
     } catch {
       let elapsed = max(1, Int(Date().timeIntervalSince(start) * 1000.0))
@@ -281,7 +281,7 @@ enum MuseCodeManager {
         latencyMs: elapsed,
         statusCode: nil,
         models: [],
-        message: "连接失败：\(error.localizedDescription)"
+        message: "Connection failed: \(error.localizedDescription)"
       )
     }
   }

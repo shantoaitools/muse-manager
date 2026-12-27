@@ -18,15 +18,15 @@ let AUTO_ROUTE_COOLDOWN_MS: Int64 = 120_000
 func evaluateAccountQuota(_ acc: MuseAccountRecord) -> AccountQuotaEval {
   func isDepleted(_ s: String?) -> Bool {
     let v = (s ?? "").lowercased()
-    return v.contains("已用尽") || v.contains("耗尽") || v.contains("depleted") || v == "0%" || v == "已使用 100%"
+    return v.contains("depleted") || v.contains("exhausted") || v == "0%" || v.contains("100% used")
   }
   func isLow(_ s: String?) -> Bool {
     let v = (s ?? "").lowercased()
-    return v.contains("偏低") || v.contains("low")
+    return v.contains("low")
   }
   func isUnlimited(_ s: String?) -> Bool {
     let v = (s ?? "").lowercased()
-    return v.contains("无限") || v.contains("unlimited")
+    return v.contains("unlimited") || v.contains("∞")
   }
 
   if let d = acc.quotaDetail {
@@ -73,8 +73,7 @@ func parseAtMentions(_ content: String, eligible: [EligibleMember]) -> (mentionA
     if i > 0 && isAlnum(chars[i - 1]) { i += 1; continue }
     let after = String(chars[(i + 1)...])
     let lowerAfter = after.lowercased()
-    if after.hasPrefix("全体成员") || after.hasPrefix("全体") || after.hasPrefix("所有人") ||
-      (lowerAfter.hasPrefix("all") && !isAlnum(after.dropFirst(3).first)) {
+    if lowerAfter.hasPrefix("all") && !isAlnum(after.dropFirst(3).first) {
       mentionAll = true
       i += 1
       continue
@@ -103,7 +102,7 @@ func parseAtMentions(_ content: String, eligible: [EligibleMember]) -> (mentionA
 }
 
 func stripRoutingMentions(_ content: String, eligible: [EligibleMember]) -> String {
-  let aliases = (eligible.map(\.alias) + ["全体成员", "全体", "所有人", "all", "muse", "api", "cli"]).sorted { $0.count > $1.count }
+  let aliases = (eligible.map(\.alias) + ["all", "muse", "api", "cli"]).sorted { $0.count > $1.count }
   let chars = Array(content)
   var out = ""
   var i = 0
@@ -141,38 +140,38 @@ func buildGroupMemberPrompt(
 
   var sys: [String] = []
   if includeKnowledge {
-    if !myRole.isEmpty { sys.append("你的群聊角色：\(myRole)（请侧重从该视角回答）。") }
+    if !myRole.isEmpty { sys.append("Your group-chat role: \(myRole) (please answer mainly from that perspective).") }
     let ctx = group.sharedContext.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !ctx.isEmpty { sys.append("[共享上下文]\n\(ctx.prefix(3200))") }
+    if !ctx.isEmpty { sys.append("[Shared context]\n\(ctx.prefix(3200))") }
     if !enabledSkills.isEmpty {
-      let lines = enabledSkills.map { "- 《\($0.name)》：\($0.content)" }.joined(separator: "\n")
-      sys.append("[已启用技能]\n\(lines.prefix(4200))")
+      let lines = enabledSkills.map { "- “\($0.name)”: \($0.content)" }.joined(separator: "\n")
+      sys.append("[Enabled skills]\n\(lines.prefix(4200))")
     }
   }
   if group.workflowMode == "a2a_relay" && hopDepth < group.maxRelayHops {
     let peers = eligible.filter { $0.key != memberKey }.map { "@\($0.alias)" }
     if !peers.isEmpty {
-      sys.append("[A2A 接力规则] 你是「\(memberAlias)」。若需要其他成员补充或验证，可在回复末尾用 \(peers.joined(separator: " / ")) 点名接力（剩余 \(group.maxRelayHops - hopDepth) 跳）。")
+      sys.append("[A2A relay rules] You are “\(memberAlias)”. If another member should add to or verify your reply, name them at the end of your reply using \(peers.joined(separator: " / ")) to hand off (\(group.maxRelayHops - hopDepth) hops remaining).")
     }
   }
   if let st = stageInstruction?.trimmingCharacters(in: .whitespacesAndNewlines), !st.isEmpty {
-    sys.append("[阶段要求]\n\(st)")
+    sys.append("[Stage requirements]\n\(st)")
   }
   let sysPrompt = sys.joined(separator: "\n\n")
   if sysPrompt.isEmpty { return ("", cleanQ, cleanQ) }
-  let combined = [sysPrompt, "[当前问题]\n\(cleanQ)", "（请直接回答「当前问题」，不要复述上方方括号标题）"].joined(separator: "\n\n")
+  let combined = [sysPrompt, "[Current question]\n\(cleanQ)", "(Answer the \"Current question\" directly; do not repeat the bracketed headings above)"].joined(separator: "\n\n")
   return (sysPrompt, cleanQ, combined)
 }
 
 func buildReviewStageInstruction(stage: String, draftText: String, draftAuthor: String, critiques: [(String, String)] = []) -> String {
   if stage == "draft" {
-    return "你负责「方案初稿」阶段：请先给出一份结构清晰、可落地的首版方案或核心解答，供后续成员交叉评审。"
+    return "You are responsible for the “Initial draft” stage: first provide a clearly structured, actionable first version of the plan or core answer for the following members to cross-review."
   }
   if stage == "critique" {
-    return "你负责「交叉评审」阶段。以下是「\(draftAuthor)」提交的方案初稿：\n---\n\(draftText.prefix(3500))\n---\n请重点指出遗漏、边界风险或可优化点，并提出具体改进建议。"
+    return "You are responsible for the “Cross-review” stage. Below is the initial draft submitted by “\(draftAuthor)”:\n---\n\(draftText.prefix(3500))\n---\nFocus on pointing out omissions, edge-case risks, or areas for improvement, and propose concrete improvements."
   }
-  let summary = critiques.map { "【\($0.0) 评审意见】\n\($0.1.prefix(1800))" }.joined(separator: "\n\n")
-  return "你负责「综合定稿」阶段。以下是「\(draftAuthor)」初稿与评审意见：\n--- 初稿 ---\n\(draftText.prefix(2500))\n--- 评审意见 ---\n\(summary.prefix(4000))\n---\n请吸收合理建议输出最终定稿结论。"
+  let summary = critiques.map { "[\($0.0) review comments]\n\($0.1.prefix(1800))" }.joined(separator: "\n\n")
+  return "You are responsible for the “Final synthesis” stage. Below are the initial draft by “\(draftAuthor)” and the review comments:\n--- Initial draft ---\n\(draftText.prefix(2500))\n--- Review comments ---\n\(summary.prefix(4000))\n---\nIncorporate the sound suggestions and output the final conclusion."
 }
 
 func buildCommanderStageInstruction(
@@ -186,34 +185,34 @@ func buildCommanderStageInstruction(
 ) -> String {
   if stage == "dispatch" {
     let roster = peers.enumerated().map { idx, p in
-      let roleStr = p.role.isEmpty ? "" : "（角色：\(p.role)）"
+      let roleStr = p.role.isEmpty ? "" : " (role: \(p.role))"
       return "\(idx + 1). @\(p.alias)\(roleStr)"
     }.joined(separator: "\n")
     return [
-      "你担任本轮「总指挥官（\(commanderAlias)）」，负责拆解任务并派活给以下专家成员：",
+      "You are the “Commander (\(commanderAlias))” for this round, responsible for breaking down the task and assigning work to the following expert members:",
       roster,
-      "请输出清晰的任务拆解与分工方案，明确每位成员 @成员名 的子任务目标、关注边界与交付要求，篇幅精炼可执行。",
+      "Output a clear task breakdown and assignment plan, specifying each member’s subtask goal (as @member-name), scope boundaries, and deliverable requirements. Keep it concise and actionable.",
     ].joined(separator: "\n")
   }
   if stage == "execute" {
-    let roleSuffix = workerRole.isEmpty ? "" : "，角色：\(workerRole)"
+    let roleSuffix = workerRole.isEmpty ? "" : ", role: \(workerRole)"
     return [
-      "你正在执行总指挥官「\(commanderAlias)」分配的专家子任务（你是「\(workerAlias)」\(roleSuffix)）。",
-      "--- 指挥官分工方案 ---",
+      "You are carrying out the expert subtask assigned by Commander “\(commanderAlias)” (you are “\(workerAlias)”\(roleSuffix)).",
+      "--- Commander assignment plan ---",
       String(planText.prefix(3200)),
       "---",
-      "请聚焦分配给你的子任务与专业视角，给出扎实、可验证的具体成果或分析，无需重复他人的部分。",
+      "Focus on your assigned subtask and professional perspective. Provide solid, verifiable results or analysis; do not repeat other members’ parts.",
     ].joined(separator: "\n")
   }
-  let resultsText = workerResults.map { "【\($0.0) 交付成果】\n\($0.1.prefix(2000))" }.joined(separator: "\n\n")
+  let resultsText = workerResults.map { "[\($0.0) deliverable]\n\($0.1.prefix(2000))" }.joined(separator: "\n\n")
   return [
-    "你是总指挥官「\(commanderAlias)」，现进入「汇总拍板」阶段。",
-    "--- 你之前的分工方案 ---",
+    "You are Commander “\(commanderAlias)”, now entering the “Synthesis and decision” stage.",
+    "--- Your previous assignment plan ---",
     String(planText.prefix(1600)),
-    "--- 各专家交付成果 ---",
+    "--- Expert deliverables ---",
     String(resultsText.prefix(4800)),
     "---",
-    "请整合所有专家交付内容，裁决分歧、补齐衔接，输出最终可执行的综合结论与行动清单。",
+    "Integrate all expert deliverables, resolve disagreements, fill any gaps, and output the final actionable synthesis and action list.",
   ].joined(separator: "\n")
 }
 
@@ -223,13 +222,13 @@ func buildDiscussionRoundInstruction(
   memberAlias: String,
   prevRoundReplies: [(String, String)]
 ) -> String {
-  let prevSummary = prevRoundReplies.map { "【\($0.0)】\n\($0.1.prefix(1500))" }.joined(separator: "\n\n")
+  let prevSummary = prevRoundReplies.map { "[\($0.0)]\n\($0.1.prefix(1500))" }.joined(separator: "\n\n")
   let isFinal = roundIndex >= totalRounds
   let tail = isFinal
-    ? "这是最后一轮：请直接针对分歧点收敛共识，给出你修正后的最终核心立场与落地建议（不要重复客套）。"
-    : "请直接回应其他成员的观点：指出你认同/质疑的地方、补充关键遗漏，推动讨论向可执行结论收敛。"
+    ? "This is the final round: converge directly on the points of disagreement and give your revised final core position and actionable recommendations (no repeated pleasantries)."
+    : "Respond directly to the other members’ views: point out what you agree with or question, fill key gaps, and move the discussion toward an actionable conclusion."
   return [
-    "当前进入多轮托管讨论第 \(roundIndex)/\(totalRounds) 轮（你是「\(memberAlias)」）。以下是上一轮各成员的观点：",
+    "This is round \(roundIndex)/\(totalRounds) of the multi-round managed discussion (you are “\(memberAlias)”). Below are the members’ views from the previous round:",
     "---",
     String(prevSummary.prefix(4200)),
     "---",
@@ -243,10 +242,10 @@ func summarizeLatestRound(_ group: GroupChatRecord) -> String? {
   let replies = group.messages[(lastUserIdx + 1)...].filter { $0.role == "assistant" && $0.status == "done" && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
   guard !replies.isEmpty else { return nil }
   let topic = userMsg.content.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).prefix(42)
-  var lines = ["[本轮结论汇总 · \(topic)]"]
+  var lines = ["[Round conclusion summary · \(topic)]"]
   for r in replies {
     let snip = r.content.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).prefix(320)
-    let st = r.stageLabel.map { "（\($0)）" } ?? ""
+    let st = r.stageLabel.map { " (\($0))" } ?? ""
     lines.append("- \(r.senderName)\(st): \(snip)")
   }
   return lines.joined(separator: "\n")

@@ -73,7 +73,7 @@ final class MuseCodeProxyServer: @unchecked Sendable {
       let params = NWParameters.tcp
       params.allowLocalEndpointReuse = true
       guard let nwPort = NWEndpoint.Port(rawValue: UInt16(requestedPort)) else {
-        throw AppError("代理端口无效")
+        throw AppError("Invalid proxy port")
       }
       params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
       let l = try NWListener(using: params)
@@ -293,7 +293,7 @@ final class MuseCodeProxyServer: @unchecked Sendable {
   }
 
   private func sendJsonError(_ conn: NWConnection, status: Int, message: String) async {
-    let payload: [String: Any] = ["error": ["message": message, "type": "muse_switcher_proxy_error"]]
+    let payload: [String: Any] = ["error": ["message": message, "type": "muse_manager_proxy_error"]]
     let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"error\":\"proxy_error\"}".utf8)
     let head = "HTTP/1.1 \(status) Error\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
     var full = Data(head.utf8)
@@ -344,7 +344,7 @@ final class MuseCodeProxyServer: @unchecked Sendable {
     }
 
     if req.path == "/health" || req.path == "/v1/health" {
-      let body = Data("{\"ok\":true,\"service\":\"muse-switcher-proxy\"}".utf8)
+      let body = Data("{\"ok\":true,\"service\":\"muse-manager-proxy\"}".utf8)
       let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
       var full = Data(head.utf8)
       full.append(body)
@@ -356,12 +356,12 @@ final class MuseCodeProxyServer: @unchecked Sendable {
     let provider = lock.withLock { activeProvider }
 
     guard let provider else {
-      await sendJsonError(conn, status: 503, message: "Muse Switcher 本地代理未选定激活的第三方供应商，请先在 Muse Code 标签页启用一个供应商。")
+      await sendJsonError(conn, status: 503, message: "The Muse Manager local proxy has no active third-party provider selected. Enable a provider in the Muse Code tab first.")
       return
     }
 
     guard let targetURL = resolveUpstreamURL(baseUrl: provider.baseUrl, requestPath: req.path) else {
-      await sendJsonError(conn, status: 500, message: "上游 Base URL 无效：\(provider.baseUrl)")
+      await sendJsonError(conn, status: 500, message: "Invalid upstream Base URL: \(provider.baseUrl)")
       return
     }
 
@@ -523,7 +523,7 @@ final class MuseCodeProxyServer: @unchecked Sendable {
         respData.reserveCapacity(min(65536, max(0, Int(httpResp?.expectedContentLength ?? 0))))
         for try await byte in bytes {
           if respData.count >= Self.maxResponseBodyBytes {
-            await sendJsonError(conn, status: 502, message: "上游响应体超过 16MB 安全上限")
+            await sendJsonError(conn, status: 502, message: "Upstream response body exceeds the 16 MB safety limit")
             return
           }
           respData.append(byte)
@@ -567,7 +567,7 @@ final class MuseCodeProxyServer: @unchecked Sendable {
       }
     } catch {
       lock.withLock { lastError = error.localizedDescription }
-      await sendJsonError(conn, status: 502, message: "上游请求失败：\(error.localizedDescription)")
+      await sendJsonError(conn, status: 502, message: "Upstream request failed: \(error.localizedDescription)")
     }
   }
 }

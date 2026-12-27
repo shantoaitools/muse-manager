@@ -20,12 +20,38 @@ private func isSafeExternalHttpUrl(_ url: URL) -> Bool {
   return !(url.host ?? "").isEmpty
 }
 
+/// Home page for an account container, used only when no last-known
+/// muse.ai URL has been remembered for the account yet.
+let museHomeUrl = URL(string: "https://muse.ai/")!
+
+/// Returns the URL only if it is a restorable muse.ai page (https on
+/// muse.ai or a subdomain). Anything else (about:blank, the local recovery
+/// card, external/auth-provider pages) is never remembered or reloaded.
+func validatedMuseRestoreUrl(_ url: URL?) -> URL? {
+  guard let url, url.scheme?.lowercased() == "https" else { return nil }
+  let host = (url.host ?? "").lowercased()
+  guard host == "muse.ai" || host.hasSuffix(".muse.ai") else { return nil }
+  return url
+}
+
 private let SIDEBAR_WIDTH: CGFloat = 284
 private let TOP_BAR_HEIGHT: CGFloat = 44
 private let ACCOUNT_SUBBAR_HEIGHT: CGFloat = 78 // 44px main subbar + 34px quick-prompt bar
 private let SPLIT_HEADER_HEIGHT: CGFloat = 32
 private let SPLIT_DIVIDER_WIDTH: CGFloat = 6
 private let MAX_WARM_VIEWS = 8
+
+// Exact prompts for the chat Transfer feature (export in the current chat,
+// import in a new chat in the target account). Keep in sync with Windows.
+private let transferExportPrompt = """
+[Muse Manager Transfer] Please create ONE complete export/backup file of ONLY this specific chat and attach it to your reply as a downloadable file.
+
+Requirements:
+- Cover this chat from the very beginning to now: the full transcript (every user and assistant message), all decisions, files/attachments shared or produced, current progress, pending items, blockers, and the exact next step. Do not include any other chat or account-wide data.
+- Prefer a single .zip named muse-chat-transfer-<short-topic>.zip containing chat-export.md (progress summary, decisions, pending items, and the exact next step at the top, then the full transcript), manifest.md, and attachments/ with copies of every file/attachment you can include. If a .zip is not possible, attach one .md file using the same name pattern, containing everything and explicitly listing anything you could not include and why.
+- Attach the file to this reply and add only a one-line confirmation naming the file. Do not ask follow-up questions.
+"""
+private let transferImportPrompt = "[Muse Manager Transfer] Import and read the attached complete chat export file. It contains the full previous chat, its files/attachments, decisions, progress, pending items, and the exact next step. Understand what was being worked on and how far it progressed, briefly confirm what you understood and the next step, then continue from exactly where the previous chat left off. Do not restart work that is already done."
 
 @MainActor
 final class ShellWebView: WKWebView {
@@ -59,6 +85,15 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
   var suspendTask: Task<Void, Never>?
   var lastUsedMs: Int64 = nowMs()
   var failRetryCount: Int = 0
+  /// Last validated muse.ai URL seen in this container, so a reload after
+  /// idle eviction, a navigation failure, or a WebContent termination
+  /// returns to the same chat instead of the home page.
+  var lastKnownUrl: URL?
+  /// When this view last left the foreground (0 while foreground/never
+  /// backgrounded); drives the long-idle health check on switch-back.
+  var backgroundedAtMs: Int64 = 0
+  var restoreTask: Task<Void, Never>?
+  var lastNavigationError: String?
   private var popupWindows: [NSWindow] = []
   private var pendingPopupWindows: Set<ObjectIdentifier> = []
   private var activeDownloads: [ObjectIdentifier: (id: String, url: URL)] = [:]
@@ -102,6 +137,9 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
   }
 
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    if webView === self.webView {
+      controller?.rememberAccountUrl(accountId, webView.url)
+    }
     // Reveal deferred popup window ONLY when it actually commits a real web page (never for download-only popups!)
     if webView !== self.webView,
        let win = popupWindows.first(where: { $0.contentView === webView }),
@@ -127,7 +165,9 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
     }
     ready = true
     failRetryCount = 0
+    lastNavigationError = nil
     let accId = self.accountId
+    controller?.noteAccountPageLoaded(accId, url: webView.url)
     controller?.emitSnapshot()
     Task { @MainActor [weak self] in
       guard let self, let ctrl = self.controller else { return }
@@ -151,35 +191,39 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
   }
 
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    guard webView === self.webView else { return }
     handleNavigationError(error)
   }
 
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+    guard webView === self.webView else { return }
     handleNavigationError(error)
   }
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    guard webView === self.webView else { return }
     ready = false
     hasPaintedOnce = false
     guard let ctrl = controller else { return }
     if isForeground || ctrl.isActiveAccount(accountId) {
-      renderRecoveryCard(reason: "容器渲染进程意外中断，已自动尝试恢复")
-      let accId = self.accountId
-      Task { @MainActor [weak self] in
-        try? await Task.sleep(nanoseconds: 1_000_000_000)
-        guard let self, let c = self.controller, c.isWarmViewCurrent(accId, view: self), !self.ready else { return }
-        self.webView.load(URLRequest(url: URL(string: "https://muse.ai/")!))
-      }
+      // Reload the last-known chat URL with the shared bounded retry
+      // sequence; the recovery card appears only if that is exhausted.
+      ctrl.scheduleAccountRestore(accountId, entry: self, reason: .processTermination, force: true)
     } else {
       ctrl.evictBrokenWarmView(accountId, view: self)
     }
   }
 
-  private func renderRecoveryCard(reason: String) {
+  /// Shown only after the bounded automatic retries are exhausted. The
+  /// Reload button returns to the remembered chat URL, not the home page.
+  func renderRecoveryCard(reason: String, reloadUrl: URL) {
     let escaped = reason
       .replacingOccurrences(of: "&", with: "&amp;")
       .replacingOccurrences(of: "<", with: "&lt;")
       .replacingOccurrences(of: ">", with: "&gt;")
+    let target = (validatedMuseRestoreUrl(reloadUrl) ?? museHomeUrl).absoluteString
+      .replacingOccurrences(of: "\\", with: "\\\\")
+      .replacingOccurrences(of: "'", with: "\\'")
     let html = """
     <!doctype html><html><head><meta charset="utf-8"><style>
     body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f8fafc;color:#0f172a;}
@@ -187,7 +231,7 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
     h3{margin:0 0 8px;font-size:16px;}p{margin:0 0 18px;font-size:13px;color:#475569;line-height:1.6;}
     button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:9px 18px;font-size:13px;font-weight:600;cursor:pointer;}
     button:hover{background:#1d4ed8;}
-    </style></head><body><div class="card"><h3>账号容器连接中断</h3><p>\(escaped)</p><button onclick="location.href='https://muse.ai/'">一键自愈重载</button></div></body></html>
+    </style></head><body><div class="card"><h3>Connection interrupted</h3><p>\(escaped)</p><button onclick="location.href='\(target)'">Reload</button></div></body></html>
     """
     webView.loadHTMLString(html, baseURL: nil)
   }
@@ -197,19 +241,23 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
     if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
     ready = false
     hasPaintedOnce = false
+    lastNavigationError = nsErr.localizedDescription
     guard let ctrl = controller else { return }
+    // The failing URL is the page the user was headed to; remember it so
+    // retries (and the recovery card) return there instead of home.
+    if let failing = nsErr.userInfo[NSURLErrorFailingURLErrorKey] as? URL {
+      ctrl.rememberAccountUrl(accountId, failing)
+    }
     if isForeground || ctrl.isActiveAccount(accountId) {
-      if failRetryCount < 1 {
-        failRetryCount += 1
-        let accId = self.accountId
-        Task { @MainActor [weak self] in
-          try? await Task.sleep(nanoseconds: 1_200_000_000)
-          guard let self, let c = self.controller, c.isWarmViewCurrent(accId, view: self), !self.ready else { return }
-          self.webView.load(URLRequest(url: URL(string: "https://muse.ai/")!))
-        }
-      } else {
-        renderRecoveryCard(reason: "页面加载失败（\(nsErr.localizedDescription)）。请检查该账号的代理节点或网络连接后重试。")
+      if ctrl.isAccountRestoreInProgress(accountId) {
+        // The running restore sequence owns retries/backoff and will
+        // re-check health; do not start a competing reload loop.
+        return
       }
+      ctrl.scheduleAccountRestore(
+        accountId, entry: self, reason: .navigationFailure,
+        initialError: nsErr.localizedDescription, force: true
+      )
     } else {
       ctrl.evictBrokenWarmView(accountId, view: self)
     }
@@ -284,7 +332,7 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
       backing: .buffered,
       defer: false
     )
-    popWin.title = "Muse · 授权 / 独立窗口"
+    popWin.title = "Muse · Authorization / Standalone Window"
     popWin.center()
     popWin.isReleasedWhenClosed = false
     let popWv = WKWebView(frame: popWin.contentView?.bounds ?? NSRect(x: 0, y: 0, width: w, height: h), configuration: configuration)
@@ -539,8 +587,39 @@ private final class MobileMirrorView: NSObject, WKNavigationDelegate {
   }
 }
 
+/// Snapshot of the latest chat Transfer job, reported to the mobile relay
+/// via relay.transferStatus. Status is "running", "succeeded", or "failed";
+/// the absence of a job is reported as "idle".
+private struct TransferJobState {
+  var id: String
+  var status: String
+  var message: String
+  var sourceAccountId: String?
+  var targetAccountId: String?
+  var targetAlias: String?
+  var exportPath: String?
+  var exportFilename: String?
+  var startedAtMs: Int64
+  var updatedAtMs: Int64
+  var finishedAtMs: Int64?
+}
+
 @MainActor
 final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate, UNUserNotificationCenterDelegate {
+  /// Background/idle duration after which a warm view gets a wake +
+  /// health check on return (matches the idle-eviction threshold).
+  static let idleRestoreThresholdMs: Int64 = 4 * 60 * 1000
+  /// Bounded reload attempts per restore sequence, with backoff before
+  /// each attempt. A healthy page is never reloaded.
+  static let restoreMaxReloads = 3
+  static let restoreBackoffSeconds: [Double] = [2, 5, 12]
+  static let restoreCooldownMs: Int64 = 30 * 1000
+  /// Foreground watchdog grace: the exact error-boundary page must still
+  /// be showing this long after first detection (the probe timer runs
+  /// every 5s, so at least two sightings) before the watchdog reloads it.
+  /// Switch-back detection is immediate instead.
+  static let errorBoundaryGraceMs: Int64 = 8 * 1000
+
   private var window: NSWindow!
   var mainWindow: NSWindow? { window }
   private var containerView: NSView!
@@ -574,6 +653,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   private var warmPool: [String: WarmMuseView] = [:]
   private var accountErrors: [String: String] = [:]
+  /// In-memory last-known muse.ai URL per account. Survives idle eviction
+  /// of the WKWebView within the session so a cold return reopens the same
+  /// chat; deliberately not persisted (a fresh launch starts at home).
+  private var lastKnownAccountUrls: [String: URL] = [:]
+  private var restoreInProgressIds: Set<String> = []
+  private var restoreGeneration: [String: Int] = [:]
+  private var restoreCooldownUntilMs: [String: Int64] = [:]
+  /// Foreground watchdog episode state for the exact error-boundary page:
+  /// first sighting (grace clock) and exhausted-sequence cooldown.
+  private var errorBoundaryFirstSeenMs: [String: Int64] = [:]
+  private var errorBoundaryExhaustedUntilMs: [String: Int64] = [:]
+  private var appBackgroundedAtMs: Int64 = 0
   private var accountBotStates: [String: String] = [:]
   private var syncingAccountIds: Set<String> = []
   private var typedEmailHints: [String: String] = [:]
@@ -601,6 +692,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private var relayVaultLatchedAccounts: Set<String> = []
   private var dispatchedEmergencyFiles: [String] = []
   private var relayVaultInFlight: Bool = false
+  private var transferInProgress: Bool = false
+  private var skillAttachInProgress: Bool = false
+  /// Latest Transfer job (desktop- or mobile-relay-initiated), kept after
+  /// it finishes so relay.transferStatus can report the final result to a
+  /// phone that reconnects or reloads mid-transfer. In-memory only.
+  private var transferJob: TransferJobState? = nil
+  /// Muse Network engine guards: one run loop and one planning job per
+  /// project, plus the accounts a network dispatch is currently driving
+  /// (Transfer/Skills attach refuse those accounts).
+  private var networkRunningProjects: Set<String> = []
+  private var networkPlanningProjects: Set<String> = []
+  private var networkActiveAccounts: Set<String> = []
   private var relayVaultLastScanMs: Int64 = 0
   private var downloadItems: [DownloadItemRecord] = []
   private var liveDownloads: [String: WKDownload] = [:]
@@ -639,6 +742,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       self.activeAccountId = store.accounts.first?.id
     }
     self.activeGroupId = store.groupChats.first?.id
+    // Muse Network: a run cannot survive an app restart. Park interrupted
+    // runs as paused and reset in-flight tasks to pending so Resume
+    // re-dispatches them honestly instead of faking completion.
+    var networkRecovered = false
+    for i in store.networkProjects.indices where store.networkProjects[i].status == "running" {
+      store.networkProjects[i].status = "paused"
+      for j in store.networkProjects[i].tasks.indices
+      where store.networkProjects[i].tasks[j].status == "running" {
+        store.networkProjects[i].tasks[j].status = "pending"
+        store.networkProjects[i].tasks[j].error = ""
+      }
+      store.networkProjects[i].activityLog.append(NetworkActivityEntry(
+        atMs: nowMs(),
+        message: "Run interrupted by an app restart; it is paused. Resume to continue — in-flight tasks were reset to pending."
+      ))
+      networkRecovered = true
+    }
+    if networkRecovered {
+      StorePersistence.saveAtomic(store, to: storeUrl)
+    }
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -696,6 +819,46 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     return true
   }
 
+  func applicationWillResignActive(_ notification: Notification) {
+    noteAppBackgrounded()
+  }
+
+  func applicationDidBecomeActive(_ notification: Notification) {
+    checkAppForegroundRestore()
+  }
+
+  func windowDidMiniaturize(_ notification: Notification) {
+    noteAppBackgrounded()
+  }
+
+  func windowDidDeminiaturize(_ notification: Notification) {
+    checkAppForegroundRestore()
+  }
+
+  private func noteAppBackgrounded() {
+    if appBackgroundedAtMs == 0 { appBackgroundedAtMs = nowMs() }
+    if let id = activeAccountId, let entry = warmPool[id] {
+      rememberAccountUrl(id, entry.webView.url)
+    }
+  }
+
+  /// Returning to the app after a long absence can leave the foreground
+  /// page on a dead connection even though it was never switched away;
+  /// run the same wake + health check used for account switch-back.
+  private func checkAppForegroundRestore() {
+    let since = appBackgroundedAtMs
+    appBackgroundedAtMs = 0
+    guard since > 0,
+          let id = activeAccountId, let entry = warmPool[id], entry.isForeground else { return }
+    if nowMs() - since >= Self.idleRestoreThresholdMs {
+      verifyForegroundHealth(id, entry: entry, wasSuspended: entry.bgSuspended, backgroundedAtMs: since, forceIdleCheck: true)
+    } else {
+      // Short absence: no full restore check, but the exact
+      // error-boundary page is still recovered on return.
+      verifyForegroundHealth(id, entry: entry, wasSuspended: entry.bgSuspended, backgroundedAtMs: since)
+    }
+  }
+
   func applicationWillTerminate(_ notification: Notification) {
     isQuitting = true
     probeTimer?.invalidate()
@@ -746,10 +909,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     completionHandler: @escaping @MainActor () -> Void
   ) {
     let alert = NSAlert()
-    alert.messageText = "Muse Switcher"
+    alert.messageText = "Muse Manager"
     alert.informativeText = message
     alert.alertStyle = .informational
-    alert.addButton(withTitle: "确定")
+    alert.addButton(withTitle: "OK")
     if let win = window {
       alert.beginSheetModal(for: win) { _ in completionHandler() }
     } else {
@@ -765,11 +928,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     completionHandler: @escaping @MainActor (Bool) -> Void
   ) {
     let alert = NSAlert()
-    alert.messageText = "请确认"
+    alert.messageText = "Please confirm"
     alert.informativeText = message
     alert.alertStyle = .warning
-    alert.addButton(withTitle: "确定")
-    alert.addButton(withTitle: "取消")
+    alert.addButton(withTitle: "OK")
+    alert.addButton(withTitle: "Cancel")
     if let win = window {
       alert.beginSheetModal(for: win) { resp in
         completionHandler(resp == .alertFirstButtonReturn)
@@ -798,54 +961,54 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let mainMenu = NSMenu()
 
     let appMenuItem = NSMenuItem()
-    let appMenu = NSMenu(title: "Muse Switcher")
-    appMenu.addItem(withTitle: "关于 Muse Switcher", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-    let checkUpdItem = NSMenuItem(title: "检查更新…", action: #selector(handleMenuCheckUpdates), keyEquivalent: "")
+    let appMenu = NSMenu(title: "Muse Manager")
+    appMenu.addItem(withTitle: "About Muse Manager", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+    let checkUpdItem = NSMenuItem(title: "Check for Updates…", action: #selector(handleMenuCheckUpdates), keyEquivalent: "")
     checkUpdItem.target = self
     appMenu.addItem(checkUpdItem)
     appMenu.addItem(.separator())
-    appMenu.addItem(withTitle: "隐藏 Muse Switcher", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+    appMenu.addItem(withTitle: "Hide Muse Manager", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
     appMenu.addItem(.separator())
-    let quitItem = NSMenuItem(title: "退出 Muse Switcher", action: #selector(quitApp), keyEquivalent: "q")
+    let quitItem = NSMenuItem(title: "Quit Muse Manager", action: #selector(quitApp), keyEquivalent: "q")
     quitItem.target = self
     appMenu.addItem(quitItem)
     appMenuItem.submenu = appMenu
     mainMenu.addItem(appMenuItem)
 
     let editMenuItem = NSMenuItem()
-    let editMenu = NSMenu(title: "编辑")
-    editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
-    editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+    let editMenu = NSMenu(title: "Edit")
+    editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+    editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
     editMenu.addItem(.separator())
-    editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-    editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-    editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-    editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
     editMenuItem.submenu = editMenu
     mainMenu.addItem(editMenuItem)
 
     let switchMenuItem = NSMenuItem()
-    let switchMenu = NSMenu(title: "账号")
+    let switchMenu = NSMenu(title: "Accounts")
     for idx in 1...10 {
       let key = idx == 10 ? "0" : "\(idx)"
-      let item = NSMenuItem(title: "切换到账号 \(idx)", action: #selector(handleShortcutSwitch(_:)), keyEquivalent: key)
+      let item = NSMenuItem(title: "Switch to Account \(idx)", action: #selector(handleShortcutSwitch(_:)), keyEquivalent: key)
       item.tag = idx
       item.target = self
       switchMenu.addItem(item)
     }
     for idx in 11...20 {
       let key = idx == 20 ? "0" : "\(idx - 10)"
-      let item = NSMenuItem(title: "切换到账号 \(idx)", action: #selector(handleShortcutSwitch(_:)), keyEquivalent: key)
+      let item = NSMenuItem(title: "Switch to Account \(idx)", action: #selector(handleShortcutSwitch(_:)), keyEquivalent: key)
       item.keyEquivalentModifierMask = [.command, .option]
       item.tag = idx
       item.target = self
       switchMenu.addItem(item)
     }
     switchMenu.addItem(.separator())
-    let prevItem = NSMenuItem(title: "上一个账号", action: #selector(handleShortcutPrev), keyEquivalent: "[")
+    let prevItem = NSMenuItem(title: "Previous Account", action: #selector(handleShortcutPrev), keyEquivalent: "[")
     prevItem.target = self
     switchMenu.addItem(prevItem)
-    let nextItem = NSMenuItem(title: "下一个账号", action: #selector(handleShortcutNext), keyEquivalent: "]")
+    let nextItem = NSMenuItem(title: "Next Account", action: #selector(handleShortcutNext), keyEquivalent: "]")
     nextItem.target = self
     switchMenu.addItem(nextItem)
     switchMenuItem.submenu = switchMenu
@@ -877,16 +1040,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let ver = currentAppVersion()
     updateState.status = "checking"
     updateState.currentVersion = ver
-    updateState.message = "正在检查 GitHub 最新版本…"
+    updateState.message = "Checking GitHub for the latest version…"
     emitSnapshot()
 
     let res = await fetchLatestGithubRelease(currentVersion: ver)
     updateState = res
     if !silent {
       if res.hasUpdate {
-        notice = "发现新版本 v\(res.latestVersion ?? "")，点击顶部「更新」即可自动安装"
+        notice = "New version v\(res.latestVersion ?? "") available; click “Update” at the top to install automatically"
       } else if res.status == "up_to_date" {
-        notice = "当前已是最新版本 v\(ver)"
+        notice = "Already on the latest version v\(ver)"
       } else if let msg = res.message {
         notice = msg
       }
@@ -898,7 +1061,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   func performAutoInstallUpdate() async throws -> ManagerSnapshot {
     guard updateState.hasUpdate, let dlUrl = updateState.downloadUrl, !dlUrl.isEmpty else {
-      throw AppError("当前没有可自动安装的新版本，请先检查更新")
+      throw AppError("No new version is available for automatic installation; check for updates first")
     }
     guard updateState.status != "downloading" && updateState.status != "installing" else {
       return makeSnapshot()
@@ -909,7 +1072,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let expectedSha = updateState.assetSha256
     updateState.status = "downloading"
     updateState.progress = 0.02
-    updateState.message = "准备下载更新包…"
+    updateState.message = "Preparing to download the update package…"
     emitSnapshot()
 
     do {
@@ -930,8 +1093,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
       updateState.status = "installing"
       updateState.progress = 1.0
-      updateState.message = "正在替换为新版本并自动重启…"
-      notice = "正在更新至 v\(updateState.latestVersion ?? "")，应用将自动重启…"
+      updateState.message = "Replacing with the new version and restarting automatically…"
+      notice = "Updating to v\(updateState.latestVersion ?? ""); the app will restart automatically…"
       let snap = makeSnapshot()
       emitSnapshot(snap)
 
@@ -1033,16 +1196,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     item.button?.image = makeVectorTrayIcon()
     item.button?.imageScaling = .scaleProportionallyDown
-    item.button?.toolTip = "Muse Switcher"
+    item.button?.toolTip = "Muse Manager"
     let menu = NSMenu()
-    let toggleItem = NSMenuItem(title: "显示 / 隐藏 Muse Switcher", action: #selector(toggleWindow), keyEquivalent: "")
+    let toggleItem = NSMenuItem(title: "Show / Hide Muse Manager", action: #selector(toggleWindow), keyEquivalent: "")
     toggleItem.target = self
     menu.addItem(toggleItem)
-    let updateItem = NSMenuItem(title: "检查更新…", action: #selector(handleMenuCheckUpdates), keyEquivalent: "")
+    let updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(handleMenuCheckUpdates), keyEquivalent: "")
     updateItem.target = self
     menu.addItem(updateItem)
     menu.addItem(.separator())
-    let quitItem = NSMenuItem(title: "退出 Muse Switcher", action: #selector(quitApp), keyEquivalent: "q")
+    let quitItem = NSMenuItem(title: "Quit Muse Manager", action: #selector(quitApp), keyEquivalent: "q")
     quitItem.target = self
     menu.addItem(quitItem)
     item.menu = menu
@@ -1086,23 +1249,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return "" }
     if trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) {
-      throw NSError(domain: "MuseSwitcher", code: 400, userInfo: [NSLocalizedDescriptionKey: "下载目录路径包含非法控制字符"])
+      throw NSError(domain: "MuseManager", code: 400, userInfo: [NSLocalizedDescriptionKey: "Download directory path contains illegal control characters"])
     }
     let expanded = (trimmed as NSString).expandingTildeInPath
     guard expanded.hasPrefix("/") else {
-      throw NSError(domain: "MuseSwitcher", code: 400, userInfo: [NSLocalizedDescriptionKey: "下载目录必须是绝对路径（例如 /Users/name/Downloads）"])
+      throw NSError(domain: "MuseManager", code: 400, userInfo: [NSLocalizedDescriptionKey: "Download directory must be an absolute path (for example /Users/name/Downloads)"])
     }
     let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
     var isDir: ObjCBool = false
     if FileManager.default.fileExists(atPath: standardized, isDirectory: &isDir) {
       guard isDir.boolValue else {
-        throw NSError(domain: "MuseSwitcher", code: 400, userInfo: [NSLocalizedDescriptionKey: "该路径是一个文件而非文件夹"])
+        throw NSError(domain: "MuseManager", code: 400, userInfo: [NSLocalizedDescriptionKey: "That path is a file, not a folder"])
       }
     } else {
       do {
         try FileManager.default.createDirectory(atPath: standardized, withIntermediateDirectories: true)
       } catch {
-        throw NSError(domain: "MuseSwitcher", code: 400, userInfo: [NSLocalizedDescriptionKey: "无法创建或访问下载目录：\(error.localizedDescription)"])
+        throw NSError(domain: "MuseManager", code: 400, userInfo: [NSLocalizedDescriptionKey: "Could not create or access the download directory: \(error.localizedDescription)"])
       }
     }
     return standardized
@@ -1215,7 +1378,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     guard let containerView else { return }
     hudToast.show(
       kind: .downloading,
-      title: "正在下载文件…",
+      title: "Downloading file…",
       subtitle: filename,
       revealURL: nil,
       autoDismissSeconds: nil,
@@ -1228,7 +1391,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     if let containerView {
       hudToast.show(
         kind: .saved,
-        title: "已保存至「下载」文件夹",
+        title: "Saved to the Downloads folder",
         subtitle: name,
         revealURL: url,
         autoDismissSeconds: 6.5,
@@ -1238,8 +1401,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     guard Bundle.main.bundleURL.pathExtension == "app",
           Bundle.main.bundleIdentifier != nil else { return }
     let content = UNMutableNotificationContent()
-    content.title = "文件已保存"
-    content.body = "已保存至「下载」：\(name)（点击在访达中显示）"
+    content.title = "File saved"
+    content.body = "Saved to Downloads: \(name) (click to show in Finder)"
     content.sound = .default
     content.userInfo = ["revealFile": url.path]
     let req = UNNotificationRequest(identifier: "muse-dl-\(nowMs())", content: content, trigger: nil)
@@ -1250,7 +1413,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     if let containerView {
       hudToast.show(
         kind: .error,
-        title: "文件保存失败",
+        title: "Failed to save file",
         subtitle: message,
         revealURL: nil,
         autoDismissSeconds: 6.0,
@@ -1299,14 +1462,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       backing: .buffered,
       defer: false
     )
-    window.title = "Muse Switcher"
+    window.title = "Muse Manager"
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
     window.minSize = NSSize(width: 980, height: 640)
-    if !window.setFrameUsingName("MuseSwitcherMainWindow") {
+    if !window.setFrameUsingName("MuseManagerMainWindow") {
       window.center()
     }
-    window.setFrameAutosaveName("MuseSwitcherMainWindow")
+    window.setFrameAutosaveName("MuseManagerMainWindow")
     window.delegate = self
 
     let initialContentRect = NSRect(
@@ -1400,26 +1563,427 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     }
   }
 
-  /// Only reloads if a foreground view is genuinely stuck on about:blank or empty after settling (never interrupts active hydration).
-  private func verifyForegroundHealth(_ accountId: String, entry: WarmMuseView) {
+  // MARK: - Idle-return restore (remembered URL + bounded reload)
+
+  enum AccountRestoreReason {
+    case idleReturn
+    case blankPage
+    case navigationFailure
+    case processTermination
+    /// The exact muse.ai error-boundary page ("Something went wrong" /
+    /// "Application Error", no composer, no retry button).
+    case errorPage
+  }
+
+  private struct RestoreHealth {
+    var hasComposer = false
+    var hasChatContent = false
+    var hasAppChrome = false
+    var hasDraft = false
+    var connecting = false
+    var pageError = false
+    var errorBoundary = false
+    var blank = false
+    var recoveryCard = false
+    var botWorking = false
+    var needsAuth = false
+    var isAuthPage = false
+    var isSettingsPage = false
+    var isBlockedPage = false
+    var bodyTextLength = 0
+
+    var isHealthy: Bool {
+      !blank && !recoveryCard && !connecting && !pageError && !errorBoundary
+        && (hasComposer || hasChatContent || hasAppChrome || (isSettingsPage && bodyTextLength > 0))
+    }
+
+    /// Never reload: working, waiting for approval/auth, holding a draft,
+    /// or on an auth/blocked page a reload cannot fix.
+    var isProtected: Bool {
+      isAuthPage || isBlockedPage || needsAuth || botWorking || hasDraft
+    }
+  }
+
+  /// Remembers a validated muse.ai URL for the account (no-op for
+  /// about:blank, the recovery card, or external/auth pages).
+  func rememberAccountUrl(_ accountId: String, _ url: URL?) {
+    guard let valid = validatedMuseRestoreUrl(url) else { return }
+    lastKnownAccountUrls[accountId] = valid
+    warmPool[accountId]?.lastKnownUrl = valid
+  }
+
+  /// A page finished loading: remember where it landed and drop any stale
+  /// account error. The caller emits the snapshot.
+  func noteAccountPageLoaded(_ accountId: String, url: URL?) {
+    rememberAccountUrl(accountId, url)
+    accountErrors.removeValue(forKey: accountId)
+  }
+
+  private func restoreTargetUrl(_ accountId: String, entry: WarmMuseView?) -> URL {
+    validatedMuseRestoreUrl(entry?.webView.url)
+      ?? validatedMuseRestoreUrl(entry?.lastKnownUrl)
+      ?? lastKnownAccountUrls[accountId]
+      ?? museHomeUrl
+  }
+
+  func isAccountRestoreInProgress(_ accountId: String) -> Bool {
+    restoreInProgressIds.contains(accountId)
+  }
+
+  /// Starts one bounded restore sequence for an account. Guarded against
+  /// overlap and (unless forced by a navigation failure, termination, or
+  /// manual select) a per-account cooldown, so reload loops cannot form.
+  /// True while another flow is driving this account's page (group turn,
+  /// Muse Network dispatch, sync, or a Transfer / Skills attach involving
+  /// it). Restore/watchdog reloads must never interrupt those.
+  private func accountBusyForRestore(_ accountId: String) -> Bool {
+    if busyMembers.contains("muse:\(accountId)")
+      || networkActiveAccounts.contains(accountId)
+      || syncingAccountIds.contains(accountId) {
+      return true
+    }
+    if skillAttachInProgress && activeAccountId == accountId { return true }
+    if transferInProgress {
+      if activeAccountId == accountId { return true }
+      if let job = transferJob, job.status == "running",
+         (job.sourceAccountId == accountId || job.targetAccountId == accountId) {
+        return true
+      }
+    }
+    return false
+  }
+
+  func scheduleAccountRestore(
+    _ accountId: String,
+    entry: WarmMuseView,
+    reason: AccountRestoreReason,
+    initialError: String? = nil,
+    force: Bool = false
+  ) {
+    guard !isQuitting, warmPool[accountId] === entry else { return }
+    guard !restoreInProgressIds.contains(accountId) else { return }
+    guard !accountBusyForRestore(accountId) else { return }
+    // The exact error-boundary page bypasses the generic restore cooldown
+    // (a healthy check moments ago must not leave it stuck), but a
+    // just-exhausted error-boundary sequence still cools down.
+    if reason == .errorPage {
+      if (errorBoundaryExhaustedUntilMs[accountId] ?? 0) > nowMs() { return }
+    } else if !force, (restoreCooldownUntilMs[accountId] ?? 0) > nowMs() { return }
+    let bot = accountBotStates[accountId] ?? "idle"
+    if bot == "working" || bot == "needs_auth" { return }
+    restoreInProgressIds.insert(accountId)
+    let generation = (restoreGeneration[accountId] ?? 0) + 1
+    restoreGeneration[accountId] = generation
+    entry.restoreTask?.cancel()
+    entry.restoreTask = Task { @MainActor [weak self, weak entry] in
+      guard let self, let entry else { return }
+      await self.performAccountRestore(
+        accountId, entry: entry, reason: reason,
+        initialError: initialError, generation: generation
+      )
+    }
+  }
+
+  private func restoreStillValid(_ accountId: String, entry: WarmMuseView, generation: Int) -> Bool {
+    !isQuitting
+      && restoreGeneration[accountId] == generation
+      && warmPool[accountId] === entry
+      && (entry.isForeground || activeAccountId == accountId)
+  }
+
+  private func finishRestoreSuccess(_ accountId: String, entry: WarmMuseView) {
+    entry.ready = true
+    entry.failRetryCount = 0
+    entry.lastNavigationError = nil
+    // Recovered: clear the watchdog's episode state (stale error below).
+    errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+    errorBoundaryExhaustedUntilMs.removeValue(forKey: accountId)
+    rememberAccountUrl(accountId, entry.webView.url)
+    if accountErrors.removeValue(forKey: accountId) != nil {
+      emitSnapshot()
+    }
+  }
+
+  private func finishRestoreExhausted(
+    _ accountId: String,
+    entry: WarmMuseView,
+    health: RestoreHealth,
+    initialError: String?
+  ) {
+    let detail = entry.lastNavigationError ?? initialError
+    let message: String
+    if health.errorBoundary {
+      message = "This account's page showed \"Something went wrong\" and could not recover after several attempts. Check your network connection and try Reload."
+      errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+      errorBoundaryExhaustedUntilMs[accountId] = nowMs() + Self.restoreCooldownMs
+    } else if let detail, !detail.isEmpty {
+      message = "Page failed to load after several attempts (\(detail)). Check your network connection and try Reload."
+    } else {
+      message = "The page could not reconnect after several attempts. Check your network connection and try Reload."
+    }
+    accountErrors[accountId] = message
+    entry.ready = false
+    // Only replace the page with the recovery card when there is no usable
+    // page left to show; a chat that merely stayed "connecting" keeps its
+    // content and surfaces the error in the account list instead.
+    if health.blank || health.recoveryCard || health.errorBoundary
+      || (!health.hasComposer && !health.hasChatContent && !health.hasAppChrome) {
+      entry.renderRecoveryCard(reason: message, reloadUrl: restoreTargetUrl(accountId, entry: entry))
+    }
+    emitSnapshot()
+  }
+
+  private func waitForRestoreLoadSettle(_ entry: WarmMuseView, timeoutSeconds: Double) async {
+    let deadline = nowMs() + Int64(timeoutSeconds * 1000)
+    while entry.webView.isLoading && nowMs() < deadline && !isQuitting {
+      try? await Task.sleep(nanoseconds: 400_000_000)
+    }
+  }
+
+  private func evaluateRestoreHealth(_ entry: WarmMuseView) async -> RestoreHealth {
+    var health = RestoreHealth()
+    if let url = entry.webView.url {
+      let host = (url.host ?? "").lowercased()
+      health.isAuthPage = !(host == "muse.ai" || host.hasSuffix(".muse.ai"))
+    } else {
+      health.blank = true
+    }
+    guard let raw = (try? await entry.webView.evaluateJavaScript(MuseScripts.restoreHealthProbeJs)) as? String,
+          let data = raw.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      // JS unreachable (blank page, dead WebContent process, recovery card):
+      // treat as unhealthy so the bounded reload path runs.
+      health.blank = true
+      return health
+    }
+    let flag: (String) -> Bool = { key in
+      (obj[key] as? Bool) ?? ((obj[key] as? NSNumber)?.boolValue ?? false)
+    }
+    health.hasComposer = flag("hasComposer")
+    health.hasChatContent = flag("hasChatContent")
+    health.hasAppChrome = flag("hasAppChrome")
+    health.hasDraft = flag("hasDraft")
+    health.connecting = flag("connecting")
+    health.pageError = flag("pageError")
+    health.errorBoundary = flag("errorBoundary")
+    health.blank = flag("blank")
+    health.recoveryCard = flag("recoveryCard")
+    health.botWorking = flag("botWorking")
+    health.needsAuth = flag("needsAuth")
+    health.isAuthPage = flag("isAuthPage")
+    health.isSettingsPage = flag("isSettingsPage")
+    health.isBlockedPage = flag("isBlockedPage")
+    health.bodyTextLength = (obj["bodyTextLength"] as? NSNumber)?.intValue ?? 0
+    return health
+  }
+
+  /// Wake, health-check, and only if unhealthy reload the remembered URL
+  /// with bounded retries/backoff, re-checking health between attempts.
+  /// Never reloads a healthy page, and skips auth pages, working or
+  /// auth-pending bots, and pages with a detectable composer draft.
+  private func performAccountRestore(
+    _ accountId: String,
+    entry: WarmMuseView,
+    reason: AccountRestoreReason,
+    initialError: String?,
+    generation: Int
+  ) async {
+    defer {
+      if restoreGeneration[accountId] == generation {
+        restoreInProgressIds.remove(accountId)
+        restoreCooldownUntilMs[accountId] = nowMs() + Self.restoreCooldownMs
+        if warmPool[accountId] === entry {
+          entry.restoreTask = nil
+        }
+      }
+    }
+
+    if accountErrors.removeValue(forKey: accountId) != nil {
+      emitSnapshot()
+    }
+    rememberAccountUrl(accountId, entry.webView.url)
+    setBackgroundSuspended(entry, false)
+    _ = try? await entry.webView.evaluateJavaScript(MuseScripts.wakeRestoreJs)
+    _ = try? await entry.webView.evaluateJavaScript(MuseScripts.foregroundResumeReflowJs)
+    if reason == .idleReturn || reason == .blankPage || reason == .errorPage {
+      try? await Task.sleep(nanoseconds: 1_500_000_000)
+    }
+
+    var reloads = 0
+    var graceUsed = false
+    var loadingWaits = 0
+    while true {
+      guard restoreStillValid(accountId, entry: entry, generation: generation) else { return }
+      if entry.webView.isLoading && loadingWaits < 6 {
+        loadingWaits += 1
+        await waitForRestoreLoadSettle(entry, timeoutSeconds: 12)
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        continue
+      }
+      let health = await evaluateRestoreHealth(entry)
+      guard restoreStillValid(accountId, entry: entry, generation: generation) else { return }
+      if health.isProtected || accountBusyForRestore(accountId) {
+        errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+        return
+      }
+      let bot = accountBotStates[accountId] ?? "idle"
+      if bot == "working" || bot == "needs_auth" { return }
+      if health.isHealthy {
+        finishRestoreSuccess(accountId, entry: entry)
+        return
+      }
+      // A reconnecting or still-hydrating page gets one grace period to
+      // recover on its own after the wake nudge before any reload.
+      if !graceUsed && reloads == 0 && reason == .idleReturn
+        && !health.blank && !health.recoveryCard && !health.pageError && !health.errorBoundary {
+        graceUsed = true
+        try? await Task.sleep(nanoseconds: 3_500_000_000)
+        continue
+      }
+      if reloads >= Self.restoreMaxReloads {
+        finishRestoreExhausted(accountId, entry: entry, health: health, initialError: initialError)
+        return
+      }
+      let delay = Self.restoreBackoffSeconds[min(reloads, Self.restoreBackoffSeconds.count - 1)]
+      reloads += 1
+      entry.failRetryCount = reloads
+      try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+      guard restoreStillValid(accountId, entry: entry, generation: generation) else { return }
+      // Re-check immediately before reloading: the page may have recovered,
+      // or the user may have started typing, during the backoff.
+      if !entry.webView.isLoading {
+        let pre = await evaluateRestoreHealth(entry)
+        guard restoreStillValid(accountId, entry: entry, generation: generation) else { return }
+        if pre.isHealthy {
+          finishRestoreSuccess(accountId, entry: entry)
+          return
+        }
+        if pre.isProtected || accountBusyForRestore(accountId) {
+          errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+          return
+        }
+      }
+      let target = restoreTargetUrl(accountId, entry: entry)
+      rememberAccountUrl(accountId, target)
+      entry.ready = false
+      entry.hasPaintedOnce = false
+      entry.webView.load(URLRequest(url: target))
+      await waitForRestoreLoadSettle(entry, timeoutSeconds: 15)
+      try? await Task.sleep(nanoseconds: 1_500_000_000)
+      loadingWaits = 0
+    }
+  }
+
+  /// On switch-back: after a long background/idle period, wake the view and
+  /// run the bounded restore health check. After a short switch, keep the
+  /// lightweight behavior of only acting on a genuinely blank/empty page
+  /// (never interrupting active hydration or a healthy chat).
+  private func verifyForegroundHealth(
+    _ accountId: String,
+    entry: WarmMuseView,
+    wasSuspended: Bool,
+    backgroundedAtMs: Int64,
+    forceIdleCheck: Bool = false
+  ) {
+    let referenceMs = backgroundedAtMs > 0 ? backgroundedAtMs : entry.lastUsedMs
+    let backgroundMs = max(0, nowMs() - referenceMs)
+    let longIdle = forceIdleCheck || backgroundMs >= Self.idleRestoreThresholdMs
+      || (wasSuspended && backgroundedAtMs > 0 && backgroundMs >= Self.idleRestoreThresholdMs)
     Task { @MainActor [weak self, weak entry] in
-      try? await Task.sleep(nanoseconds: 4_500_000_000)
-      guard let self, let entry, !self.isQuitting,
+      guard let self, let entry else { return }
+      if longIdle {
+        self.setBackgroundSuspended(entry, false)
+        _ = try? await entry.webView.evaluateJavaScript(MuseScripts.foregroundResumeReflowJs)
+        _ = try? await entry.webView.evaluateJavaScript(MuseScripts.wakeRestoreJs)
+        guard !self.isQuitting, self.warmPool[accountId] === entry, entry.isForeground else { return }
+        self.scheduleAccountRestore(accountId, entry: entry, reason: .idleReturn)
+        return
+      }
+      // Switch-back after any shorter absence: the exact error-boundary
+      // page is recovered immediately (the restore sequence itself waits
+      // and re-probes before reloading), regardless of background time.
+      try? await Task.sleep(nanoseconds: 1_200_000_000)
+      guard !self.isQuitting,
+            self.warmPool[accountId] === entry,
+            entry.isForeground else { return }
+      if !entry.webView.isLoading, !self.accountBusyForRestore(accountId) {
+        let health = await self.evaluateRestoreHealth(entry)
+        guard !self.isQuitting, self.warmPool[accountId] === entry, entry.isForeground else { return }
+        if health.errorBoundary && !health.isProtected && !health.isHealthy {
+          self.errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+          self.scheduleAccountRestore(accountId, entry: entry, reason: .errorPage)
+          return
+        }
+        if health.isHealthy || health.isProtected {
+          self.errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+        }
+      }
+      // Otherwise keep the lightweight blank-page behavior, waiting out
+      // the rest of the hydration window before judging emptiness.
+      try? await Task.sleep(nanoseconds: 3_300_000_000)
+      guard !self.isQuitting,
             self.warmPool[accountId] === entry,
             entry.isForeground,
             !entry.webView.isLoading else { return }
       let urlStr = entry.webView.url?.absoluteString ?? ""
       if urlStr.isEmpty || urlStr == "about:blank" {
-        entry.ready = false
-        entry.hasPaintedOnce = false
-        entry.webView.load(URLRequest(url: URL(string: "https://muse.ai/")!))
+        self.scheduleAccountRestore(accountId, entry: entry, reason: .blankPage)
         return
       }
       let len = (try? await entry.webView.evaluateJavaScript("(document.body && document.body.innerText || '').trim().length")) as? Int ?? -1
       if len == 0 {
-        entry.ready = false
-        entry.hasPaintedOnce = false
-        entry.webView.load(URLRequest(url: URL(string: "https://muse.ai/")!))
+        self.scheduleAccountRestore(accountId, entry: entry, reason: .blankPage)
+      }
+    }
+  }
+
+  /// Foreground watchdog, run from the 5s probe timer for the shown
+  /// account(s): an error-boundary page that appears while the account is
+  /// already in the foreground (not only on switch-back) is recovered
+  /// after a grace period of repeated sightings. Never reloads while
+  /// working/generating, holding a draft, needing auth, or busy with
+  /// Transfer / Skills / Muse Network / group work; bounded by the
+  /// restore sequence's attempts, backoff, and exhausted cooldown.
+  private func checkForegroundErrorBoundaryWatchdog() async {
+    var ids: [String] = []
+    if let id = activeAccountId { ids.append(id) }
+    if let sec = splitSecondaryAccountId, sec != activeAccountId { ids.append(sec) }
+    for accountId in ids {
+      guard !isQuitting, let entry = warmPool[accountId], entry.isForeground, entry.ready,
+            !restoreInProgressIds.contains(accountId) else { continue }
+      if entry.webView.isLoading || accountBusyForRestore(accountId) {
+        // Loading/busy sightings reset the grace clock, so recovery after
+        // a load or busy flow earns a fresh grace period.
+        errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+        continue
+      }
+      let bot = accountBotStates[accountId] ?? "idle"
+      if bot == "working" || bot == "needs_auth" {
+        errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+        continue
+      }
+      let health = await evaluateRestoreHealth(entry)
+      guard !isQuitting, warmPool[accountId] === entry, entry.isForeground,
+            !restoreInProgressIds.contains(accountId),
+            !accountBusyForRestore(accountId) else { continue }
+      guard health.errorBoundary, !health.isProtected, !health.isHealthy else {
+        // Healthy chat (even one containing the phrase), protected page,
+        // or anything else: reset the grace clock.
+        errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+        continue
+      }
+      if (errorBoundaryExhaustedUntilMs[accountId] ?? 0) > nowMs() {
+        errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+        continue
+      }
+      let now = nowMs()
+      if let first = errorBoundaryFirstSeenMs[accountId] {
+        if now - first >= Self.errorBoundaryGraceMs {
+          errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+          scheduleAccountRestore(accountId, entry: entry, reason: .errorPage)
+        }
+      } else {
+        errorBoundaryFirstSeenMs[accountId] = now
       }
     }
   }
@@ -1470,7 +2034,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         if entry.webView.superview == nil || !entry.isForeground {
           containerView.addSubview(entry.webView, positioned: .above, relativeTo: uiWebView)
         }
+        // Capture the pre-wake state before unsuspending so the health
+        // check knows how long this view was backgrounded/suspended.
+        let wasSuspended = entry.bgSuspended
+        let backgroundedAt = entry.backgroundedAtMs
         entry.isForeground = true
+        entry.backgroundedAtMs = 0
         setBackgroundSuspended(entry, false)
         if becameForeground {
           entry.webView.needsLayout = true
@@ -1478,11 +2047,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           if entry.ready {
             entry.webView.evaluateJavaScript(MuseScripts.foregroundResumeReflowJs, completionHandler: nil)
           }
-          verifyForegroundHealth(accId, entry: entry)
+          verifyForegroundHealth(accId, entry: entry, wasSuspended: wasSuspended, backgroundedAtMs: backgroundedAt)
         }
       } else {
         if entry.webView.superview == nil || entry.isForeground {
           containerView.addSubview(entry.webView, positioned: .below, relativeTo: uiWebView)
+        }
+        if entry.isForeground {
+          // Leaving the foreground: remember the current chat and start
+          // the idle clock from now (not from when it was selected), so
+          // eviction and the switch-back health check measure real idle.
+          rememberAccountUrl(accId, entry.webView.url)
+          entry.backgroundedAtMs = nowMs()
+          entry.lastUsedMs = nowMs()
         }
         entry.isForeground = false
         let isGroupWorking = busyMembers.contains("muse:\(accId)")
@@ -1534,6 +2111,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       syncingAccountIds: Array(syncingAccountIds),
       groupChats: store.groupChats,
       activeGroupId: activeGroupId,
+      networkProjects: store.networkProjects,
       externalAgents: store.externalAgents,
       museCodeProviders: store.museCodeProviders,
       museCodeStatus: MuseCodeManager.readStatus(
@@ -1593,8 +2171,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   private func removeWarmEntry(_ accountId: String) {
     if let entry = warmPool.removeValue(forKey: accountId) {
+      // Remember the chat this container was on before evicting it, so the
+      // next cold load returns there instead of the home page.
+      rememberAccountUrl(accountId, entry.webView.url)
+      if let known = validatedMuseRestoreUrl(entry.lastKnownUrl) {
+        lastKnownAccountUrls[accountId] = known
+      }
       entry.suspendTask?.cancel()
       entry.suspendTask = nil
+      entry.restoreTask?.cancel()
+      entry.restoreTask = nil
+      restoreInProgressIds.remove(accountId)
+      errorBoundaryFirstSeenMs.removeValue(forKey: accountId)
+      restoreGeneration[accountId] = (restoreGeneration[accountId] ?? 0) + 1
       entry.webView.stopLoading()
       entry.webView.removeFromSuperview()
     }
@@ -1625,8 +2214,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     initialCookies: [CookieSpec]? = nil,
     clearBeforeImport: Bool = false
   ) async throws -> WarmMuseView {
-    guard let acc = store.accounts.first(where: { $0.id == accountId }) else { throw AppError("账号不存在") }
+    guard let acc = store.accounts.first(where: { $0.id == accountId }) else { throw AppError("Account not found") }
     if let existing = warmPool[accountId], initialCookies == nil {
+      rememberAccountUrl(accountId, existing.webView.url)
+      if foreground && !existing.isForeground && existing.backgroundedAtMs == 0 {
+        // Prewarmed/background container never stamped as backgrounded:
+        // its idle time runs from when it was last used.
+        existing.backgroundedAtMs = existing.lastUsedMs
+      }
       existing.lastUsedMs = nowMs()
       if foreground { releaseSameProxyPeers(for: acc, reservingNewSlot: false) }
       return existing
@@ -1662,7 +2257,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
     }
 
-    entry.webView.load(URLRequest(url: URL(string: "https://muse.ai/")!))
+    // Cold load returns to the remembered chat for this account. A fresh
+    // cookie import / session clear starts at home instead, since the
+    // remembered chat may belong to the previous identity.
+    let isFreshSession = clearBeforeImport || !(initialCookies ?? []).isEmpty
+    if isFreshSession {
+      lastKnownAccountUrls.removeValue(forKey: accountId)
+    }
+    let startUrl = isFreshSession ? museHomeUrl : (lastKnownAccountUrls[accountId] ?? museHomeUrl)
+    entry.lastKnownUrl = validatedMuseRestoreUrl(startUrl)
+    if foreground {
+      accountErrors.removeValue(forKey: accountId)
+      restoreCooldownUntilMs.removeValue(forKey: accountId)
+    }
+    entry.webView.load(URLRequest(url: startUrl))
     layoutWebViews()
     return entry
   }
@@ -1706,7 +2314,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private func reclaimIdleBackgroundViews(forceAll: Bool = false) -> Int {
     if !forceAll && !store.settings.pauseBackgroundConnections { return 0 }
     let now = nowMs()
-    let idleThresholdMs: Int64 = forceAll ? 0 : 4 * 60 * 1000
+    let idleThresholdMs: Int64 = forceAll ? 0 : Self.idleRestoreThresholdMs
     var toEvict: [String] = []
     for (accId, entry) in warmPool {
       if accId == activeAccountId || accId == splitSecondaryAccountId { continue }
@@ -1814,7 +2422,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let cookies = await readCookies(fromAccountId: accId)
       if store.accounts[idx].email == nil, let hint = extractEmailHintFromCookies(cookies) {
         store.accounts[idx].email = hint
-        if store.accounts[idx].autoAlias || store.accounts[idx].alias.hasPrefix("待登录账号") || store.accounts[idx].alias.hasPrefix("Muse 账号") {
+        if store.accounts[idx].autoAlias || isAutoGeneratedAccountAlias(store.accounts[idx].alias) {
           store.accounts[idx].alias = hint
         }
         changed = true
@@ -1839,6 +2447,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   func probeAccountView(_ accountId: String, forceQuota: Bool, customWebView: WKWebView? = nil) async {
     guard let targetWv = customWebView ?? warmPool[accountId]?.webView,
           store.accounts.contains(where: { $0.id == accountId }) else { return }
+    if customWebView == nil {
+      // Opportunistically track SPA navigation to the current chat.
+      rememberAccountUrl(accountId, targetWv.url)
+    }
 
     let warmEntryForWake = (customWebView == nil && forceQuota) ? warmPool[accountId] : nil
     if let warmEntryForWake, warmEntryForWake.bgSuspended {
@@ -1878,7 +2490,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     var transientChanged = false
     let pageErr = (obj["pageError"] as? String) ?? ""
     if !pageErr.isEmpty {
-      if accountErrors[accountId] != pageErr { accountErrors[accountId] = pageErr; transientChanged = true }
+      // While a restore sequence is running, it owns error surfacing:
+      // only show an error once its bounded retries are exhausted.
+      if !restoreInProgressIds.contains(accountId), accountErrors[accountId] != pageErr {
+        accountErrors[accountId] = pageErr
+        transientChanged = true
+      }
+    } else if restoreInProgressIds.contains(accountId)
+      || (errorBoundaryExhaustedUntilMs[accountId] ?? 0) > nowMs() {
+      // A running restore sequence owns error surfacing, and an exhausted
+      // error-boundary sequence's error stays surfaced through its
+      // cooldown (the identity probe cannot see that page: it has no
+      // retry button to corroborate an error).
     } else if accountErrors.removeValue(forKey: accountId) != nil {
       transientChanged = true
     }
@@ -1913,8 +2536,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         store.accounts[idx].authState = "authenticated"
         changed = true
       }
-      if store.accounts[idx].alias.hasPrefix("待登录账号") {
-        let fallback = store.accounts[idx].alias.replacingOccurrences(of: "待登录账号", with: "Muse 账号")
+      if isPendingLoginAlias(store.accounts[idx].alias) {
+        let fallback = pendingLoginFallbackAlias(store.accounts[idx].alias)
         store.accounts[idx].alias = store.accounts[idx].email ?? typedEmailHints[accountId] ?? store.accounts[idx].displayName ?? fallback
         store.accounts[idx].autoAlias = true
         changed = true
@@ -1932,7 +2555,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let canUpdate = (store.accounts[idx].email == nil) || (isAuthoritative && !store.accounts[idx].emailLocked)
       if canUpdate && store.accounts[idx].email != email {
         store.accounts[idx].email = email
-        if store.accounts[idx].autoAlias || store.accounts[idx].alias.hasPrefix("待登录账号") || store.accounts[idx].alias.hasPrefix("Muse 账号") {
+        if store.accounts[idx].autoAlias || isAutoGeneratedAccountAlias(store.accounts[idx].alias) {
           store.accounts[idx].alias = email
           store.accounts[idx].autoAlias = true
         }
@@ -1941,7 +2564,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     }
     if let dn = obj["displayName"] as? String, !dn.isEmpty, store.accounts[idx].displayName != dn {
       store.accounts[idx].displayName = dn
-      if (store.accounts[idx].autoAlias || store.accounts[idx].alias.hasPrefix("待登录账号")) && store.accounts[idx].email == nil {
+      if (store.accounts[idx].autoAlias || isPendingLoginAlias(store.accounts[idx].alias)) && store.accounts[idx].email == nil {
         store.accounts[idx].alias = dn
       }
       changed = true
@@ -1967,7 +2590,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           await self?.maybeAutoRelayForAccount(updatedAcc)
         }
       }
-    } else if let qt = obj["quotaText"] as? String, !qt.isEmpty, qt != "正在同步额度…", store.accounts[idx].quotaDetail == nil {
+    } else if let qt = obj["quotaText"] as? String, !qt.isEmpty, qt != "Syncing quota…", store.accounts[idx].quotaDetail == nil {
       if store.accounts[idx].quotaText != qt {
         store.accounts[idx].quotaText = qt
         store.accounts[idx].quotaPercent = obj["quotaPct"] as? Int
@@ -1978,7 +2601,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let cookies = await readCookies(fromAccountId: accountId)
     if store.accounts[idx].email == nil, let hint = extractEmailHintFromCookies(cookies) {
       store.accounts[idx].email = hint
-      if store.accounts[idx].autoAlias || store.accounts[idx].alias.hasPrefix("待登录账号") || store.accounts[idx].alias.hasPrefix("Muse 账号") {
+      if store.accounts[idx].autoAlias || isAutoGeneratedAccountAlias(store.accounts[idx].alias) {
         store.accounts[idx].alias = hint
       }
       changed = true
@@ -2153,7 +2776,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         if (obj["loggedOut"] as? Bool) == true { break }
         if let email = obj["email"] as? String, !email.isEmpty {
           self.store.accounts[curIdx].email = email
-          if self.store.accounts[curIdx].autoAlias || self.store.accounts[curIdx].alias.hasPrefix("待登录账号") || self.store.accounts[curIdx].alias.hasPrefix("Muse 账号") {
+          if self.store.accounts[curIdx].autoAlias || isAutoGeneratedAccountAlias(self.store.accounts[curIdx].alias) {
             self.store.accounts[curIdx].alias = email
             self.store.accounts[curIdx].autoAlias = true
           }
@@ -2191,9 +2814,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let isBackgroundOrHidden = (accountId != activeAccountId) || !NSApp.isActive || !(window?.isVisible ?? true)
       if isBackgroundOrHidden, let alias = store.accounts.first(where: { $0.id == accountId })?.alias {
         if prev == "working" && nextStatus == "idle" {
-          postDesktopNotification(title: "Muse 任务已完成", body: "「\(alias)」已完成回复，点击前往查看", accountId: accountId)
+          postDesktopNotification(title: "Muse task completed", body: "“\(alias)” has finished replying; click to view", accountId: accountId)
         } else if nextStatus == "needs_auth" {
-          postDesktopNotification(title: "Muse 等待确认 / 批准", body: "「\(alias)」正在等待确认执行，点击前往处理", accountId: accountId)
+          postDesktopNotification(title: "Muse waiting for confirmation / approval", body: "“\(alias)” is waiting for execution approval; click to handle it", accountId: accountId)
         }
       }
     }
@@ -2202,7 +2825,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   private func updateTrayTooltip() {
     let pendingCount = accountBotStates.values.filter { $0 == "needs_auth" }.count
-    statusItem?.button?.toolTip = pendingCount > 0 ? "Muse Switcher · \(pendingCount) 个账号等待确认" : "Muse Switcher"
+    statusItem?.button?.toolTip = pendingCount > 0 ? "Muse Manager · \(pendingCount) account(s) waiting for confirmation" : "Muse Manager"
   }
 
   private func probeBackgroundBotStatus(_ accountId: String) async {
@@ -2254,6 +2877,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         if let id = self.activeAccountId, self.warmPool[id] != nil {
           await self.probeAccountView(id, forceQuota: false)
         }
+        if !windowHidden {
+          await self.checkForegroundErrorBoundaryWatchdog()
+        }
         // Lightweight (<1ms, zero network) check on ALL ready background warm views so pending approvals are NEVER missed!
         for (bgId, entry) in self.warmPool where bgId != self.activeAccountId && entry.ready {
           await self.probeBackgroundBotStatus(bgId)
@@ -2299,7 +2925,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     func score(_ acc: MuseAccountRecord) -> (Int, Int, Int) {
       // Lower tuple is better: (tier: 0=base available, 1=extra fallback, 2=unknown/depleted, pct, extraPct)
       if let d = acc.quotaDetail {
-        if d.planValue.contains("无限") { return (0, 0, 0) }
+        if d.planValue.lowercased().contains("unlimited") || d.planValue.contains("∞") { return (0, 0, 0) }
         if let p = d.planUsedPercent {
           if p < 100 { return (0, p, d.extraUsedPercent ?? 50) }
           if let e = d.extraUsedPercent, e < 100 { return (1, e, 100) }
@@ -2354,7 +2980,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   // MARK: - Account Operations
 
   func selectAccount(_ accountId: String) async throws -> ManagerSnapshot {
-    guard let acc = store.accounts.first(where: { $0.id == accountId }) else { throw AppError("账号不存在") }
+    guard let acc = store.accounts.first(where: { $0.id == accountId }) else { throw AppError("Account not found") }
     let prevActive = activeAccountId
     if splitSecondaryAccountId == accountId {
       splitSecondaryAccountId = (prevActive != nil && prevActive != accountId) ? prevActive : nil
@@ -2364,8 +2990,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     activeSection = "accounts"
     notice = nil
 
+    if let prevActive, prevActive != accountId, let prevEntry = warmPool[prevActive] {
+      rememberAccountUrl(prevActive, prevEntry.webView.url)
+    }
+    // Manual select resets the retry budget and restore cooldown; layout
+    // then wakes the view and, after a long idle, health-checks it.
+    restoreCooldownUntilMs.removeValue(forKey: accountId)
+
     // Instant warm-hit path: flip visibility & resume media synchronously (<50ms, zero page reload!)
     if let existing = warmPool[accountId] {
+      rememberAccountUrl(accountId, existing.webView.url)
+      if !existing.isForeground && existing.backgroundedAtMs == 0 {
+        existing.backgroundedAtMs = existing.lastUsedMs
+      }
+      existing.failRetryCount = 0
       existing.lastUsedMs = nowMs()
       releaseSameProxyPeers(for: acc)
       layoutWebViews()
@@ -2389,6 +3027,1922 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       await self.prewarmEligibleColdAccounts()
     }
     return snap
+  }
+
+  // MARK: - Chat Transfer (complete export to another account)
+
+  /// Starts (or reuses) the Transfer job record reported to the mobile
+  /// relay. The relay start handler creates the job before spawning the
+  /// background task so relay.transferStatus is meaningful immediately;
+  /// transferChatToAccount then reuses that same running job instead of
+  /// minting a second id. A desktop-initiated transfer creates a fresh job.
+  @discardableResult
+  private func beginTransferJob(sourceId: String?, targetId: String, targetAlias: String?) -> TransferJobState {
+    if var job = transferJob, job.status == "running", job.targetAccountId == targetId {
+      if job.sourceAccountId == nil { job.sourceAccountId = sourceId }
+      if job.targetAlias == nil { job.targetAlias = targetAlias }
+      job.updatedAtMs = nowMs()
+      transferJob = job
+      return job
+    }
+    let job = TransferJobState(
+      id: UUID().uuidString.lowercased(),
+      status: "running",
+      message: "Transfer: starting…",
+      sourceAccountId: sourceId,
+      targetAccountId: targetId,
+      targetAlias: targetAlias,
+      exportPath: nil,
+      exportFilename: nil,
+      startedAtMs: nowMs(),
+      updatedAtMs: nowMs(),
+      finishedAtMs: nil
+    )
+    transferJob = job
+    return job
+  }
+
+  private func finishTransferJob(status: String, message: String) {
+    guard var job = transferJob, job.status == "running" else { return }
+    job.status = status
+    job.message = message
+    job.updatedAtMs = nowMs()
+    job.finishedAtMs = nowMs()
+    transferJob = job
+  }
+
+  private func noteTransferExport(path: String, filename: String) {
+    guard var job = transferJob, job.status == "running" else { return }
+    job.exportPath = path
+    job.exportFilename = filename
+    job.updatedAtMs = nowMs()
+    transferJob = job
+  }
+
+  /// relay.transferStatus / relay.transferChat payload. Keys are always
+  /// present (NSNull when unknown) so the phone sees a stable shape.
+  private func transferJobPayload() -> [String: Any] {
+    guard let job = transferJob else {
+      return [
+        "transferId": "",
+        "status": "idle",
+        "message": "",
+        "sourceAccountId": NSNull(),
+        "targetAccountId": NSNull(),
+        "targetAlias": NSNull(),
+        "exportPath": NSNull(),
+        "exportFilename": NSNull(),
+        "startedAtMs": NSNull(),
+        "updatedAtMs": NSNull(),
+        "finishedAtMs": NSNull(),
+      ]
+    }
+    return [
+      "transferId": job.id,
+      "status": job.status,
+      "message": job.message,
+      "sourceAccountId": job.sourceAccountId.map { $0 as Any } ?? NSNull(),
+      "targetAccountId": job.targetAccountId.map { $0 as Any } ?? NSNull(),
+      "targetAlias": job.targetAlias.map { $0 as Any } ?? NSNull(),
+      "exportPath": job.exportPath.map { $0 as Any } ?? NSNull(),
+      "exportFilename": job.exportFilename.map { $0 as Any } ?? NSNull(),
+      "startedAtMs": job.startedAtMs,
+      "updatedAtMs": job.updatedAtMs,
+      "finishedAtMs": job.finishedAtMs.map { $0 as Any } ?? NSNull(),
+    ]
+  }
+
+  private func transferStage(_ message: String) {
+    notice = message
+    if var job = transferJob, job.status == "running" {
+      job.message = message
+      job.updatedAtMs = nowMs()
+      transferJob = job
+    }
+    emitSnapshot()
+  }
+
+  private func transferFailure(_ message: String) -> AppError {
+    notice = message
+    finishTransferJob(status: "failed", message: message)
+    emitSnapshot()
+    return AppError(message)
+  }
+
+  private func transferJsonObject(_ raw: String) -> [String: Any] {
+    (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? [:]
+  }
+
+  private func transferChatState(_ entry: WarmMuseView) async -> [String: Any] {
+    let raw = (try? await entry.webView.evaluateJavaScript(MuseScripts.relayReadChatJs)) as? String ?? "{}"
+    return transferJsonObject(raw)
+  }
+
+  private func transferUserMessageStats(_ state: [String: Any]) -> (total: Int, transferPrompts: Int) {
+    let messages = (state["messages"] as? [[String: Any]]) ?? []
+    let markerCount = messages.filter {
+      ($0["role"] as? String) == "user" &&
+        (($0["content"] as? String) ?? "").contains("[Muse Manager Transfer]")
+    }.count
+    let total = (state["totalUserMessages"] as? Int)
+      ?? messages.filter { ($0["role"] as? String) == "user" }.count
+    return (total, markerCount)
+  }
+
+  /// Transfers the current chat to another account: asks Muse in the current
+  /// chat to create one complete export file of only this chat, downloads
+  /// that file, and only then switches to the target account, opens a new
+  /// chat there, attaches the export, and auto-submits the import prompt.
+  /// Any failure before the download is verified leaves the user on the
+  /// current account; a failure after switching names the saved export path
+  /// so the file can be attached manually.
+  /// `preclaimed` is set by the mobile-relay start handler, which claims
+  /// transferInProgress synchronously (before spawning its background task)
+  /// so a desktop Transfer/Skills action cannot slip in during relay
+  /// preparation. The defer below still releases the guard on every exit.
+  func transferChatToAccount(_ targetAccountId: String, preclaimed: Bool = false) async throws -> ManagerSnapshot {
+    guard preclaimed || !transferInProgress else {
+      throw AppError("A chat transfer is already in progress; wait for it to finish before starting another")
+    }
+    guard !skillAttachInProgress else {
+      throw AppError("Skills are being attached to the current chat; wait for that to finish before starting a transfer")
+    }
+    if let sourceId = activeAccountId, networkActiveAccounts.contains(sourceId) {
+      throw AppError("A Muse Network task is running in the current account's project chat; wait for it to finish before starting a transfer")
+    }
+    if networkActiveAccounts.contains(targetAccountId.trimmingCharacters(in: .whitespacesAndNewlines)) {
+      throw AppError("A Muse Network task is running in the target account's project chat; wait for it to finish before starting a transfer")
+    }
+    transferInProgress = true
+    defer { transferInProgress = false }
+
+    let targetId = targetAccountId.trimmingCharacters(in: .whitespacesAndNewlines)
+    beginTransferJob(
+      sourceId: activeAccountId,
+      targetId: targetId,
+      targetAlias: store.accounts.first(where: { $0.id == targetId })?.alias
+    )
+    guard let sourceId = activeAccountId, let sourceEntry = warmPool[sourceId] else {
+      throw transferFailure("Transfer failed: open the Muse account you are chatting with first. Nothing was switched.")
+    }
+    guard let target = store.accounts.first(where: { $0.id == targetId }) else {
+      throw transferFailure("Transfer failed: the target account was not found. Nothing was switched.")
+    }
+    guard target.id != sourceId else {
+      throw transferFailure("Transfer failed: choose a different account to transfer this chat to. Nothing was switched.")
+    }
+    guard target.authState != "logged_out" else {
+      throw transferFailure("Transfer failed: target account “\(target.alias)” is signed out. Sign in to it first; nothing was switched.")
+    }
+
+    // Keep the source container warm for the whole transfer, even if the
+    // user switches accounts manually while Muse prepares the export.
+    let busyKey = "muse:\(sourceId)"
+    let markedBusy = !busyMembers.contains(busyKey)
+    if markedBusy { busyMembers.insert(busyKey) }
+    defer { if markedBusy { busyMembers.remove(busyKey) } }
+
+    // Baselines, captured before the export prompt is sent, so the new
+    // export attachment and its download can be told apart from anything
+    // already on the page or in the downloads list.
+    let baselineDownloadIds = Set(downloadItems.map { $0.id })
+    var baselineAttachmentKeys: Set<String> = []
+    let baselineRaw = (try? await sourceEntry.webView.evaluateJavaScript(
+      MuseScripts.buildTransferAttachmentJs(baselineKeys: [], click: false))) as? String ?? "{}"
+    for candidate in (transferJsonObject(baselineRaw)["candidates"] as? [[String: Any]]) ?? [] {
+      if let key = candidate["key"] as? String, !key.isEmpty {
+        baselineAttachmentKeys.insert(key)
+      }
+    }
+    let baselineStats = transferUserMessageStats(await transferChatState(sourceEntry))
+
+    // Ask Muse in the current chat to create the complete export file.
+    transferStage("Transfer: asking Muse to create the complete export file for this chat…")
+    let injectJs = MuseScripts.buildInjectComposerJs(text: transferExportPrompt, autoSubmit: true)
+    var injected = false
+    var lastInjectError = ""
+    for attempt in 0..<5 {
+      if attempt > 0 { try? await Task.sleep(nanoseconds: 600_000_000) }
+      let raw = (try? await sourceEntry.webView.evaluateJavaScript(injectJs)) as? String ?? "{}"
+      let obj = transferJsonObject(raw)
+      if (obj["ok"] as? Bool) == true {
+        injected = true
+        break
+      }
+      if let err = obj["error"] as? String, !err.isEmpty { lastInjectError = err }
+    }
+    guard injected else {
+      let detail = lastInjectError.isEmpty ? "" : " (\(lastInjectError))"
+      throw transferFailure("Transfer failed: the export prompt could not be sent in the current chat\(detail). Nothing was switched.")
+    }
+
+    // Wait for Muse to finish generating the export (up to 10 minutes).
+    // Require evidence the prompt was submitted (a new user message, the
+    // generating state, or a pending approval), then require the generating
+    // state to be gone on two consecutive polls. A pending approval keeps
+    // the wait going instead of failing.
+    transferStage("Transfer: waiting for Muse to create the export file…")
+    let waitStartedMs = nowMs()
+    let generationDeadlineMs = waitStartedMs + 10 * 60 * 1000
+    var sawSubmitted = false
+    var idlePolls = 0
+    var approvalNoticeShown = false
+    var submitNudgeSent = false
+    var generationFinished = false
+    while nowMs() < generationDeadlineMs {
+      try? await Task.sleep(nanoseconds: 2_000_000_000)
+      let state = await transferChatState(sourceEntry)
+      let stats = transferUserMessageStats(state)
+      let isGenerating = (state["isGenerating"] as? Bool) ?? false
+      let hasPendingApproval = (state["hasPendingApproval"] as? Bool) ?? false
+      if isGenerating || hasPendingApproval
+        || stats.total > baselineStats.total
+        || stats.transferPrompts > baselineStats.transferPrompts {
+        sawSubmitted = true
+      }
+      if hasPendingApproval {
+        idlePolls = 0
+        if !approvalNoticeShown {
+          approvalNoticeShown = true
+          transferStage("Transfer: waiting for Muse to create the export file — an approval may be needed in the current chat…")
+        }
+        continue
+      }
+      if approvalNoticeShown {
+        approvalNoticeShown = false
+        transferStage("Transfer: waiting for Muse to create the export file…")
+      }
+      if isGenerating {
+        idlePolls = 0
+        continue
+      }
+      if sawSubmitted {
+        idlePolls += 1
+        if idlePolls >= 2 {
+          generationFinished = true
+          break
+        }
+        continue
+      }
+      // No evidence yet that the prompt was submitted; nudge the composer
+      // submit button once in case the auto-submit click was missed.
+      if !submitNudgeSent && nowMs() - waitStartedMs >= 20_000 {
+        submitNudgeSent = true
+        _ = try? await sourceEntry.webView.evaluateJavaScript(MuseScripts.buildSubmitComposerJs())
+      }
+    }
+    guard generationFinished else {
+      if sawSubmitted {
+        throw transferFailure("Transfer timed out after 10 minutes waiting for Muse to finish the export file (an approval may still be pending in the current chat). Nothing was switched; check the chat and try Transfer again.")
+      }
+      throw transferFailure("Transfer timed out: the export prompt did not appear to be submitted in the current chat. Nothing was switched; check the chat and try Transfer again.")
+    }
+
+    // Find and click the new export attachment (up to 60 seconds; it can
+    // render a moment after generation ends).
+    transferStage("Transfer: downloading the export file…")
+    let clickJs = MuseScripts.buildTransferAttachmentJs(
+      baselineKeys: Array(baselineAttachmentKeys), click: true)
+    var clickedName = ""
+    var didClickAttachment = false
+    let attachmentDeadlineMs = nowMs() + 60_000
+    while nowMs() < attachmentDeadlineMs {
+      let raw = (try? await sourceEntry.webView.evaluateJavaScript(clickJs)) as? String ?? "{}"
+      let obj = transferJsonObject(raw)
+      if (obj["clicked"] as? Bool) == true {
+        didClickAttachment = true
+        clickedName = (obj["clickedName"] as? String) ?? ""
+        break
+      }
+      try? await Task.sleep(nanoseconds: 2_000_000_000)
+    }
+    guard didClickAttachment else {
+      throw transferFailure("Transfer failed: Muse finished, but no new downloadable export file (muse-chat-transfer-*.zip or .md) was found in the chat. Nothing was switched; check the reply and try Transfer again.")
+    }
+
+    // Capture the download through the existing WKDownloadDelegate pipeline:
+    // wait for a new download item to finish (up to 3 minutes).
+    let downloadDeadlineMs = nowMs() + 3 * 60 * 1000
+    var lastClickMs = nowMs()
+    var reclicks = 0
+    var downloaded: DownloadItemRecord?
+    while nowMs() < downloadDeadlineMs {
+      let matching = downloadItems.filter { item in
+        guard !baselineDownloadIds.contains(item.id) else { return false }
+        let name = item.filename.lowercased()
+        return (!clickedName.isEmpty && name == clickedName.lowercased())
+          || (name.hasPrefix("muse-chat-transfer-") && (name.hasSuffix(".zip") || name.hasSuffix(".md")))
+          || name.hasSuffix(".zip") || name.hasSuffix(".md")
+      }
+      if let done = matching.first(where: { $0.status == "done" }) {
+        downloaded = done
+        break
+      }
+      if matching.allSatisfy({ $0.status != "downloading" }),
+         let failed = matching.first(where: { $0.status == "error" || $0.status == "canceled" }) {
+        let detail: String
+        if let err = failed.error, !err.isEmpty {
+          detail = " (\(err))"
+        } else {
+          detail = ""
+        }
+        throw transferFailure("Transfer failed: downloading the export file \(failed.filename) did not complete\(detail). Nothing was switched.")
+      }
+      // If the first click only opened a preview, click again a couple of
+      // times; a later scan can then hit the preview's download button.
+      if matching.isEmpty && reclicks < 2 && nowMs() - lastClickMs >= 30_000 {
+        reclicks += 1
+        lastClickMs = nowMs()
+        _ = try? await sourceEntry.webView.evaluateJavaScript(clickJs)
+      }
+      try? await Task.sleep(nanoseconds: 500_000_000)
+    }
+    guard let downloaded else {
+      throw transferFailure("Transfer failed: the export file download did not finish within 3 minutes. Nothing was switched; check Downloads and try Transfer again.")
+    }
+    // Record the saved export on the job now, so even a later failure
+    // reports its exact path to the phone via relay.transferStatus.
+    noteTransferExport(path: downloaded.path, filename: downloaded.filename)
+
+    let exportUrl = URL(fileURLWithPath: downloaded.path)
+    let fileSize = (try? FileManager.default.attributesOfItem(atPath: downloaded.path)[.size] as? NSNumber)?.int64Value ?? 0
+    guard fileSize > 0 else {
+      throw transferFailure("Transfer failed: the downloaded export file is missing or empty (\(downloaded.path)). Nothing was switched.")
+    }
+    let maxUploadBytes: Int64 = 20 * 1024 * 1024
+    guard fileSize <= maxUploadBytes else {
+      throw transferFailure("Transfer failed: the export file is larger than the 20 MB upload limit, so it cannot be attached automatically. It was saved at \(downloaded.path). Nothing was switched.")
+    }
+
+    // The export file is verified on disk; only now switch accounts, open a
+    // new chat in the target account, and import the file there.
+    do {
+      _ = try await selectAccount(target.id)
+    } catch {
+      throw transferFailure("Transfer failed while switching to “\(target.alias)”: \(error.localizedDescription). The export file is saved at \(downloaded.path); attach it manually in a new chat there.")
+    }
+    transferStage("Transfer: switching to “\(target.alias)” and importing the export file into a new chat…")
+    guard let targetEntry = warmPool[target.id] else {
+      throw transferFailure("Transfer failed after switching: the target account view could not be opened. The export file is saved at \(downloaded.path); attach it manually in a new chat in “\(target.alias)”.")
+    }
+    let previousUrl = targetEntry.webView.url?.absoluteString ?? ""
+    targetEntry.webView.load(URLRequest(url: URL(string: "https://muse.ai/")!))
+    let readyDeadlineMs = nowMs() + 60_000
+    var targetReady = false
+    try? await Task.sleep(nanoseconds: 800_000_000)
+    while nowMs() < readyDeadlineMs {
+      let url = targetEntry.webView.url
+      let host = url?.host?.lowercased() ?? ""
+      let path = url?.path ?? ""
+      let onMuse = host == "muse.ai" || host.hasSuffix(".muse.ai")
+      let atHome = path.isEmpty || path == "/"
+      let movedFromPrevious = (url?.absoluteString ?? "") != previousUrl
+      if targetEntry.ready && !targetEntry.webView.isLoading && onMuse && (atHome || movedFromPrevious) {
+        targetReady = true
+        break
+      }
+      try? await Task.sleep(nanoseconds: 500_000_000)
+    }
+    guard targetReady else {
+      throw transferFailure("Transfer failed after switching: the new chat page in “\(target.alias)” did not finish loading. The export file is saved at \(downloaded.path); attach it manually in a new chat there.")
+    }
+
+    let base64Data = await Task.detached(priority: .userInitiated) {
+      (try? Data(contentsOf: exportUrl))?.base64EncodedString()
+    }.value
+    guard let base64Data, !base64Data.isEmpty else {
+      throw transferFailure("Transfer failed after switching: the export file could not be read. It is saved at \(downloaded.path); attach it manually in a new chat in “\(target.alias)”.")
+    }
+    let uploadJs = MuseScripts.buildUploadLocalFileJs(
+      fileName: downloaded.filename,
+      mimeType: guessMimeType(for: exportUrl.pathExtension),
+      base64Data: base64Data,
+      prompt: transferImportPrompt,
+      autoSubmit: true
+    )
+    var attached = false
+    var lastUploadError = ""
+    for attempt in 0..<10 {
+      if attempt > 0 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+      let raw = (try? await targetEntry.webView.evaluateJavaScript(uploadJs)) as? String ?? "{}"
+      let obj = transferJsonObject(raw)
+      if (obj["ok"] as? Bool) == true {
+        attached = true
+        break
+      }
+      if let err = obj["error"] as? String, !err.isEmpty { lastUploadError = err }
+      if (obj["attachmentRejected"] as? Bool) == true { break }
+    }
+    guard attached else {
+      let detail = lastUploadError.isEmpty ? "" : " (\(lastUploadError))"
+      throw transferFailure("Transfer failed after switching: the export file could not be attached automatically\(detail). It is saved at \(downloaded.path); attach it manually in a new chat in “\(target.alias)” and ask Muse to import it.")
+    }
+
+    notice = "Transfer complete: imported \(downloaded.filename) into a new chat in “\(target.alias)”."
+    finishTransferJob(status: "succeeded", message: notice ?? "Transfer complete.")
+    return persistAndEmit()
+  }
+
+  // MARK: - Skills Attach (skill files into the active chat)
+
+  private func skillAttachFailure(_ message: String) -> AppError {
+    notice = message
+    emitSnapshot()
+    return AppError(message)
+  }
+
+  private func skillAttachJsonObject(_ raw: String) -> [String: Any] {
+    (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? [:]
+  }
+
+  /// Exact training prompt sent with the attached skill file(s).
+  /// Keep in sync with Windows.
+  private func skillTrainingPrompt(names: String) -> String {
+    "[Muse Manager Skills] I have attached the following skill file(s): \(names). Read and learn each attached skill, then follow its instructions for my upcoming task and keep applying them until I tell you otherwise. Briefly confirm which skill(s) you understood and how you will apply them, then wait for my task (or continue the current task applying them)."
+  }
+
+  /// Content-fallback variant: same instructions, but the full skill
+  /// content is inlined under a heading per skill because attaching the
+  /// files was not available.
+  private func skillContentPrompt(skills: [SkillRecord], names: String) -> String {
+    var parts = [
+      "[Muse Manager Skills] Learn the following skill(s): \(names). The full skill content is included below because file attachment was not available. Read and learn each attached skill, then follow its instructions for my upcoming task and keep applying them until I tell you otherwise. Briefly confirm which skill(s) you understood and how you will apply them, then wait for my task (or continue the current task applying them)."
+    ]
+    for sk in skills {
+      parts.append("## Skill: \(sk.name)\n\n\(sk.content.trimmingCharacters(in: .whitespacesAndNewlines))")
+    }
+    return parts.joined(separator: "\n\n")
+  }
+
+  /// Attaches the selected library skills to the active account's current
+  /// chat as "<slug>-SKILL.md" files (serialized with
+  /// serializeSkillMarkdown, the same format export uses) and auto-submits
+  /// the training prompt with the last file. If any file attach fails, it
+  /// falls back to sending the training prompt plus the full skill content
+  /// as a normal message. Returns { ok, method: "file"|"content",
+  /// skillNames }. Skills themselves live in store.skills (app-level,
+  /// persisted on import/upsert); this only reads them.
+  func attachSkillsToActiveChat(_ rawIds: [String]) async throws -> [String: Any] {
+    guard !skillAttachInProgress else {
+      throw AppError("Skills are already being attached to the current chat; wait for that to finish first")
+    }
+    guard !transferInProgress else {
+      throw AppError("A chat transfer is in progress; wait for it to finish before attaching skills")
+    }
+    if let accountId = activeAccountId, networkActiveAccounts.contains(accountId) {
+      throw AppError("A Muse Network task is running in this account's project chat; wait for it to finish before attaching skills")
+    }
+    skillAttachInProgress = true
+    defer { skillAttachInProgress = false }
+
+    // Validate the active account and its warm webview first: skills go
+    // into the chat that is currently open, never a background account.
+    guard let accountId = activeAccountId,
+          let account = store.accounts.first(where: { $0.id == accountId }) else {
+      throw skillAttachFailure("Select and open a Muse account first, then attach skills to its current chat.")
+    }
+    guard account.authState != "logged_out" else {
+      throw skillAttachFailure("Account “\(account.alias)” is signed out. Sign in to it first, then attach skills.")
+    }
+    guard let entry = warmPool[accountId] else {
+      throw skillAttachFailure("Open the current chat for “\(account.alias)” first, then attach skills to it.")
+    }
+
+    // Dedupe (preserving selection order) before the cap, so re-selecting
+    // the same skill never counts twice or attaches twice.
+    var seen: Set<String> = []
+    var ids: [String] = []
+    for raw in rawIds {
+      let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !id.isEmpty && seen.insert(id).inserted { ids.append(id) }
+    }
+    guard !ids.isEmpty else {
+      throw skillAttachFailure("Select at least one skill to attach.")
+    }
+    guard ids.count <= 8 else {
+      throw skillAttachFailure("Attach at most 8 skills at a time (you selected \(ids.count)).")
+    }
+    var skills: [SkillRecord] = []
+    var missing: [String] = []
+    for id in ids {
+      if let sk = store.skills.first(where: { $0.id == id }) { skills.append(sk) }
+      else { missing.append(id) }
+    }
+    guard missing.isEmpty else {
+      throw skillAttachFailure("Skill not found: \(missing.joined(separator: ", ")). Refresh the skill list and try again.")
+    }
+    let disabledNames = skills.filter { !$0.enabled }.map(\.name)
+    guard disabledNames.isEmpty else {
+      throw skillAttachFailure("Skill(s) \(disabledNames.joined(separator: ", ")) are disabled in the library. Enable them in Skills & Plugins first, then attach again.")
+    }
+    let names = skills.map { "\"\($0.name.replacingOccurrences(of: "\"", with: "'"))\"" }.joined(separator: ", ")
+
+    // Keep the container warm (no idle eviction/hibernation) while files
+    // are attached one by one.
+    let busyKey = "muse:\(accountId)"
+    let markedBusy = !busyMembers.contains(busyKey)
+    if markedBusy { busyMembers.insert(busyKey) }
+    defer { if markedBusy { busyMembers.remove(busyKey) } }
+
+    // If the page is still loading, give the composer a brief chance to
+    // mount before judging attachment unavailable.
+    var loadWaitedMs = 0
+    while entry.webView.isLoading && loadWaitedMs < 5_000 {
+      try? await Task.sleep(nanoseconds: 250_000_000)
+      loadWaitedMs += 250
+    }
+
+    // Write each skill to a temp "<slug>-SKILL.md" file. Slugs are
+    // re-slugified for the filename so a stored slug can never escape the
+    // temp directory; identical slugs get a numeric suffix instead of
+    // overwriting each other. Temp files are always cleaned up.
+    let tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("muse-manager-skills-\(UUID().uuidString.lowercased())", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    var prepared: [(fileName: String, base64Data: String)] = []
+    var fileError = ""
+    do {
+      try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+      var usedNames: Set<String> = []
+      for sk in skills {
+        let slug = slugifySkillName(sk.slug.isEmpty ? sk.name : sk.slug)
+        var fileName = "\(slug)-SKILL.md"
+        var suffix = 2
+        while usedNames.contains(fileName) {
+          fileName = "\(slug)-\(suffix)-SKILL.md"
+          suffix += 1
+        }
+        usedNames.insert(fileName)
+        let fileUrl = tempDir.appendingPathComponent(fileName)
+        try serializeSkillMarkdown(sk).write(to: fileUrl, atomically: true, encoding: .utf8)
+        let data = try Data(contentsOf: fileUrl)
+        guard !data.isEmpty else { throw AppError("the skill file for “\(sk.name)” was empty") }
+        prepared.append((fileName: fileName, base64Data: data.base64EncodedString()))
+      }
+    } catch {
+      fileError = "could not prepare the skill file(s): \(error.localizedDescription)"
+      prepared = []
+    }
+
+    // Attach sequentially: earlier files carry no prompt and do not submit,
+    // the last file carries the training prompt and auto-submits. A single
+    // attempt per file (retrying could double-attach); any failure,
+    // including an explicit attachment rejection, stops the file path and
+    // falls through to the content fallback below.
+    var attachedCount = 0
+    if prepared.count == skills.count {
+      for (index, item) in prepared.enumerated() {
+        if index > 0 { try? await Task.sleep(nanoseconds: 450_000_000) }
+        guard activeAccountId == accountId, warmPool[accountId] === entry else {
+          let partial = attachedCount > 0
+            ? " \(attachedCount) skill file(s) may already be attached in the previous chat's composer but were not sent."
+            : ""
+          throw skillAttachFailure("Attaching skills was stopped because the active account changed.\(partial)")
+        }
+        let isLast = index == prepared.count - 1
+        let uploadJs = MuseScripts.buildUploadLocalFileJs(
+          fileName: item.fileName,
+          mimeType: guessMimeType(for: "md"),
+          base64Data: item.base64Data,
+          prompt: isLast ? skillTrainingPrompt(names: names) : "",
+          autoSubmit: isLast
+        )
+        let raw = (try? await entry.webView.evaluateJavaScript(uploadJs)) as? String ?? "{}"
+        let obj = skillAttachJsonObject(raw)
+        if (obj["ok"] as? Bool) == true {
+          attachedCount += 1
+          continue
+        }
+        fileError = (obj["error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+          ?? "the file could not be attached"
+        break
+      }
+    }
+
+    if attachedCount == skills.count {
+      notice = "Attached skill file(s) to the current chat: \(names)"
+      emitSnapshot()
+      return ["ok": true, "method": "file", "skillNames": skills.map(\.name)]
+    }
+
+    // Content fallback. If some files attached before a later one failed,
+    // those files ride along with this message and their content is also
+    // inlined below; that duplication is harmless (same instructions) and
+    // is preferable to sending nothing, and the prompt wording stays
+    // accurate enough ("file attachment was not available" for the set).
+    guard activeAccountId == accountId, warmPool[accountId] === entry else {
+      let partial = attachedCount > 0
+        ? " \(attachedCount) skill file(s) may already be attached in the previous chat's composer but were not sent."
+        : ""
+      throw skillAttachFailure("Attaching skills was stopped because the active account changed.\(partial)")
+    }
+    let injectJs = MuseScripts.buildInjectComposerJs(
+      text: skillContentPrompt(skills: skills, names: names), autoSubmit: true)
+    var injected = false
+    var injectError = ""
+    for attempt in 0..<3 {
+      if attempt > 0 { try? await Task.sleep(nanoseconds: 500_000_000) }
+      let raw = (try? await entry.webView.evaluateJavaScript(injectJs)) as? String ?? "{}"
+      let obj = skillAttachJsonObject(raw)
+      if (obj["ok"] as? Bool) == true {
+        injected = true
+        break
+      }
+      if let err = obj["error"] as? String, !err.isEmpty { injectError = err }
+    }
+    guard injected else {
+      let partial = attachedCount > 0
+        ? " \(attachedCount) skill file(s) may already be attached in the composer but were not sent; remove them or press Send manually."
+        : ""
+      let injectDetail = injectError.isEmpty ? "" : " (\(injectError))"
+      throw skillAttachFailure("Could not attach skill(s) \(names) to the current chat: file attachment failed (\(fileError)) and sending the skill content as a message also failed\(injectDetail). Open the chat, check the composer, and try again.\(partial)")
+    }
+    notice = attachedCount > 0
+      ? "Sent skill(s) as message content (file attachment was unavailable for the full set): \(names)"
+      : "Sent skill(s) as message content (file attachment was unavailable): \(names)"
+    emitSnapshot()
+    return ["ok": true, "method": "content", "skillNames": skills.map(\.name)]
+  }
+
+  // MARK: - Muse Network (multi-account project teams)
+  //
+  // One engine serves both the desktop renderer bridge and the mobile
+  // relay RPCs (relay.network*). It reuses the group-chat machinery:
+  // busy-member retention + per-account turn serialization
+  // (retainGroupMember / activeMemberTurns), the dedicated side-chat
+  // thread probe/new/return scripts and GroupThreadHelper binding rules,
+  // quota evaluation, the skill-file upload injection with content
+  // fallback, and relayReadChatJs working detection + reply capture.
+  // Prompt wording and validation mirror src/shared/network.ts; keep in
+  // sync. Result capture is text only.
+
+  private func networkProject(_ id: String) -> NetworkProject? {
+    store.networkProjects.first(where: { $0.id == id })
+  }
+
+  private func networkLog(_ projectId: String, _ message: String) {
+    guard let idx = store.networkProjects.firstIndex(where: { $0.id == projectId }) else { return }
+    store.networkProjects[idx].activityLog.append(
+      NetworkActivityEntry(atMs: nowMs(), message: String(message.prefix(1000)))
+    )
+    if store.networkProjects[idx].activityLog.count > 200 {
+      store.networkProjects[idx].activityLog.removeFirst(
+        store.networkProjects[idx].activityLog.count - 200
+      )
+    }
+    store.networkProjects[idx].updatedAtMs = nowMs()
+  }
+
+  /// Sanitizes a project payload the same way normalizeNetworkProject in
+  /// src/shared/network.ts does (caps, dedupe, dangling deps pruned).
+  private func normalizeNetworkProject(_ raw: NetworkProject) -> NetworkProject {
+    var p = raw
+    p.id = p.id.trimmingCharacters(in: .whitespacesAndNewlines)
+    if p.id.isEmpty { p.id = UUID().uuidString.lowercased() }
+    p.name = String(p.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+    if p.name.isEmpty { p.name = "Untitled project" }
+    p.goal = String(p.goal.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20000))
+    var seenAccounts: Set<String> = []
+    p.members = p.members.compactMap { member in
+      var m = member
+      m.accountId = m.accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !m.accountId.isEmpty, seenAccounts.insert(m.accountId).inserted else { return nil }
+      m.alias = String(m.alias.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+      if m.alias.isEmpty {
+        m.alias = store.accounts.first(where: { $0.id == m.accountId })?.alias ?? m.accountId
+      }
+      m.responsibility = String(m.responsibility.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000))
+      if !["worker", "integrator", "coordinator"].contains(m.role) { m.role = "worker" }
+      m.skillIds = Array(NSOrderedSet(array: m.skillIds.filter { !$0.isEmpty }).array as? [String] ?? []).prefix(8).map { $0 }
+      return m
+    }
+    if p.members.count > 12 { p.members = Array(p.members.prefix(12)) }
+    let taskIds = Set(p.tasks.map(\.id))
+    var seenTasks: Set<String> = []
+    p.tasks = p.tasks.compactMap { task in
+      var t = task
+      t.id = t.id.trimmingCharacters(in: .whitespacesAndNewlines)
+      if t.id.isEmpty { t.id = UUID().uuidString.lowercased() }
+      guard seenTasks.insert(t.id).inserted else { return nil }
+      t.title = String(t.title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
+      t.instructions = String(t.instructions.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20000))
+      t.dependsOn = t.dependsOn.filter { $0 != t.id && taskIds.contains($0) }
+      if !["pending", "running", "done", "failed", "blocked"].contains(t.status) { t.status = "pending" }
+      t.skillIds = Array(NSOrderedSet(array: t.skillIds.filter { !$0.isEmpty }).array as? [String] ?? []).prefix(8).map { $0 }
+      return t
+    }
+    if p.tasks.count > 60 { p.tasks = Array(p.tasks.prefix(60)) }
+    if p.activityLog.count > 200 { p.activityLog = Array(p.activityLog.suffix(200)) }
+    return p
+  }
+
+  private func networkDependencyCycle(_ tasks: [NetworkTask]) -> [String] {
+    let byId = Dictionary(tasks.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+    var state: [String: String] = [:]
+    var stack: [String] = []
+    func visit(_ id: String) -> [String] {
+      if state[id] == "done" { return [] }
+      if state[id] == "visiting" {
+        if let start = stack.firstIndex(of: id) { return Array(stack[start...]) + [id] }
+        return [id]
+      }
+      guard let task = byId[id] else { return [] }
+      state[id] = "visiting"
+      stack.append(id)
+      for dep in task.dependsOn {
+        let found = visit(dep)
+        if !found.isEmpty { return found }
+      }
+      stack.removeLast()
+      state[id] = "done"
+      return []
+    }
+    for task in tasks {
+      let found = visit(task.id)
+      if !found.isEmpty { return found }
+    }
+    return []
+  }
+
+  /// Mirrors validateNetworkProject in src/shared/network.ts.
+  private func validateNetworkProject(
+    _ p: NetworkProject, forRun: Bool = false, forPlan: Bool = false
+  ) -> [String] {
+    var errors: [String] = []
+    if p.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      errors.append("Give the project a name.")
+    }
+    if (forRun || forPlan) && p.goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      errors.append("Describe the project goal/brief first.")
+    }
+    if (forRun || forPlan) && p.members.isEmpty {
+      errors.append("Add at least one member account to the team.")
+    }
+    let integrators = p.members.filter { $0.role == "integrator" }
+    let coordinators = p.members.filter { $0.role == "coordinator" }
+    if integrators.count > 1 {
+      errors.append("Choose exactly one integrator; the others should be workers or the coordinator.")
+    }
+    if coordinators.count > 1 { errors.append("Choose at most one coordinator.") }
+    if forRun && integrators.count != 1 {
+      errors.append("Choose one integrator member to combine everyone's work before running.")
+    }
+    if forPlan && coordinators.count != 1 {
+      errors.append("Choose one coordinator member to propose the task breakdown first.")
+    }
+    for member in p.members where !store.accounts.contains(where: { $0.id == member.accountId }) {
+      errors.append("Member account \(member.alias.isEmpty ? member.accountId : member.alias) no longer exists.")
+    }
+    let memberIds = Set(p.members.map(\.accountId))
+    if forRun && p.tasks.isEmpty {
+      errors.append("Add at least one task (or use Auto-plan) before running.")
+    }
+    for task in p.tasks {
+      let label = task.title.isEmpty ? "Untitled task" : task.title
+      if task.title.isEmpty { errors.append("Every task needs a title.") }
+      if forRun && task.instructions.isEmpty {
+        errors.append("Task \"\(label)\" needs instructions.")
+      }
+      if !memberIds.contains(task.assigneeAccountId) {
+        errors.append("Task \"\(label)\" is not assigned to a team member.")
+      }
+    }
+    let cycle = networkDependencyCycle(p.tasks)
+    if !cycle.isEmpty {
+      let titles = cycle.map { id in p.tasks.first(where: { $0.id == id })?.title ?? id }
+      errors.append("Task dependencies form a cycle: \(titles.joined(separator: " -> ")). Remove one dependency.")
+    }
+    return errors
+  }
+
+  private func networkQuotaWarning(_ member: NetworkMember) -> (blocked: Bool, message: String)? {
+    guard let acc = store.accounts.first(where: { $0.id == member.accountId }) else {
+      return (true, "\(member.alias): account no longer exists.")
+    }
+    if acc.authState == "logged_out" {
+      return (true, "\(member.alias) is signed out. Sign in to that account, then retry its tasks.")
+    }
+    let quota = evaluateAccountQuota(acc)
+    if quota.depleted {
+      return (true, "\(member.alias) is out of quota. Reassign its tasks or wait for quota to reset, then retry.")
+    }
+    if !quota.stickyOk || quota.effectiveUsedPercent >= 85 {
+      return (false, "\(member.alias) is low on quota (\(quota.effectiveUsedPercent)% used); long tasks may not finish.")
+    }
+    return nil
+  }
+
+  /// Create/update a project. While a run is active (running/paused) the
+  /// engine owns status/finalResult/activity and each existing task's
+  /// status/result/error, so a stale editor save can never overwrite
+  /// captured results; structural edits still apply to pending work.
+  private func saveNetworkProject(_ raw: NetworkProject) throws -> NetworkProject {
+    var p = normalizeNetworkProject(raw)
+    let errors = validateNetworkProject(p)
+    guard errors.isEmpty else { throw AppError(errors.joined(separator: " ")) }
+    if let idx = store.networkProjects.firstIndex(where: { $0.id == p.id }) {
+      let existing = store.networkProjects[idx]
+      p.createdAtMs = existing.createdAtMs
+      if existing.status == "running" || existing.status == "paused" {
+        p.status = existing.status
+        p.finalResult = existing.finalResult
+        p.activityLog = existing.activityLog
+        let existingById = Dictionary(existing.tasks.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        for i in p.tasks.indices {
+          if let old = existingById[p.tasks[i].id] {
+            p.tasks[i].status = old.status
+            p.tasks[i].result = old.result
+            p.tasks[i].error = old.error
+          } else {
+            p.tasks[i].status = "pending"
+            p.tasks[i].result = ""
+            p.tasks[i].error = ""
+          }
+        }
+      }
+      p.updatedAtMs = nowMs()
+      store.networkProjects[idx] = p
+    } else {
+      if p.createdAtMs <= 0 { p.createdAtMs = nowMs() }
+      p.updatedAtMs = nowMs()
+      if p.activityLog.isEmpty {
+        p.activityLog = [NetworkActivityEntry(atMs: nowMs(), message: "Project created.")]
+      }
+      store.networkProjects.append(p)
+    }
+    _ = persistAndEmit()
+    return p
+  }
+
+  private func deleteNetworkProject(_ projectId: String) throws {
+    guard let idx = store.networkProjects.firstIndex(where: { $0.id == projectId }) else {
+      throw AppError("Project not found.")
+    }
+    guard !networkRunningProjects.contains(projectId),
+          store.networkProjects[idx].status != "running" else {
+      throw AppError("Cancel the run before deleting this project.")
+    }
+    store.networkProjects.remove(at: idx)
+    store.networkThreadBindings.removeValue(forKey: projectId)
+    store.networkIntegrationTaskIds.removeValue(forKey: projectId)
+    _ = persistAndEmit()
+  }
+
+  /// Ensures the synthetic integration task exists, is assigned to the
+  /// integrator, and depends on every other task. It is a real board task
+  /// so retry/reassign work on it; its result becomes finalResult.
+  private func ensureNetworkIntegrationTask(_ projectId: String) {
+    guard let idx = store.networkProjects.firstIndex(where: { $0.id == projectId }),
+          let integrator = store.networkProjects[idx].members.first(where: { $0.role == "integrator" })
+    else { return }
+    let workerIds = store.networkProjects[idx].tasks
+      .filter { $0.id != store.networkIntegrationTaskIds[projectId] }
+      .map(\.id)
+    if let existingId = store.networkIntegrationTaskIds[projectId],
+       let tIdx = store.networkProjects[idx].tasks.firstIndex(where: { $0.id == existingId }) {
+      store.networkProjects[idx].tasks[tIdx].assigneeAccountId = integrator.accountId
+      store.networkProjects[idx].tasks[tIdx].dependsOn = workerIds
+      if store.networkProjects[idx].tasks[tIdx].status == "done",
+         store.networkProjects[idx].finalResult.isEmpty {
+        store.networkProjects[idx].finalResult = store.networkProjects[idx].tasks[tIdx].result
+      }
+      return
+    }
+    let taskId = UUID().uuidString.lowercased()
+    store.networkProjects[idx].tasks.append(NetworkTask(
+      id: taskId,
+      title: "Integration: combine team outputs",
+      instructions: "Integrate all team outputs into one final, complete result that fulfills the project goal.",
+      assigneeAccountId: integrator.accountId,
+      dependsOn: workerIds,
+      status: "pending",
+      result: "",
+      error: "",
+      skillIds: []
+    ))
+    store.networkIntegrationTaskIds[projectId] = taskId
+  }
+
+  private func startNetworkRun(_ projectId: String) throws -> NetworkProject {
+    guard var p = networkProject(projectId) else { throw AppError("Project not found.") }
+    let errors = validateNetworkProject(p, forRun: true)
+    guard errors.isEmpty else { throw AppError(errors.joined(separator: " ")) }
+    if networkRunningProjects.contains(projectId) {
+      if p.status == "paused" {
+        if let idx = store.networkProjects.firstIndex(where: { $0.id == projectId }) {
+          store.networkProjects[idx].status = "running"
+        }
+        networkLog(projectId, "Run resumed.")
+        _ = persistAndEmit()
+      }
+      return networkProject(projectId) ?? p
+    }
+    ensureNetworkIntegrationTask(projectId)
+    guard let idx = store.networkProjects.firstIndex(where: { $0.id == projectId }) else {
+      throw AppError("Project not found.")
+    }
+    p = store.networkProjects[idx]
+    if p.tasks.allSatisfy({ $0.status == "done" }) && !p.finalResult.isEmpty {
+      store.networkProjects[idx].status = "done"
+      _ = persistAndEmit()
+      return store.networkProjects[idx]
+    }
+    store.networkProjects[idx].status = "running"
+    networkLog(projectId, "Run started. Ready tasks dispatch in parallel to each member's dedicated project chat; results are captured as text.")
+    for member in p.members {
+      if let warning = networkQuotaWarning(member) {
+        networkLog(projectId, "Quota warning: \(warning.message)")
+      }
+    }
+    _ = persistAndEmit()
+    networkRunningProjects.insert(projectId)
+    Task { @MainActor [weak self] in
+      await self?.runNetworkEngine(projectId)
+    }
+    return networkProject(projectId) ?? p
+  }
+
+  private func runNetworkEngine(_ projectId: String) async {
+    defer {
+      networkRunningProjects.remove(projectId)
+      _ = persistAndEmit()
+    }
+    var transferWaitLogged = false
+    while true {
+      guard let p = networkProject(projectId) else { return }
+      if p.status == "paused" || p.status == "cancelled" { return }
+      guard p.status == "running" else { return }
+
+      // Mark pending tasks whose dependency failed/blocked as blocked
+      // (transitively), with the reason, instead of leaving them pending.
+      var changed = true
+      var blockedAny = false
+      while changed {
+        changed = false
+        guard let idx = store.networkProjects.firstIndex(where: { $0.id == projectId }) else { return }
+        let byId = Dictionary(
+          store.networkProjects[idx].tasks.map { ($0.id, $0) },
+          uniquingKeysWith: { _, new in new }
+        )
+        for i in store.networkProjects[idx].tasks.indices
+        where store.networkProjects[idx].tasks[i].status == "pending" {
+          for depId in store.networkProjects[idx].tasks[i].dependsOn {
+            guard let dep = byId[depId] else { continue }
+            if dep.status == "failed" || dep.status == "blocked" {
+              store.networkProjects[idx].tasks[i].status = "blocked"
+              store.networkProjects[idx].tasks[i].error =
+                "Waiting on \"\(dep.title.isEmpty ? "a dependency" : dep.title)\" which is \(dep.status). Retry or reassign that task, then retry this one."
+              changed = true
+              blockedAny = true
+              break
+            }
+          }
+        }
+      }
+      if blockedAny { _ = persistAndEmit() }
+
+      guard let current = networkProject(projectId) else { return }
+      let byId = Dictionary(current.tasks.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+      let ready = current.tasks.filter { task in
+        task.status == "pending" && task.dependsOn.allSatisfy { byId[$0]?.status == "done" }
+      }
+      if ready.isEmpty {
+        settleNetworkProject(projectId)
+        return
+      }
+      // Never dispatch into a webview a Transfer/Skills attach is driving.
+      if transferInProgress || skillAttachInProgress {
+        if !transferWaitLogged {
+          transferWaitLogged = true
+          networkLog(projectId, "Waiting: a chat Transfer or Skills attach is using an account chat; dispatch resumes when it finishes.")
+          _ = persistAndEmit()
+        }
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        continue
+      }
+      transferWaitLogged = false
+
+      // One wave: ready tasks in parallel (same-account tasks serialize
+      // inside dispatchNetworkTask on the group turn lock).
+      await withTaskGroup(of: Void.self) { tg in
+        for task in ready {
+          tg.addTask { @MainActor in
+            await self.dispatchNetworkTask(projectId: projectId, taskId: task.id)
+          }
+        }
+      }
+    }
+  }
+
+  private func settleNetworkProject(_ projectId: String) {
+    guard let idx = store.networkProjects.firstIndex(where: { $0.id == projectId }) else { return }
+    let p = store.networkProjects[idx]
+    if p.status == "paused" || p.status == "cancelled" { return }
+    let integrationId = store.networkIntegrationTaskIds[projectId]
+    if let integrationId,
+       let integration = p.tasks.first(where: { $0.id == integrationId }),
+       integration.status == "done", p.finalResult.isEmpty {
+      store.networkProjects[idx].finalResult = integration.result
+    }
+    let settled = store.networkProjects[idx]
+    if !settled.tasks.isEmpty && settled.tasks.allSatisfy({ $0.status == "done" }) {
+      if settled.finalResult.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        store.networkProjects[idx].status = "failed"
+        networkLog(projectId, "All tasks finished but integration produced no final result. Retry the integration task.")
+      } else {
+        store.networkProjects[idx].status = "done"
+        networkLog(projectId, "Project done. The integrator's reply is saved as the final result.")
+      }
+    } else if settled.tasks.contains(where: { $0.status == "failed" || $0.status == "blocked" }) {
+      store.networkProjects[idx].status = "failed"
+      networkLog(projectId, "Run stopped: some tasks failed or are blocked. Retry or reassign them, then run again.")
+    } else {
+      store.networkProjects[idx].status = settled.tasks.isEmpty ? "draft" : "ready"
+    }
+    _ = persistAndEmit()
+  }
+
+  private func networkTaskOutcome(
+    projectId: String, taskId: String, status: String, result: String, error: String
+  ) {
+    guard let idx = store.networkProjects.firstIndex(where: { $0.id == projectId }),
+          let tIdx = store.networkProjects[idx].tasks.firstIndex(where: { $0.id == taskId })
+    else { return }
+    // A cancel already marked running tasks blocked; do not overwrite.
+    if store.networkProjects[idx].status == "cancelled" && status != "blocked" { return }
+    store.networkProjects[idx].tasks[tIdx].status = status
+    if status == "done" {
+      store.networkProjects[idx].tasks[tIdx].result = result
+      store.networkProjects[idx].tasks[tIdx].error = ""
+      if store.networkIntegrationTaskIds[projectId] == taskId {
+        store.networkProjects[idx].finalResult = result
+      }
+    } else {
+      if !result.isEmpty { store.networkProjects[idx].tasks[tIdx].result = result }
+      store.networkProjects[idx].tasks[tIdx].error = error
+    }
+    store.networkProjects[idx].updatedAtMs = nowMs()
+    _ = persistAndEmit()
+  }
+
+  private func networkDepOutputs(
+    project: NetworkProject, task: NetworkTask
+  ) -> [(title: String, result: String)] {
+    let isIntegration = store.networkIntegrationTaskIds[project.id] == task.id
+    let source = isIntegration
+      ? project.tasks.filter { $0.id != task.id && $0.status == "done" }
+      : task.dependsOn.compactMap { depId in project.tasks.first(where: { $0.id == depId }) }
+    return source.map { (title: $0.title, result: $0.result) }
+  }
+
+  private func networkDepText(_ outputs: [(title: String, result: String)]) -> String {
+    outputs
+      .map { "### Output of \"\($0.title.isEmpty ? "dependency" : $0.title)\"\n\n\($0.result.trimmingCharacters(in: .whitespacesAndNewlines))" }
+      .joined(separator: "\n\n")
+  }
+
+  /// Prompt builders mirror buildNetworkTaskPrompt /
+  /// buildNetworkIntegrationPrompt / buildNetworkPlanPrompt in
+  /// src/shared/network.ts. Keep wording in sync.
+  private func buildNetworkPrompt(
+    project: NetworkProject,
+    member: NetworkMember,
+    task: NetworkTask,
+    depOutputs: [(title: String, result: String)],
+    depFileName: String?,
+    attachedSkillNames: [String],
+    inlineSkills: [(name: String, content: String)]
+  ) -> String {
+    let isIntegration = store.networkIntegrationTaskIds[project.id] == task.id
+    var sections: [String] = []
+    if isIntegration {
+      sections.append("[Muse Network] You are \"\(member.alias)\", the integrator on the project team \"\(project.name)\". Every worker task is done; combine everyone's work into the final result. This chat is your dedicated project chat.")
+    } else {
+      sections.append("[Muse Network] You are \"\(member.alias)\", the \(member.role) on the project team \"\(project.name)\". This chat is your dedicated project chat; other members are working in their own chats in parallel.")
+    }
+    sections.append("[Project goal / brief]\n\(project.goal)")
+    if !member.responsibility.isEmpty {
+      sections.append("[Your responsibility]\n\(member.responsibility)")
+    }
+    if !attachedSkillNames.isEmpty {
+      let names = attachedSkillNames.map { "\"\($0.replacingOccurrences(of: "\"", with: "'"))\"" }.joined(separator: ", ")
+      sections.append("[Attached skills] The attached skill file(s) \(names) contain instructions for this work. Read and follow them.")
+    }
+    for skill in inlineSkills where !skill.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      sections.append("[Skill: \"\(skill.name)\"]\n\(skill.content.trimmingCharacters(in: .whitespacesAndNewlines))")
+    }
+    if !depOutputs.isEmpty {
+      if let depFileName {
+        if isIntegration {
+          sections.append("[Team outputs] Every member's task output is in the attached file \"\(depFileName)\". Read that file before integrating.")
+        } else {
+          sections.append("[Dependency outputs] The outputs of the tasks you depend on are in the attached file \"\(depFileName)\". Read that file before starting; build on those outputs instead of redoing them.")
+        }
+      } else if isIntegration {
+        sections.append("[Team outputs]\n\n\(networkDepText(depOutputs))")
+      } else {
+        sections.append("[Dependency outputs] Build on these completed outputs instead of redoing them:\n\n\(networkDepText(depOutputs))")
+      }
+    }
+    if isIntegration {
+      sections.append("[Integration task]\nIntegrate all team outputs into one final, complete result that fulfills the project goal. Resolve disagreements and inconsistencies, fill gaps, remove duplication, and keep the concrete deliverables (text, code, plans, data) rather than summarizing them away. Reply with the final result as self-contained text; your reply is captured as the project's final result. Do not ask follow-up questions; state any assumption you had to make.")
+    } else {
+      sections.append("[Your task: \(task.title)]\n\(task.instructions)")
+      sections.append("Reply with the complete result of this task as text. Your reply text is captured back to the project board and handed to the integrator and to tasks that depend on you, so make it self-contained: include the actual deliverable, key decisions, and anything the next member must know. Do not ask follow-up questions; if something is ambiguous, state your assumption and continue.")
+    }
+    return sections.joined(separator: "\n\n")
+  }
+
+  private func buildNetworkPlanPrompt(_ project: NetworkProject) -> String {
+    let roster = project.members.map { m in
+      "- accountId \"\(m.accountId)\" — \(m.alias) (\(m.role))\(m.responsibility.isEmpty ? "" : ": \(m.responsibility)")"
+    }.joined(separator: "\n")
+    return [
+      "[Muse Network] You are the coordinator of the project team \"\(project.name)\". Break the project goal into a task board for the team below. Do not do the work yourself; only propose the breakdown. A human will review and edit your proposal before anything runs.",
+      "[Project goal / brief]\n\(project.goal)",
+      "[Team members]\n\(roster)",
+      [
+        "Reply with ONE fenced JSON code block and nothing else, in exactly this shape:",
+        "```json",
+        "{\"tasks\":[{\"key\":\"t1\",\"title\":\"Short task title\",\"instructions\":\"Complete, self-contained instructions for the assignee\",\"assigneeAccountId\":\"<accountId from the roster>\",\"dependsOnKeys\":[],\"skillIds\":[]}]}",
+        "```",
+        "Rules:",
+        "- Assign each task to the member whose responsibility fits best. The integrator's own work is added automatically afterwards, so do not create an integration task; you may still assign the integrator or coordinator a normal task when they are the right owner.",
+        "- Use dependsOnKeys only when a task truly needs another task's output; independent tasks run in parallel.",
+        "- Keep the board small and executable (usually 3-10 tasks). Instructions must be self-contained because each member works in a separate chat and only receives the goal, their responsibility, their task, and their dependencies' outputs.",
+        "- Leave skillIds empty unless you were given skill ids in the brief.",
+      ].joined(separator: "\n"),
+    ].joined(separator: "\n\n")
+  }
+
+  /// Parses a coordinator reply into draft tasks; mirrors
+  /// parseNetworkPlanReply in src/shared/network.ts (JSON block first,
+  /// "- Title | Assignee | instructions" lines as fallback).
+  private func parseNetworkPlanReply(_ text: String, project: NetworkProject) -> (tasks: [NetworkTask], error: String) {
+    let fallbackAssignee = project.members.first(where: { $0.role == "worker" })?.accountId
+      ?? project.members.first(where: { $0.role == "integrator" })?.accountId
+      ?? project.members.first?.accountId ?? ""
+    func resolveAssignee(_ raw: String) -> String {
+      let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      if value.isEmpty { return fallbackAssignee }
+      if let byId = project.members.first(where: { $0.accountId == value }) { return byId.accountId }
+      if let byAlias = project.members.first(where: {
+        $0.alias.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == value.lowercased()
+      }) { return byAlias.accountId }
+      return fallbackAssignee
+    }
+    struct RawPlan { var key: String; var title: String; var instructions: String; var assignee: String; var dependsOnKeys: [String]; var skillIds: [String] }
+    var rawTasks: [RawPlan] = []
+
+    var jsonText: String? = nil
+    if let fence = text.range(of: "```") {
+      let rest = text[fence.upperBound...]
+      if let end = rest.range(of: "```") {
+        var block = String(rest[..<end.lowerBound])
+        if block.lowercased().hasPrefix("json") { block = String(block.dropFirst(4)) }
+        jsonText = block.trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+    }
+    if jsonText == nil, let start = text.firstIndex(where: { $0 == "{" || $0 == "[" }),
+       let end = text.lastIndex(where: { $0 == "}" || $0 == "]" }), start < end {
+      jsonText = String(text[start...end])
+    }
+    if let jsonText, let data = jsonText.data(using: .utf8),
+       let parsed = try? JSONSerialization.jsonObject(with: data) {
+      let list: [[String: Any]]
+      if let arr = parsed as? [[String: Any]] { list = arr }
+      else if let obj = parsed as? [String: Any], let arr = obj["tasks"] as? [[String: Any]] { list = arr }
+      else { list = [] }
+      for (idx, item) in list.enumerated() {
+        let title = ((item["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let instructions = ((item["instructions"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if title.isEmpty && instructions.isEmpty { continue }
+        rawTasks.append(RawPlan(
+          key: ((item["key"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "t\(idx + 1)" : ((item["key"] as? String) ?? "t\(idx + 1)"),
+          title: title.isEmpty ? String(instructions.prefix(80)) : title,
+          instructions: instructions.isEmpty ? title : instructions,
+          assignee: resolveAssignee((item["assigneeAccountId"] as? String) ?? (item["assignee"] as? String) ?? ""),
+          dependsOnKeys: ((item["dependsOnKeys"] as? [Any]) ?? (item["dependsOn"] as? [Any]) ?? [])
+            .compactMap { $0 as? String },
+          skillIds: ((item["skillIds"] as? [Any]) ?? []).compactMap { $0 as? String }
+        ))
+      }
+    }
+    if rawTasks.isEmpty {
+      for line in text.components(separatedBy: .newlines) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") else { continue }
+        let body = String(trimmed.dropFirst(2))
+        let parts = body.components(separatedBy: "|").map {
+          $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard parts.count >= 2, !parts[0].isEmpty else { continue }
+        let second = parts[1]
+        let assigneeKnown = project.members.contains {
+          $0.accountId == second || $0.alias.lowercased() == second.lowercased()
+        }
+        let instructions = assigneeKnown
+          ? parts.dropFirst(2).joined(separator: " | ")
+          : parts.dropFirst().joined(separator: " | ")
+        rawTasks.append(RawPlan(
+          key: "t\(rawTasks.count + 1)",
+          title: String(parts[0].prefix(300)),
+          instructions: instructions.isEmpty ? parts[0] : instructions,
+          assignee: assigneeKnown ? resolveAssignee(second) : fallbackAssignee,
+          dependsOnKeys: [],
+          skillIds: []
+        ))
+        if rawTasks.count >= 60 { break }
+      }
+    }
+    guard !rawTasks.isEmpty else {
+      return ([], "The coordinator reply did not contain a usable task breakdown (no JSON task block or task list was found). Nothing was added; try Auto-plan again or add tasks manually.")
+    }
+    var idByKey: [String: String] = [:]
+    for raw in rawTasks.prefix(60) where idByKey[raw.key] == nil {
+      idByKey[raw.key] = UUID().uuidString.lowercased()
+    }
+    var tasks: [NetworkTask] = rawTasks.prefix(60).map { raw in
+      NetworkTask(
+        id: idByKey[raw.key] ?? UUID().uuidString.lowercased(),
+        title: raw.title,
+        instructions: raw.instructions,
+        assigneeAccountId: raw.assignee,
+        dependsOn: raw.dependsOnKeys.compactMap { idByKey[$0] },
+        status: "pending",
+        result: "",
+        error: "",
+        skillIds: Array(raw.skillIds.prefix(8))
+      )
+    }
+    for i in tasks.indices {
+      tasks[i].dependsOn = tasks[i].dependsOn.filter { $0 != tasks[i].id }
+    }
+    var guardCount = 0
+    while !networkDependencyCycle(tasks).isEmpty && guardCount < 120 {
+      guardCount += 1
+      let cycle = networkDependencyCycle(tasks)
+      guard cycle.count >= 2,
+            let lastIdx = tasks.firstIndex(where: { $0.id == cycle[cycle.count - 2] })
+      else { break }
+      tasks[lastIdx].dependsOn = tasks[lastIdx].dependsOn.filter { $0 != cycle[0] }
+    }
+    return (tasks, "")
+  }
+
+  /// Starts async coordinator planning; proposed tasks land as pending
+  /// drafts for human review and are never auto-run.
+  private func startNetworkPlan(_ projectId: String) throws -> NetworkProject {
+    guard let p = networkProject(projectId) else { throw AppError("Project not found.") }
+    let errors = validateNetworkProject(p, forPlan: true)
+    guard errors.isEmpty else { throw AppError(errors.joined(separator: " ")) }
+    guard !networkPlanningProjects.contains(projectId) else {
+      throw AppError("Auto-plan is already running for this project; wait for the coordinator's proposal.")
+    }
+    guard !networkRunningProjects.contains(projectId) else {
+      throw AppError("Wait for the current run to finish before auto-planning.")
+    }
+    networkPlanningProjects.insert(projectId)
+    networkLog(projectId, "Auto-plan started: asking the coordinator for a task breakdown. Proposed tasks will land as drafts for your review; nothing runs automatically.")
+    _ = persistAndEmit()
+    Task { @MainActor [weak self] in
+      await self?.runNetworkPlan(projectId)
+    }
+    return networkProject(projectId) ?? p
+  }
+
+  private func runNetworkPlan(_ projectId: String) async {
+    defer { networkPlanningProjects.remove(projectId) }
+    guard let p = networkProject(projectId),
+          let coordinator = p.members.first(where: { $0.role == "coordinator" })
+    else { return }
+    // Planning is dispatched like a task but never lands on the board.
+    let planTask = NetworkTask(
+      id: "plan-\(UUID().uuidString.lowercased())",
+      title: "Auto-plan",
+      instructions: "",
+      assigneeAccountId: coordinator.accountId,
+      dependsOn: [],
+      status: "running",
+      result: "",
+      error: "",
+      skillIds: []
+    )
+    let outcome = await dispatchNetworkPrompt(
+      project: p, member: coordinator, task: planTask,
+      promptOverride: buildNetworkPlanPrompt(p)
+    )
+    guard let idx = store.networkProjects.firstIndex(where: { $0.id == projectId }) else { return }
+    switch outcome {
+    case .done(let reply):
+      let parsed = parseNetworkPlanReply(reply, project: store.networkProjects[idx])
+      if parsed.tasks.isEmpty {
+        networkLog(projectId, "Auto-plan failed: \(parsed.error)")
+        notice = "Auto-plan failed: \(parsed.error)"
+      } else {
+        let room = max(0, 60 - store.networkProjects[idx].tasks.count)
+        let added = Array(parsed.tasks.prefix(room))
+        store.networkProjects[idx].tasks.append(contentsOf: added)
+        if store.networkProjects[idx].status != "running" {
+          store.networkProjects[idx].status = "draft"
+        }
+        networkLog(projectId, "Auto-plan proposed \(added.count) draft task(s). Review, edit, and assign them, then press Run.")
+        notice = "Auto-plan proposed \(added.count) draft task(s) for \"\(store.networkProjects[idx].name)\"; review them before running."
+      }
+    case .blocked(let reason), .failed(let reason, _):
+      networkLog(projectId, "Auto-plan failed: \(reason)")
+      notice = "Auto-plan failed: \(reason)"
+    case .cancelled:
+      networkLog(projectId, "Auto-plan cancelled.")
+    }
+    _ = persistAndEmit()
+  }
+
+  /// Pause/resume/cancel/retry/reassign; mirrors applyNetworkControl in
+  /// src/shared/network.ts. Returns the updated project.
+  private func controlNetworkProject(
+    _ projectId: String, action: String, taskId: String, accountId: String
+  ) throws -> NetworkProject {
+    guard let idx = store.networkProjects.firstIndex(where: { $0.id == projectId }) else {
+      throw AppError("Project not found.")
+    }
+    var shouldRun = false
+    switch action {
+    case "pause":
+      guard store.networkProjects[idx].status == "running" else {
+        throw AppError("Only a running project can be paused.")
+      }
+      store.networkProjects[idx].status = "paused"
+      networkLog(projectId, "Run paused. Tasks already running will finish; no new tasks will start.")
+    case "resume":
+      guard store.networkProjects[idx].status == "paused" else {
+        throw AppError("Only a paused project can be resumed.")
+      }
+      store.networkProjects[idx].status = "running"
+      networkLog(projectId, "Run resumed.")
+      shouldRun = true
+    case "cancel":
+      guard ["running", "paused"].contains(store.networkProjects[idx].status) else {
+        throw AppError("Only a running or paused project can be cancelled.")
+      }
+      store.networkProjects[idx].status = "cancelled"
+      for i in store.networkProjects[idx].tasks.indices
+      where store.networkProjects[idx].tasks[i].status == "running" {
+        store.networkProjects[idx].tasks[i].status = "blocked"
+        store.networkProjects[idx].tasks[i].error =
+          "Run cancelled by the user before this task finished. Retry to run it again."
+      }
+      networkLog(projectId, "Run cancelled. Unfinished tasks can be retried.")
+      // Best effort: stop generation in the member chats we dispatched to.
+      for accId in networkActiveAccounts {
+        if let entry = warmPool[accId] {
+          let host = entry.webView.url?.host ?? "muse.ai"
+          let adapter = resolveAdapterForHost(store.siteAdapterOverrides, host: host)
+          entry.webView.evaluateJavaScript(
+            MuseScripts.buildStopGroupWebViewJs(adapter: adapter), completionHandler: nil
+          )
+        }
+      }
+    case "retryTask":
+      guard let tIdx = store.networkProjects[idx].tasks.firstIndex(where: { $0.id == taskId }) else {
+        throw AppError("Task not found.")
+      }
+      guard store.networkProjects[idx].tasks[tIdx].status != "running" else {
+        throw AppError("That task is already running.")
+      }
+      if store.networkProjects[idx].tasks[tIdx].status == "done",
+         store.networkProjects[idx].status == "running" {
+        throw AppError("Wait for the current run to finish before retrying a completed task.")
+      }
+      let title = store.networkProjects[idx].tasks[tIdx].title
+      store.networkProjects[idx].tasks[tIdx].status = "pending"
+      store.networkProjects[idx].tasks[tIdx].result = ""
+      store.networkProjects[idx].tasks[tIdx].error = ""
+      for i in store.networkProjects[idx].tasks.indices
+      where store.networkProjects[idx].tasks[i].status == "blocked"
+        && store.networkProjects[idx].tasks[i].dependsOn.contains(taskId) {
+        store.networkProjects[idx].tasks[i].status = "pending"
+        store.networkProjects[idx].tasks[i].error = ""
+      }
+      // Retrying a worker after integration invalidates the final result;
+      // the integration task re-runs when its dependencies are done again.
+      if store.networkIntegrationTaskIds[projectId] != taskId,
+         !store.networkProjects[idx].finalResult.isEmpty {
+        store.networkProjects[idx].finalResult = ""
+        if let integrationId = store.networkIntegrationTaskIds[projectId],
+           let iIdx = store.networkProjects[idx].tasks.firstIndex(where: { $0.id == integrationId }),
+           store.networkProjects[idx].tasks[iIdx].status == "done" {
+          store.networkProjects[idx].tasks[iIdx].status = "pending"
+          store.networkProjects[idx].tasks[iIdx].result = ""
+          store.networkProjects[idx].tasks[iIdx].error = ""
+        }
+        networkLog(projectId, "Final result cleared because a task is being retried; integration will run again.")
+      }
+      store.networkProjects[idx].status = "running"
+      networkLog(projectId, "Retrying task \"\(title.isEmpty ? "Untitled task" : title)\".")
+      shouldRun = true
+    case "reassignTask":
+      guard let tIdx = store.networkProjects[idx].tasks.firstIndex(where: { $0.id == taskId }) else {
+        throw AppError("Task not found.")
+      }
+      guard store.networkProjects[idx].tasks[tIdx].status != "running" else {
+        throw AppError("That task is running; pause or cancel the run before reassigning it.")
+      }
+      guard let member = store.networkProjects[idx].members.first(where: { $0.accountId == accountId }) else {
+        throw AppError("Choose a team member to reassign the task to.")
+      }
+      let title = store.networkProjects[idx].tasks[tIdx].title
+      store.networkProjects[idx].tasks[tIdx].assigneeAccountId = member.accountId
+      if ["failed", "blocked"].contains(store.networkProjects[idx].tasks[tIdx].status) {
+        store.networkProjects[idx].tasks[tIdx].status = "pending"
+        store.networkProjects[idx].tasks[tIdx].error = ""
+      }
+      networkLog(projectId, "Task \"\(title.isEmpty ? "Untitled task" : title)\" reassigned to \(member.alias).")
+      shouldRun = store.networkProjects[idx].status == "running"
+    default:
+      throw AppError("Unknown control action: \(action)")
+    }
+    _ = persistAndEmit()
+    if shouldRun {
+      // Reuse the run starter for validation + integration-task upkeep;
+      // it is a no-op spawn when the engine is already active.
+      _ = try startNetworkRun(projectId)
+    }
+    return networkProject(projectId) ?? store.networkProjects[idx]
+  }
+
+  private enum NetworkDispatchOutcome {
+    case done(String)
+    case blocked(String)
+    case failed(String, partial: String)
+    case cancelled
+  }
+
+  private func dispatchNetworkTask(projectId: String, taskId: String) async {
+    guard let p = networkProject(projectId),
+          let task = p.tasks.first(where: { $0.id == taskId }),
+          let member = p.members.first(where: { $0.accountId == task.assigneeAccountId })
+    else {
+      networkTaskOutcome(
+        projectId: projectId, taskId: taskId, status: "blocked", result: "",
+        error: "The assignee is no longer a team member. Reassign this task, then retry."
+      )
+      return
+    }
+    if let idx = store.networkProjects.firstIndex(where: { $0.id == projectId }),
+       let tIdx = store.networkProjects[idx].tasks.firstIndex(where: { $0.id == taskId }) {
+      store.networkProjects[idx].tasks[tIdx].status = "running"
+      store.networkProjects[idx].tasks[tIdx].error = ""
+    }
+    networkLog(projectId, "Dispatching \"\(task.title)\" to \(member.alias) (\(member.role)).")
+    _ = persistAndEmit()
+
+    let outcome = await dispatchNetworkPrompt(project: p, member: member, task: task, promptOverride: nil)
+    switch outcome {
+    case .done(let reply):
+      networkLog(projectId, "\"\(task.title)\" done (\(member.alias)); reply text captured to the board.")
+      networkTaskOutcome(projectId: projectId, taskId: taskId, status: "done", result: reply, error: "")
+    case .blocked(let reason):
+      networkLog(projectId, "\"\(task.title)\" blocked: \(reason)")
+      networkTaskOutcome(projectId: projectId, taskId: taskId, status: "blocked", result: "", error: reason)
+    case .failed(let reason, let partial):
+      networkLog(projectId, "\"\(task.title)\" failed: \(reason)")
+      networkTaskOutcome(projectId: projectId, taskId: taskId, status: "failed", result: partial, error: reason)
+    case .cancelled:
+      networkTaskOutcome(
+        projectId: projectId, taskId: taskId, status: "blocked", result: "",
+        error: "Run cancelled by the user before this task finished. Retry to run it again."
+      )
+    }
+  }
+
+  /// Sends one prompt into the member's dedicated project chat and waits
+  /// for the reply text. Shared by task dispatch and coordinator planning.
+  private func dispatchNetworkPrompt(
+    project: NetworkProject, member: NetworkMember, task: NetworkTask, promptOverride: String?
+  ) async -> NetworkDispatchOutcome {
+    let projectId = project.id
+    func isCancelled() -> Bool {
+      networkProject(projectId)?.status == "cancelled"
+    }
+    guard let account = store.accounts.first(where: { $0.id == member.accountId }) else {
+      return .blocked("\(member.alias): account no longer exists. Reassign this task to another member.")
+    }
+    if account.authState == "logged_out" {
+      return .blocked("\(member.alias) is signed out. Sign in to that account, then retry this task.")
+    }
+    if evaluateAccountQuota(account).depleted {
+      return .blocked("\(member.alias) is out of quota. Reassign this task or wait for quota to reset, then retry.")
+    }
+    if transferInProgress || skillAttachInProgress {
+      return .blocked("A chat Transfer or Skills attach is using an account chat. Retry this task when it finishes.")
+    }
+
+    // Serialize with group-chat turns on the same account so two prompts
+    // never collide in one webview (same lock group dispatch uses).
+    let busyKey = "muse:\(member.accountId)"
+    retainGroupMember(busyKey)
+    layoutWebViews()
+    defer { releaseGroupMember(busyKey) }
+    let lockDeadline = nowMs() + 20 * 60 * 1000
+    while activeMemberTurns.contains(busyKey) {
+      if isCancelled() { return .cancelled }
+      if nowMs() > lockDeadline {
+        return .blocked("\(member.alias) stayed busy with another chat turn for 20 minutes. Retry this task.")
+      }
+      try? await Task.sleep(nanoseconds: 250_000_000)
+    }
+    if isCancelled() { return .cancelled }
+    activeMemberTurns.insert(busyKey)
+    networkActiveAccounts.insert(member.accountId)
+    defer {
+      activeMemberTurns.remove(busyKey)
+      networkActiveAccounts.remove(member.accountId)
+    }
+
+    let entry: WarmMuseView
+    do {
+      entry = try await ensureAccountView(member.accountId, foreground: false)
+    } catch {
+      return .blocked("Could not open \(member.alias)'s account view: \(error.localizedDescription). Retry this task.")
+    }
+    setBackgroundSuspended(entry, false)
+    layoutWebViews()
+    defer {
+      entry.lastUsedMs = nowMs()
+      if !entry.isForeground && store.settings.pauseBackgroundConnections {
+        scheduleBackgroundHibernate(for: entry, delaySeconds: 2.5)
+      }
+    }
+    for _ in 0..<60 where !entry.ready {
+      if isCancelled() { return .cancelled }
+      try? await Task.sleep(nanoseconds: 350_000_000)
+    }
+    await wakeAndSettleGroupWebView(entry)
+    if isCancelled() { return .cancelled }
+
+    let host = entry.webView.url?.host ?? "muse.ai"
+    let adapter = resolveAdapterForHost(store.siteAdapterOverrides, host: host)
+
+    // Dedicated project chat for this member (group side-chat machinery).
+    let threadError = await ensureNetworkThread(
+      entry: entry, adapter: adapter, projectId: projectId, accountId: member.accountId
+    )
+    if isCancelled() { return .cancelled }
+    if let threadError {
+      return .blocked(threadError)
+    }
+
+    // Resolve skills (member + task, or coordinator member skills for
+    // planning). Missing/disabled skills are reported, never faked.
+    var skillIds: [String] = []
+    for sid in member.skillIds + task.skillIds where !skillIds.contains(sid) {
+      skillIds.append(sid)
+      if skillIds.count >= 8 { break }
+    }
+    var skills: [SkillRecord] = []
+    for sid in skillIds {
+      if let sk = store.skills.first(where: { $0.id == sid }), sk.enabled {
+        skills.append(sk)
+      } else {
+        networkLog(projectId, "Skill \(sid) attached to \"\(task.title)\" is missing or disabled in the library; dispatching without it.")
+      }
+    }
+
+    let depOutputs = promptOverride == nil ? networkDepOutputs(project: project, task: task) : []
+    let depText = networkDepText(depOutputs)
+    let attachDepFile = depText.count > 12000
+    var depFileName: String? = nil
+    if attachDepFile {
+      let slug = "\(project.name)-\(task.title)".lowercased()
+        .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+        .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+      depFileName = "muse-network-inputs-\(slug.isEmpty ? "task" : String(slug.prefix(60))).md"
+    }
+
+    func makePrompt(attachedSkillNames: [String], inlineSkills: [(name: String, content: String)], useDepFile: Bool) -> String {
+      if let promptOverride {
+        if inlineSkills.isEmpty && attachedSkillNames.isEmpty { return promptOverride }
+        var head = promptOverride
+        if !attachedSkillNames.isEmpty {
+          let names = attachedSkillNames.map { "\"\($0.replacingOccurrences(of: "\"", with: "'"))\"" }.joined(separator: ", ")
+          head += "\n\n[Attached skills] The attached skill file(s) \(names) contain instructions for this work. Read and follow them."
+        }
+        for skill in inlineSkills {
+          head += "\n\n[Skill: \"\(skill.name)\"]\n\(skill.content)"
+        }
+        return head
+      }
+      return buildNetworkPrompt(
+        project: project, member: member, task: task, depOutputs: depOutputs,
+        depFileName: useDepFile ? depFileName : nil,
+        attachedSkillNames: attachedSkillNames, inlineSkills: inlineSkills
+      )
+    }
+
+    // Baseline chat state, captured before anything is submitted, so the
+    // new reply can be told apart from earlier project-chat turns.
+    let baseline = await transferChatState(entry)
+    let baselineUserTotal = (baseline["totalUserMessages"] as? Int) ?? 0
+    let baselineMessages = (baseline["messages"] as? [[String: Any]]) ?? []
+    let baselineAssistantCount = baselineMessages.filter { ($0["role"] as? String) == "assistant" }.count
+    let baselineLastAssistant = baselineMessages.last(where: { ($0["role"] as? String) == "assistant" })
+      .flatMap { ($0["content"] as? String) ?? ($0["text"] as? String) } ?? ""
+
+    // Attach skill files (+ dependency file when large) with the prompt on
+    // the last file, exactly like Skills attach; fall back to inlining
+    // skill contents and dependency outputs in the message.
+    var files: [(fileName: String, base64Data: String)] = []
+    var usedNames: Set<String> = []
+    for sk in skills {
+      let slug = slugifySkillName(sk.slug.isEmpty ? sk.name : sk.slug)
+      var fileName = "\(slug)-SKILL.md"
+      var suffix = 2
+      while usedNames.contains(fileName) {
+        fileName = "\(slug)-\(suffix)-SKILL.md"
+        suffix += 1
+      }
+      usedNames.insert(fileName)
+      files.append((fileName, Data(serializeSkillMarkdown(sk).utf8).base64EncodedString()))
+    }
+    if attachDepFile, let depFileName {
+      let content = "# Muse Network inputs for \"\(task.title)\"\n\nProject: \(project.name)\n\nThese are the completed outputs of the tasks this task depends on. Read them before starting.\n\n\(depText)\n"
+      files.append((depFileName, Data(content.utf8).base64EncodedString()))
+    }
+
+    var submitted = false
+    var fileError = ""
+    if !files.isEmpty {
+      let prompt = makePrompt(
+        attachedSkillNames: skills.map(\.name), inlineSkills: [], useDepFile: attachDepFile
+      )
+      for (index, file) in files.enumerated() {
+        if index > 0 { try? await Task.sleep(nanoseconds: 450_000_000) }
+        if isCancelled() { return .cancelled }
+        let isLast = index == files.count - 1
+        let uploadJs = MuseScripts.buildUploadLocalFileJs(
+          fileName: file.fileName,
+          mimeType: guessMimeType(for: "md"),
+          base64Data: file.base64Data,
+          prompt: isLast ? prompt : "",
+          autoSubmit: isLast
+        )
+        let raw = (try? await entry.webView.evaluateJavaScript(uploadJs)) as? String ?? "{}"
+        let obj = transferJsonObject(raw)
+        if (obj["ok"] as? Bool) == true {
+          if isLast { submitted = true }
+          continue
+        }
+        fileError = (obj["error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+          ?? "the file could not be attached"
+        break
+      }
+    }
+    if !submitted {
+      if !fileError.isEmpty {
+        networkLog(projectId, "File attachment failed for \"\(task.title)\" (\(fileError)); sending skill/dependency content inline instead.")
+        _ = persistAndEmit()
+      }
+      // Inline fallback caps dependency text so one huge output cannot
+      // blow up the composer; truncation is stated in the prompt itself.
+      var inlineDeps = depOutputs
+      if depText.count > 60000 {
+        inlineDeps = [(title: "Dependency outputs (truncated)", result: String(depText.prefix(60000)) + "\n\n[Truncated: dependency outputs exceeded 60000 characters and file attachment was unavailable.]")]
+      }
+      let prompt = makePrompt(
+        attachedSkillNames: [],
+        inlineSkills: skills.map { (name: $0.name, content: serializeSkillMarkdown($0)) },
+        useDepFile: false
+      )
+      let finalPrompt: String
+      if promptOverride == nil && depText.count > 60000 {
+        finalPrompt = buildNetworkPrompt(
+          project: project, member: member, task: task, depOutputs: inlineDeps,
+          depFileName: nil, attachedSkillNames: [],
+          inlineSkills: skills.map { (name: $0.name, content: serializeSkillMarkdown($0)) }
+        )
+      } else {
+        finalPrompt = prompt
+      }
+      let injectJs = MuseScripts.buildInjectComposerJs(text: finalPrompt, autoSubmit: true)
+      var lastError = ""
+      for attempt in 0..<5 {
+        if attempt > 0 { try? await Task.sleep(nanoseconds: 600_000_000) }
+        if isCancelled() { return .cancelled }
+        let raw = (try? await entry.webView.evaluateJavaScript(injectJs)) as? String ?? "{}"
+        let obj = transferJsonObject(raw)
+        if (obj["ok"] as? Bool) == true {
+          submitted = true
+          break
+        }
+        if let err = obj["error"] as? String, !err.isEmpty { lastError = err }
+      }
+      guard submitted else {
+        let detail = lastError.isEmpty ? "" : " (\(lastError))"
+        return .failed("The task prompt could not be sent in \(member.alias)'s project chat\(detail). Check that chat, then retry.", partial: "")
+      }
+    }
+
+    // Wait for the reply: require submission evidence, then a settled
+    // (not generating) chat with a new assistant message. A pending
+    // approval keeps the wait going and is surfaced in the activity log.
+    let deadline = nowMs() + 15 * 60 * 1000
+    let waitStarted = nowMs()
+    var sawSubmitted = false
+    var idlePolls = 0
+    var approvalLogged = false
+    var nudgeSent = false
+    var latestAssistant = ""
+    while nowMs() < deadline {
+      try? await Task.sleep(nanoseconds: 2_000_000_000)
+      if isCancelled() { return .cancelled }
+      let state = await transferChatState(entry)
+      // Capture the dedicated chat URL once the thread exists so later
+      // tasks return to this same chat.
+      if let url = state["url"] as? String,
+         let captured = GroupThreadHelper.normalizeGroupThreadUrl(url, patterns: adapter.threadUrlPatterns) {
+        saveNetworkThreadBinding(projectId: projectId, accountId: member.accountId, url: captured)
+      }
+      let messages = (state["messages"] as? [[String: Any]]) ?? []
+      let assistantMessages = messages.filter { ($0["role"] as? String) == "assistant" }
+      if let last = assistantMessages.last,
+         let text = (last["content"] as? String) ?? (last["text"] as? String),
+         assistantMessages.count > baselineAssistantCount || text != baselineLastAssistant {
+        latestAssistant = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+      let userTotal = (state["totalUserMessages"] as? Int) ?? 0
+      let isGenerating = (state["isGenerating"] as? Bool) ?? false
+      let hasPendingApproval = (state["hasPendingApproval"] as? Bool) ?? false
+      if isGenerating || hasPendingApproval || userTotal > baselineUserTotal {
+        sawSubmitted = true
+      }
+      if hasPendingApproval {
+        idlePolls = 0
+        if !approvalLogged {
+          approvalLogged = true
+          networkLog(projectId, "\"\(task.title)\" is waiting on an approval in \(member.alias)'s project chat.")
+          _ = persistAndEmit()
+        }
+        continue
+      }
+      if isGenerating {
+        idlePolls = 0
+        continue
+      }
+      if sawSubmitted {
+        idlePolls += 1
+        if idlePolls >= 2 {
+          if latestAssistant.isEmpty {
+            return .failed("\(member.alias) finished without a readable text reply in the project chat. Open that chat to see what happened, then retry.", partial: "")
+          }
+          return .done(latestAssistant)
+        }
+        continue
+      }
+      if !nudgeSent && nowMs() - waitStarted >= 20_000 {
+        nudgeSent = true
+        _ = try? await entry.webView.evaluateJavaScript(MuseScripts.buildSubmitComposerJs())
+      }
+    }
+    if sawSubmitted {
+      return .failed("Timed out after 15 minutes waiting for \(member.alias) to finish \"\(task.title)\" (an approval may still be pending in the project chat). Any partial reply text is kept on the task; retry to run it again.", partial: latestAssistant)
+    }
+    return .failed("The task prompt did not appear to be submitted in \(member.alias)'s project chat. Check that chat, then retry.", partial: "")
+  }
+
+  private func saveNetworkThreadBinding(projectId: String, accountId: String, url: String) {
+    if store.networkThreadBindings[projectId]?[accountId] == url { return }
+    var byAccount = store.networkThreadBindings[projectId] ?? [:]
+    byAccount[accountId] = url
+    store.networkThreadBindings[projectId] = byAccount
+    StorePersistence.saveAtomic(store, to: storeUrl)
+  }
+
+  /// Opens (or returns to) the member's dedicated project chat, reusing
+  /// the group side-chat probe/new/return scripts. Returns an error
+  /// reason when isolation cannot be confirmed; sending is then blocked
+  /// rather than polluting the member's main chat.
+  private func ensureNetworkThread(
+    entry: WarmMuseView, adapter: SiteAdapterConfig, projectId: String, accountId: String
+  ) async -> String? {
+    func evalJsonObj(_ js: String) async -> [String: Any] {
+      guard let raw = (try? await entry.webView.evaluateJavaScript(js)) as? String,
+            let parsed = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+      else { return [:] }
+      return parsed
+    }
+    let host = entry.webView.url?.host ?? "muse.ai"
+    guard GroupThreadHelper.isMuseHost(host) else { return nil }
+    let probeJs = MuseScripts.buildGroupThreadProbeJs(adapter: adapter)
+    let bound = store.networkThreadBindings[projectId]?[accountId]
+      .flatMap { GroupThreadHelper.normalizeGroupThreadUrl($0, patterns: adapter.threadUrlPatterns) }
+
+    func currentUrl(_ probe: [String: Any]) -> String {
+      GroupThreadHelper.captureThreadUrl(
+        wvUrl: entry.webView.url?.absoluteString ?? "",
+        jsLocationHref: probe["url"] as? String,
+        anchored: true,
+        patterns: adapter.threadUrlPatterns
+      ) ?? GroupThreadHelper.probeThreadUrl(probe: probe, patterns: adapter.threadUrlPatterns)
+        ?? (probe["url"] as? String)
+        ?? entry.webView.url?.absoluteString ?? ""
+    }
+
+    if let bound {
+      var probe = await evalJsonObj(probeJs)
+      if (probe["loggedOut"] as? Bool) == true {
+        return "This account's login session has expired. Sign in again in the workspace, then retry this task."
+      }
+      if !GroupThreadHelper.boundThreadUrlMismatch(currentUrl: currentUrl(probe), boundThreadUrl: bound) {
+        return nil
+      }
+      let returnJs = MuseScripts.buildGroupReturnToThreadJs(boundThreadUrl: bound)
+      for _ in 0..<2 {
+        _ = await evalJsonObj(returnJs)
+        try? await Task.sleep(nanoseconds: 650_000_000)
+        probe = await evalJsonObj(probeJs)
+        if !GroupThreadHelper.boundThreadUrlMismatch(currentUrl: currentUrl(probe), boundThreadUrl: bound) {
+          return nil
+        }
+      }
+      if let targetUrl = URL(string: bound) {
+        entry.ready = false
+        entry.webView.load(URLRequest(url: targetUrl))
+        for _ in 0..<35 where !entry.ready {
+          try? await Task.sleep(nanoseconds: 350_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        probe = await evalJsonObj(probeJs)
+        if !GroupThreadHelper.boundThreadUrlMismatch(currentUrl: currentUrl(probe), boundThreadUrl: bound) {
+          return nil
+        }
+      }
+      return "Could not switch back to the member's dedicated project chat; sending was blocked to avoid polluting the main chat. Open the account, then retry this task."
+    }
+
+    // No binding yet: wait for hydration, adopt an empty thread when the
+    // account is parked on one, otherwise click "New chat" (side chat).
+    var probe: [String: Any] = [:]
+    for _ in 0..<20 {
+      probe = await evalJsonObj(probeJs)
+      if (probe["loggedOut"] as? Bool) == true {
+        return "This account's login session has expired. Sign in again in the workspace, then retry this task."
+      }
+      if (probe["hasComposer"] as? Bool) == true { break }
+      try? await Task.sleep(nanoseconds: 500_000_000)
+    }
+    if let adopted = GroupThreadHelper.canAdoptCurrentEmptyThread(probe: probe, patterns: adapter.threadUrlPatterns) {
+      saveNetworkThreadBinding(projectId: projectId, accountId: accountId, url: adopted)
+      return nil
+    }
+    let before = GroupThreadHelper.probeThreadUrl(probe: probe, patterns: adapter.threadUrlPatterns)
+    let newClickJs = MuseScripts.buildGroupNewThreadClickJs(adapter: adapter)
+    for attempt in 0..<4 {
+      if attempt > 0 {
+        _ = await evalJsonObj(MuseScripts.relayOpenSideChatsJs)
+        try? await Task.sleep(nanoseconds: 650_000_000)
+      }
+      var clickRes = await evalJsonObj(newClickJs)
+      if (clickRes["clicked"] as? Bool) != true {
+        _ = await evalJsonObj(MuseScripts.relayOpenSideChatsJs)
+        try? await Task.sleep(nanoseconds: 550_000_000)
+        clickRes = await evalJsonObj(newClickJs)
+      }
+      if (clickRes["clicked"] as? Bool) == true {
+        for _ in 0..<10 {
+          try? await Task.sleep(nanoseconds: 350_000_000)
+          let p2 = await evalJsonObj(probeJs)
+          if let newUrl = GroupThreadHelper.probeThreadUrl(probe: p2, patterns: adapter.threadUrlPatterns),
+             newUrl != before {
+            saveNetworkThreadBinding(projectId: projectId, accountId: accountId, url: newUrl)
+            return nil
+          }
+          let path = ((p2["pathname"] as? String) ?? "").lowercased()
+          if ((p2["hasComposer"] as? Bool) ?? false) && (path.contains("/new") || path.contains("/draft")) {
+            return nil
+          }
+        }
+      }
+      try? await Task.sleep(nanoseconds: 700_000_000)
+    }
+    return "Dedicated project chat creation was not confirmed (the page may not have finished loading); sending was blocked to avoid polluting the main chat. Warm up the account, then retry this task."
+  }
+
+  // MARK: Muse Network relay RPC payloads
+
+  private func networkSummaryPayload(_ p: NetworkProject) -> [String: Any] {
+    var counts: [String: Int] = ["pending": 0, "running": 0, "done": 0, "failed": 0, "blocked": 0]
+    for task in p.tasks { counts[task.status, default: 0] += 1 }
+    return [
+      "id": p.id,
+      "name": p.name,
+      "goal": p.goal,
+      "status": p.status,
+      "memberCount": p.members.count,
+      "taskCounts": counts,
+      "updatedAtMs": p.updatedAtMs,
+    ]
   }
 
   // MARK: - Shell WebView Navigation & Bridge Origin Guard
@@ -2424,11 +4978,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     guard message.webView === uiWebView,
           message.frameInfo.isMainFrame,
           isBundledUiUrl(message.frameInfo.request.url) else {
-      return (nil, "拒绝非受信任来源的桥接调用")
+      return (nil, "Bridge call from an untrusted source rejected")
     }
     guard let body = message.body as? [String: Any],
           let method = body["method"] as? String else {
-      return (nil, "无效的桥接请求")
+      return (nil, "Invalid bridge request")
     }
     let args = (body["args"] as? [Any]) ?? []
     do {
@@ -2445,7 +4999,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   private func decodeArg<T: Decodable>(_ raw: Any?, as type: T.Type) throws -> T {
-    guard let raw, !(raw is NSNull) else { throw AppError("缺少必要参数") }
+    guard let raw, !(raw is NSNull) else { throw AppError("Missing required parameter") }
     let data = try JSONSerialization.data(withJSONObject: raw)
     return try JSONDecoder().decode(type, from: data)
   }
@@ -2496,7 +5050,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       if next != miniMode {
         miniMode = next
         if miniMode {
-          window.saveFrame(usingName: "MuseSwitcherMainWindow")
+          window.saveFrame(usingName: "MuseManagerMainWindow")
           window.setFrameAutosaveName("")
           preMiniFrame = window.frame
           window.minSize = NSSize(width: 360, height: 500)
@@ -2513,7 +5067,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           if let saved = preMiniFrame {
             window.setFrame(saved, display: true, animate: true)
           }
-          window.setFrameAutosaveName("MuseSwitcherMainWindow")
+          window.setFrameAutosaveName("MuseManagerMainWindow")
         }
         positionTrafficLights()
         layoutWebViews()
@@ -2553,11 +5107,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     case "sendTestNotification":
       guard Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil else {
-        return ["ok": false, "error": "仅在 .app 安装包运行时支持 macOS 系统通知"]
+        return ["ok": false, "error": "macOS system notifications are only supported when running as an installed .app"]
       }
       postDesktopNotification(
-        title: "Muse Switcher 测试通知",
-        body: "系统桌面通知已正常工作，后台任务完成或等待授权时会在这里提醒你。",
+        title: "Muse Manager test notification",
+        body: "System desktop notifications are working. You will be notified here when background tasks finish or wait for authorization.",
         accountId: activeAccountId ?? "test",
         force: true
       )
@@ -2623,7 +5177,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let id = UUID().uuidString.lowercased()
       let rawAlias = ((p["alias"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       let autoAlias = rawAlias.isEmpty
-      let alias = !rawAlias.isEmpty ? rawAlias : (emailHint ?? (cookies.isEmpty ? "待登录账号 \(store.accounts.count + 1)" : "Muse 账号 \(store.accounts.count + 1)"))
+      let alias = !rawAlias.isEmpty ? rawAlias : (emailHint ?? (cookies.isEmpty ? "\(pendingLoginAliasPrefix) \(store.accounts.count + 1)" : "\(museAccountAliasPrefix) \(store.accounts.count + 1)"))
       let exp = cookies.isEmpty ? CookieExpirySummary(expiresAtMs: nil, sessionOnly: false) : summarizeCookieExpiry(cookies)
       let tags = normalizeTags(p["tags"])
       let pinned = (p["pinned"] as? Bool) ?? false
@@ -2640,7 +5194,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       activeAccountId = id
       store.lastActiveAccountId = id
       activeSection = "accounts"
-      notice = cookies.isEmpty ? "已创建「\(alias)」，请在右侧完成登录" : "已创建「\(alias)」并导入 \(cookies.count) 条 Cookie"
+      notice = cookies.isEmpty ? "Created “\(alias)”; complete sign-in on the right" : "Created “\(alias)” and imported \(cookies.count) cookies"
       let snap = persistAndEmit()
       _ = try await ensureAccountView(id, foreground: true, initialCookies: cookies.isEmpty ? nil : cookies, clearBeforeImport: false)
       if !cookies.isEmpty && emailHint == nil {
@@ -2650,17 +5204,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return try toJsonObj(snap)
 
     case "selectAccount":
-      guard let id = args.first as? String else { throw AppError("缺少账号 ID") }
+      guard let id = args.first as? String else { throw AppError("Missing account ID") }
       return try toJsonObj(try await selectAccount(id))
 
     case "updateAccount":
       let p = (args.first as? [String: Any]) ?? [:]
       guard let id = p["accountId"] as? String,
-            let idx = store.accounts.firstIndex(where: { $0.id == id }) else { throw AppError("账号不存在") }
+            let idx = store.accounts.firstIndex(where: { $0.id == id }) else { throw AppError("Account not found") }
       var needsRecreate = false
       if let a = (p["alias"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty {
         let nextAlias = String(a.prefix(48))
-        if nextAlias != store.accounts[idx].alias && !nextAlias.hasPrefix("待登录账号") {
+        if nextAlias != store.accounts[idx].alias && !isPendingLoginAlias(nextAlias) {
           store.accounts[idx].alias = nextAlias
           store.accounts[idx].autoAlias = false
         }
@@ -2699,8 +5253,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         store.accounts[idx].quotaText = nil
         store.accounts[idx].quotaPercent = nil
         store.accounts[idx].quotaDetail = nil
-        if store.accounts[idx].autoAlias || store.accounts[idx].alias.hasPrefix("待登录账号") {
-          let fallback = store.accounts[idx].alias.replacingOccurrences(of: "待登录账号", with: "Muse 账号")
+        if store.accounts[idx].autoAlias || isPendingLoginAlias(store.accounts[idx].alias) {
+          let fallback = pendingLoginFallbackAlias(store.accounts[idx].alias)
           store.accounts[idx].alias = eh ?? fallback
           store.accounts[idx].autoAlias = true
         }
@@ -2709,7 +5263,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         store.accounts[idx].cookieSessionOnly = exp.sessionOnly
         store.accounts[idx].authState = "authenticated"
         accountErrors.removeValue(forKey: id)
-        notice = "已清空旧会话并为「\(store.accounts[idx].alias)」导入 \(parsed.count) 条 Cookie"
+        notice = "Cleared the old session and imported \(parsed.count) cookies for “\(store.accounts[idx].alias)”"
         needsRecreate = true
       }
       if let importedCookies {
@@ -2728,7 +5282,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     case "deleteAccount":
       guard let id = args.first as? String,
-            let idx = store.accounts.firstIndex(where: { $0.id == id }) else { throw AppError("账号不存在") }
+            let idx = store.accounts.firstIndex(where: { $0.id == id }) else { throw AppError("Account not found") }
       let removed = store.accounts.remove(at: idx)
       if let entry = warmPool.removeValue(forKey: id) { entry.webView.removeFromSuperview() }
       if let mv = mobileMirrorPool.removeValue(forKey: id) { mv.webView.stopLoading(); mv.webView.removeFromSuperview() }
@@ -2738,6 +5292,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let uuid = deterministicDataStoreUUID(for: id)
       try? await WKWebsiteDataStore.remove(forIdentifier: uuid)
       accountErrors.removeValue(forKey: id)
+      lastKnownAccountUrls.removeValue(forKey: id)
       let key = MemberKey(kind: "muse", id: id)
       for i in store.groupChats.indices {
         store.groupChats[i].members.removeAll { $0 == key }
@@ -2757,13 +5312,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         store.lastActiveAccountId = activeAccountId
         if let nextId = activeAccountId { _ = try? await ensureAccountView(nextId, foreground: true) }
       }
-      notice = "已删除账号「\(removed.alias)」"
+      notice = "Deleted account “\(removed.alias)”"
       layoutWebViews()
       return try toJsonObj(persistAndEmit())
 
     case "clearAccountSession":
       guard let id = args.first as? String,
-            let idx = store.accounts.firstIndex(where: { $0.id == id }) else { throw AppError("账号不存在") }
+            let idx = store.accounts.firstIndex(where: { $0.id == id }) else { throw AppError("Account not found") }
       let uuid = deterministicDataStoreUUID(for: id)
       let ds = warmPool[id]?.dataStore ?? WKWebsiteDataStore(forIdentifier: uuid)
       await ds.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
@@ -2779,9 +5334,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       store.accounts[idx].cookieExpiresAtMs = nil
       store.accounts[idx].cookieSessionOnly = false
       accountErrors.removeValue(forKey: id)
+      lastKnownAccountUrls.removeValue(forKey: id)
       warmPool[id]?.webView.load(URLRequest(url: URL(string: "https://muse.ai/")!))
       if let mv = mobileMirrorPool.removeValue(forKey: id) { mv.webView.stopLoading(); mv.webView.removeFromSuperview() }
-      notice = "已清理「\(store.accounts[idx].alias)」会话数据，请重新登录"
+      notice = "Cleared session data for “\(store.accounts[idx].alias)”; please sign in again"
       return try toJsonObj(persistAndEmit())
 
     case "reorderAccounts":
@@ -2810,26 +5366,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         _ = try await ensureAccountView(id, foreground: id == activeAccountId)
         await probeAccountView(id, forceQuota: true)
         syncingAccountIds.remove(id)
-        notice = "已同步当前账号额度、头像与状态"
+        notice = "Synced the current account quota, avatar, and status"
         return try toJsonObj(persistAndEmit())
       } else {
-        notice = "正在逐个同步所有账号的额度、邮箱与状态…"
+        notice = "Syncing quota, email, and status for all accounts one by one…"
         let snap = makeSnapshot()
         emitSnapshot(snap)
         Task { @MainActor [weak self] in
           guard let self else { return }
           await self.refreshAllAccounts(includeCold: true)
-          self.notice = "已完成全部 \(self.store.accounts.count) 个账号的额度与状态同步"
+          self.notice = "Finished syncing quota and status for all \(self.store.accounts.count) accounts"
           self.persistAndEmit()
         }
         return try toJsonObj(snap)
       }
 
     case "copyAccountCookies":
-      guard let id = args.first as? String else { throw AppError("缺少账号 ID") }
+      guard let id = args.first as? String else { throw AppError("Missing account ID") }
       let fmt = (args.count > 1 ? args[1] as? String : nil) ?? "netscape"
       let cookies = await readCookies(fromAccountId: id)
-      guard !cookies.isEmpty else { throw AppError("该账号隔离容器内暂无 Muse/Meta Cookie") }
+      guard !cookies.isEmpty else { throw AppError("No Muse/Meta cookies in this account’s isolated container yet") }
       let text: String
       if fmt == "json" {
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted]
@@ -2841,7 +5397,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
       NSPasteboard.general.clearContents()
       NSPasteboard.general.setString(text, forType: .string)
-      notice = "已复制 \(cookies.count) 条 Cookie（\(fmt.uppercased())）"
+      notice = "Copied \(cookies.count) cookies (\(fmt.uppercased()))"
       emitSnapshot()
       return ["count": cookies.count, "format": fmt]
 
@@ -2851,9 +5407,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     case "togglePinAccount":
       guard let id = args.first as? String,
-            let idx = store.accounts.firstIndex(where: { $0.id == id }) else { throw AppError("账号不存在") }
+            let idx = store.accounts.firstIndex(where: { $0.id == id }) else { throw AppError("Account not found") }
       store.accounts[idx].pinned.toggle()
-      notice = store.accounts[idx].pinned ? "已置顶账号「\(store.accounts[idx].alias)」" : "已取消置顶「\(store.accounts[idx].alias)」"
+      notice = store.accounts[idx].pinned ? "Pinned account “\(store.accounts[idx].alias)”" : "Unpinned “\(store.accounts[idx].alias)”"
       return try toJsonObj(persistAndEmit())
 
     case "reloadActiveMuse":
@@ -2873,31 +5429,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return true
 
     case "copyActiveMuseUrl":
-      guard let id = activeAccountId, let wv = warmPool[id]?.webView else { throw AppError("请先选中一个 Muse 账号") }
+      guard let id = activeAccountId, let wv = warmPool[id]?.webView else { throw AppError("Select a Muse account first") }
       let url = wv.url?.absoluteString ?? "https://muse.ai/"
       let writeClipboard = (args.first as? Bool) ?? true
       if writeClipboard {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url, forType: .string)
-        notice = "已复制当前 Muse 页面链接"
+        notice = "Copied the current Muse page link"
         emitSnapshot()
       }
       return ["url": url]
 
     case "switchToBestQuotaAccount":
       guard let best = bestQuotaAccount(excluding: activeAccountId) else {
-        throw AppError("暂无其他可用的已登录账号")
+        throw AppError("No other signed-in account is available")
       }
       _ = try await selectAccount(best.id)
-      notice = "已切换至额度最充裕的「\(best.alias)」"
+      notice = "Switched to “\(best.alias)”, which has the most quota available"
       return try toJsonObj(persistAndEmit())
 
     case "continueConversationOnBestAccount":
       guard let curId = activeAccountId, let curEntry = warmPool[curId] else {
-        throw AppError("请先打开正在聊天的 Muse 账号")
+        throw AppError("Open the Muse account you are chatting with first")
       }
       guard let best = bestQuotaAccount(excluding: curId) else {
-        throw AppError("暂无其他可用的已登录账号可接力续聊")
+        throw AppError("No other signed-in account is available to continue the conversation")
       }
       var raw = (try? await curEntry.webView.evaluateJavaScript(MuseScripts.relayReadChatJs)) as? String ?? "{}"
       var obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? [:]
@@ -2908,7 +5464,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         msgs = (obj["messages"] as? [[String: Any]]) ?? []
       }
       guard !msgs.isEmpty else {
-        throw AppError("当前页面未提取到对话记录，请先在对话页使用续聊")
+        throw AppError("No conversation history could be extracted from the current page; use Continue on a conversation page first")
       }
       let recent = msgs.suffix(8)
       var chunks: [String] = []
@@ -2920,12 +5476,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
       let joined = String(chunks.joined(separator: "\n\n").prefix(3600))
       let handoff = """
-      以下是我在上一个会话中正在进行的上下文，请直接承接并继续协助（无需重复总结背景）：
+      Below is the context from my previous conversation. Please pick it up directly and continue helping (no need to re-summarize the background):
 
       \(joined)
 
       ---
-      请确认已了解以上背景，接下来我继续提问：
+      Please confirm you understand the background above; I will continue with my questions:
       """
       NSPasteboard.general.clearContents()
       NSPasteboard.general.setString(handoff, forType: .string)
@@ -2946,31 +5502,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           try? await Task.sleep(nanoseconds: 350_000_000)
         }
       }
-      notice = "已切至「\(best.alias)」并将最近对话上下文填入输入框（同时已备份到剪贴板）"
+      notice = "Switched to “\(best.alias)” and filled the recent conversation context into the composer (also backed up to the clipboard)"
       return try toJsonObj(persistAndEmit())
+
+    case "transferChatToAccount":
+      guard let id = args.first as? String else { throw AppError("Missing target account ID") }
+      return try toJsonObj(try await transferChatToAccount(id))
 
     case "upsertQuickPrompt":
       let p = (args.first as? [String: Any]) ?? [:]
       let label = ((p["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       let content = ((p["content"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !label.isEmpty, !content.isEmpty else { throw AppError("指令名称与内容不能为空") }
+      guard !label.isEmpty, !content.isEmpty else { throw AppError("Command name and content must not be empty") }
       if let eid = p["id"] as? String, !eid.isEmpty, let idx = store.quickPrompts.firstIndex(where: { $0.id == eid }) {
         store.quickPrompts[idx].label = String(label.prefix(20))
         store.quickPrompts[idx].content = String(content.prefix(2000))
       } else {
         store.quickPrompts.append(QuickPromptRecord(id: "qp-\(UUID().uuidString.prefix(8).lowercased())", label: String(label.prefix(20)), content: String(content.prefix(2000))))
       }
-      notice = "已保存常用指令「\(label)」"
+      notice = "Saved quick command “\(label)”"
       return try toJsonObj(persistAndEmit())
 
     case "deleteQuickPrompt":
-      guard let id = args.first as? String else { throw AppError("缺少指令 ID") }
+      guard let id = args.first as? String else { throw AppError("Missing command ID") }
       store.quickPrompts.removeAll { $0.id == id }
-      notice = "已删除常用指令"
+      notice = "Deleted quick command"
       return try toJsonObj(persistAndEmit())
 
     case "openMetaAccountCenter":
-      guard let id = args.first as? String else { throw AppError("缺少账号 ID") }
+      guard let id = args.first as? String else { throw AppError("Missing account ID") }
       if let idx = store.accounts.firstIndex(where: { $0.id == id }) {
         store.accounts[idx].emailLocked = false
       }
@@ -2979,11 +5539,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let entry = try await ensureAccountView(id, foreground: true)
       entry.webView.load(URLRequest(url: URL(string: "https://accountscenter.meta.com/")!))
       layoutWebViews()
-      notice = "已打开 Meta 账户中心（将自动同步真实登录邮箱）"
+      notice = "Opened Meta Accounts Center (the real sign-in email will sync automatically)"
       return try toJsonObj(persistAndEmit())
 
     case "openMuseSpaces":
-      guard let id = args.first as? String else { throw AppError("缺少账号 ID") }
+      guard let id = args.first as? String else { throw AppError("Missing account ID") }
       activeAccountId = id
       activeSection = "accounts"
       let entry = try await ensureAccountView(id, foreground: true)
@@ -2999,7 +5559,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             let host = u.host?.lowercased(),
             host == "muse.ai" || host.hasSuffix(".muse.ai")
       else {
-        throw AppError("仅支持在账号容器内打开 https://muse.ai 域名的 Shared Space 或页面链接")
+        throw AppError("Only Shared Space or page links on the https://muse.ai domain can be opened inside an account container")
       }
       activeAccountId = id
       activeSection = "accounts"
@@ -3034,7 +5594,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       panel.allowsMultipleSelection = false
       panel.canCreateDirectories = true
       panel.directoryURL = effectiveDownloadsDir()
-      panel.prompt = "选择下载目录"
+      panel.prompt = "Choose Download Directory"
       if panel.runModal() == .OK, let dir = panel.url {
         return dir.path
       }
@@ -3078,7 +5638,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         store.settings.relay.mobileBaseUrl = trimmed.isEmpty ? "https://museswitcher.org/mobile/" : trimmed
       }
       relayService?.applyConfig(store.settings.relay)
-      notice = store.settings.relay.enabled ? "已开启手机互联（Muse Relay）" : "已关闭手机互联"
+      notice = store.settings.relay.enabled ? "Phone companion enabled (Muse Relay)" : "Phone companion disabled"
       return try toJsonObj(persistAndEmit())
 
     case "testRelayEndpoint":
@@ -3090,11 +5650,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       store.settings.relay.roomId = generateRandomHex(12)
       store.settings.relay.e2eeKey = generateRelayE2EEKey()
       relayService?.applyConfig(store.settings.relay)
-      notice = "已重置配对密钥，旧设备需重新扫码配对"
+      notice = "Pairing key reset; previously paired devices must scan again to pair"
       return try toJsonObj(persistAndEmit())
 
     case "saveRelayVaultConfig":
-      guard let raw = args.first else { throw AppError("缺少共享接力库配置") }
+      guard let raw = args.first else { throw AppError("Missing shared relay vault configuration") }
       let data = try JSONSerialization.data(withJSONObject: raw)
       var decoded = try JSONDecoder().decode(RelayVaultConfig.self, from: data)
       let prev = store.settings.relayVault
@@ -3119,7 +5679,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         relayVaultLatchedAccounts.removeAll()
       }
       store.settings.relayVault = decoded
-      notice = decoded.enabled ? "已保存共享记忆库与自动接力配置" : "已保存共享记忆库配置（当前未启用自动任务）"
+      notice = decoded.enabled ? "Saved shared memory vault and automatic handoff configuration" : "Saved shared memory vault configuration (automatic tasks currently disabled)"
       return try toJsonObj(persistAndEmit())
 
     case "pickRelayVaultFolder":
@@ -3128,7 +5688,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       panel.canChooseDirectories = true
       panel.canCreateDirectories = true
       panel.allowsMultipleSelection = false
-      panel.prompt = "选择共享目录"
+      panel.prompt = "Choose Shared Directory"
       if panel.runModal() == .OK, let url = panel.url {
         _ = try RelayVaultService.resolveSafeLocalVaultRoot(url.path, createIfMissing: false)
         return ["path": url.path]
@@ -3136,7 +5696,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return ["path": NSNull()]
 
     case "backupRelayVaultNow":
-      guard !relayVaultInFlight else { throw AppError("共享接力库正忙，请稍后再试") }
+      guard !relayVaultInFlight else { throw AppError("Shared relay vault is busy; try again later") }
       relayVaultInFlight = true
       defer { relayVaultInFlight = false }
       let targetAccId = ((args.first as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3152,11 +5712,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let ruleId = ((args.first as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       let autoSub = (args.count > 1 ? args[1] as? Bool : nil) ?? false
       guard let rule = store.settings.relayVault.peerRules.first(where: { $0.id == ruleId }) else {
-        throw AppError("未找到对应的账号互读规则")
+        throw AppError("No matching account cross-read rule found")
       }
       guard let reader = store.accounts.first(where: { $0.id == rule.readerAccountId }),
             let source = store.accounts.first(where: { $0.id == rule.sourceAccountId }) else {
-        throw AppError("互读规则中的账号已不存在，请先更新规则")
+        throw AppError("An account in the cross-read rule no longer exists; update the rule first")
       }
       let slug = RelayVaultService.sanitizeVaultSlug(alias: source.alias, accountId: source.id)
       let docs = try await RelayVaultService.readAccountDocuments(
@@ -3165,7 +5725,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         webdav: store.settings.webdav
       )
       guard docs.soul != nil || docs.skills != nil || docs.agents != nil || docs.tasks != nil else {
-        throw AppError("共享库中尚未找到「\(source.alias)」的备份档案，请先执行一次立即备份")
+        throw AppError("No backup profile for “\(source.alias)” in the shared vault yet; run an immediate backup first")
       }
       let prompt = RelayVaultService.buildPeerSharePrompt(
         sourceAlias: source.alias,
@@ -3182,8 +5742,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       layoutWebViews()
       let ok = await injectTextWithWait(accountId: reader.id, foreground: true, text: prompt, autoSubmit: autoSub, maxWaitMs: 12_000)
       let msg = ok
-        ? "已将「\(source.alias)」共享记忆注入「\(reader.alias)」\(autoSub ? "并自动发送" : "输入框")"
-        : "已切换到「\(reader.alias)」，但等待页面就绪超时，请确认已登录后重试"
+        ? "Injected the shared memory of “\(source.alias)” into “\(reader.alias)”\(autoSub ? " and sent it automatically" : " composer")"
+        : "Switched to “\(reader.alias)”, but timed out waiting for the page to be ready; confirm you are signed in and retry"
       relayVaultStatus.lastMessage = msg
       notice = msg
       return [
@@ -3193,16 +5753,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       ]
 
     case "triggerEmergencyRelay":
-      guard !relayVaultInFlight else { throw AppError("共享接力库正忙，请稍后再试") }
+      guard !relayVaultInFlight else { throw AppError("Shared relay vault is busy; try again later") }
       relayVaultInFlight = true
       defer { relayVaultInFlight = false }
       let sourceId = ((args.first as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       let explicitTarget = (args.count > 1 ? (args[1] as? String) : nil)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      let reason = (args.count > 2 ? (args[2] as? String) : nil)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "手动触发任务接力"
+      let reason = (args.count > 2 ? (args[2] as? String) : nil)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Manual task handoff"
       let res = try await runEmergencyHandoff(
         sourceAccountId: sourceId,
         explicitTargetId: explicitTarget.isEmpty ? nil : explicitTarget,
-        reason: reason.isEmpty ? "手动触发任务接力" : reason
+        reason: reason.isEmpty ? "Manual task handoff" : reason
       )
       return [
         "snapshot": try toJsonObj(persistAndEmit()),
@@ -3213,7 +5773,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       ]
 
     case "scanEmergencyHandoffNow":
-      guard !relayVaultInFlight else { throw AppError("共享接力库正忙，请稍后再试") }
+      guard !relayVaultInFlight else { throw AppError("Shared relay vault is busy; try again later") }
       relayVaultInFlight = true
       defer { relayVaultInFlight = false }
       let autoDispatch = (args.first as? Bool) ?? true
@@ -3227,16 +5787,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       ]
 
     case "injectTextToActiveMuse":
-      guard let id = activeAccountId else { return ["ok": false, "error": "未选中 Muse 账号"] }
+      guard let id = activeAccountId else { return ["ok": false, "error": "No Muse account selected"] }
       let text = (args.first as? String) ?? ""
       let autoSub = (args.count > 1 ? args[1] as? Bool : nil) ?? false
       let entry = try await ensureAccountView(id, foreground: true)
-      let raw = (try? await entry.webView.evaluateJavaScript(MuseScripts.buildInjectComposerJs(text: text, autoSubmit: false))) as? String ?? "{\"ok\":false,\"error\":\"注入失败\"}"
+      let raw = (try? await entry.webView.evaluateJavaScript(MuseScripts.buildInjectComposerJs(text: text, autoSubmit: false))) as? String ?? "{\"ok\":false,\"error\":\"Injection failed\"}"
       var activeRes = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? ["ok": false]
       if autoSub, (activeRes["ok"] as? Bool) == true {
         let injectedUrl = ((activeRes["pageUrl"] as? String) ?? entry.webView.url?.absoluteString ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         try? await Task.sleep(nanoseconds: 120_000_000)
-        let subRaw = (try? await entry.webView.evaluateJavaScript(MuseScripts.buildSubmitComposerJs(expectedUrl: injectedUrl))) as? String ?? "{\"ok\":false,\"error\":\"提交失败\"}"
+        let subRaw = (try? await entry.webView.evaluateJavaScript(MuseScripts.buildSubmitComposerJs(expectedUrl: injectedUrl))) as? String ?? "{\"ok\":false,\"error\":\"Submit failed\"}"
         activeRes = (try? JSONSerialization.jsonObject(with: Data(subRaw.utf8)) as? [String: Any]) ?? ["ok": false]
       }
       if autoSub, (activeRes["ok"] as? Bool) == true, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -3248,7 +5808,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     case "injectTextToAccount":
       let id = ((args.first as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       guard !id.isEmpty, store.accounts.contains(where: { $0.id == id }) else {
-        return ["ok": false, "error": "账号不存在"]
+        return ["ok": false, "error": "Account not found"]
       }
       let text = (args.count > 1 ? args[1] as? String : nil) ?? ""
       let autoSub = (args.count > 2 ? args[2] as? Bool : nil) ?? false
@@ -3271,11 +5831,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let preUserCount = (preObj["totalUserMessages"] as? Int)
         ?? (preObj["totalUserMessages"] as? NSNumber)?.intValue
         ?? preMsgs.filter { ($0["role"] as? String) == "user" }.count
-      let raw = (try? await entry.webView.evaluateJavaScript(MuseScripts.buildInjectComposerJs(text: text, autoSubmit: false, expectedUrl: expectedUrl))) as? String ?? "{\"ok\":false,\"error\":\"注入失败\"}"
+      let raw = (try? await entry.webView.evaluateJavaScript(MuseScripts.buildInjectComposerJs(text: text, autoSubmit: false, expectedUrl: expectedUrl))) as? String ?? "{\"ok\":false,\"error\":\"Injection failed\"}"
       var resultObj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? ["ok": false]
       if autoSub, (resultObj["ok"] as? Bool) == true {
         try? await Task.sleep(nanoseconds: 120_000_000)
-        let subRaw = (try? await entry.webView.evaluateJavaScript(MuseScripts.buildSubmitComposerJs(expectedUrl: expectedUrl))) as? String ?? "{\"ok\":false,\"error\":\"提交失败\"}"
+        let subRaw = (try? await entry.webView.evaluateJavaScript(MuseScripts.buildSubmitComposerJs(expectedUrl: expectedUrl))) as? String ?? "{\"ok\":false,\"error\":\"Submit failed\"}"
         resultObj = (try? JSONSerialization.jsonObject(with: Data(subRaw.utf8)) as? [String: Any]) ?? ["ok": false]
         // If submitted from a generic new-thread URL, briefly wait for SPA router to assign concrete thread URL
         if (resultObj["ok"] as? Bool) == true {
@@ -3310,7 +5870,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return resultObj
 
     case "readActiveMuseLatestReply":
-      guard let id = activeAccountId else { return ["ok": false, "text": "", "error": "未选中 Muse 账号"] }
+      guard let id = activeAccountId else { return ["ok": false, "text": "", "error": "No Muse account selected"] }
       let entry = try await ensureAccountView(id, foreground: false)
       let raw = (try? await entry.webView.evaluateJavaScript(MuseScripts.relayReadChatJs)) as? String ?? "{}"
       let obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? [:]
@@ -3325,7 +5885,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         .trimmingCharacters(in: .whitespacesAndNewlines)
       let reqTurnIndex = (args.count > 2 ? (args[2] as? Int ?? (args[2] as? NSNumber)?.intValue) : nil) ?? -1
       guard !id.isEmpty, let entry = warmPool[id] else {
-        return ["ok": false, "error": "账号容器尚未启动"]
+        return ["ok": false, "error": "Account container has not started yet"]
       }
       let raw = (try? await entry.webView.evaluateJavaScript(MuseScripts.relayReadChatJs)) as? String ?? "{}"
       let obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? [:]
@@ -3429,11 +5989,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let mediaUrl = ((args.count > 1 ? args[1] as? String : nil) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       let suggestedName = ((args.count > 2 ? args[2] as? String : nil) ?? "muse-output").trimmingCharacters(in: .whitespacesAndNewlines)
       guard !id.isEmpty, let entry = warmPool[id] else {
-        return ["ok": false, "error": "账号容器尚未启动"]
+        return ["ok": false, "error": "Account container has not started yet"]
       }
       let lower = mediaUrl.lowercased()
       guard lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("data:image/") else {
-        return ["ok": false, "error": "不支持的媒体链接协议"]
+        return ["ok": false, "error": "Unsupported media link protocol"]
       }
       let urlJson = String(data: (try? JSONSerialization.data(withJSONObject: [mediaUrl])) ?? Data("[\"\"]".utf8), encoding: .utf8) ?? "[\"\"]"
       let nameJson = String(data: (try? JSONSerialization.data(withJSONObject: [suggestedName.isEmpty ? "muse-output" : suggestedName])) ?? Data("[\"muse-output\"]".utf8), encoding: .utf8) ?? "[\"muse-output\"]"
@@ -3457,7 +6017,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         }
       })();
       """
-      let raw = (try? await entry.webView.evaluateJavaScript(js)) as? String ?? "{\"ok\":false,\"error\":\"触发下载失败\"}"
+      let raw = (try? await entry.webView.evaluateJavaScript(js)) as? String ?? "{\"ok\":false,\"error\":\"Failed to trigger download\"}"
       return (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) ?? ["ok": false]
 
     case "getMcpGatewayStatus":
@@ -3504,8 +6064,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       panel.canChooseFiles = false
       panel.canChooseDirectories = true
       panel.allowsMultipleSelection = false
-      panel.prompt = "授权该目录"
-      panel.message = "选择允许 Muse 本机电脑桥接访问的白名单目录"
+      panel.prompt = "Authorize This Directory"
+      panel.message = "Choose an allowlisted directory that the Muse Local Computer Bridge may access"
       let resp = panel.runModal()
       if resp == .OK, let url = panel.url {
         return ["path": url.path]
@@ -3519,9 +6079,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     case "exportActiveConversation":
       if let expPl = store.plugins.first(where: { $0.id == "builtin-conversation-exporter" }), !expPl.enabled {
-        throw AppError("请先在「技能插件」中启用「Muse 对话导出 Markdown」插件")
+        throw AppError("Enable the “Muse conversation export (Markdown)” plugin under “Skills & Plugins” first")
       }
-      guard let id = activeAccountId, let entry = warmPool[id] else { throw AppError("请先打开一个 Muse 账号") }
+      guard let id = activeAccountId, let entry = warmPool[id] else { throw AppError("Open a Muse account first") }
       var raw = (try? await entry.webView.evaluateJavaScript(MuseScripts.relayReadChatJs)) as? String ?? "{}"
       var obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? [:]
       var msgs = (obj["messages"] as? [[String: Any]]) ?? []
@@ -3531,10 +6091,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         msgs = (obj["messages"] as? [[String: Any]]) ?? []
       }
       guard !msgs.isEmpty else {
-        throw AppError("当前页面没有可导出的对话内容")
+        throw AppError("No exportable conversation content on the current page")
       }
       let accName = store.accounts.first(where: { $0.id == id })?.alias ?? "Muse"
-      var lines = ["# \((obj["title"] as? String) ?? "Muse Conversation")", "", "- 账号：\(accName)", "- 页面：\((obj["url"] as? String) ?? "https://muse.ai/")", "", "---", ""]
+      var lines = ["# \((obj["title"] as? String) ?? "Muse Conversation")", "", "- Account: \(accName)", "- Page: \((obj["url"] as? String) ?? "https://muse.ai/")", "", "---", ""]
       for m in msgs {
         lines.append("### \((m["role"] as? String ?? "MESSAGE").uppercased())")
         lines.append("")
@@ -3546,7 +6106,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       panel.allowedContentTypes = [.plainText]
       if panel.runModal() == .OK, let url = panel.url {
         try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
-        notice = "已导出 \(msgs.count) 段对话至 \(url.lastPathComponent)"
+        notice = "Exported \(msgs.count) conversation messages to \(url.lastPathComponent)"
         emitSnapshot()
         return ["savedPath": url.path, "messageCount": msgs.count]
       }
@@ -3564,9 +6124,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     case "createGroupChat":
       let name = ((args.first as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !name.isEmpty else { throw AppError("群聊名称不能为空") }
+      guard !name.isEmpty else { throw AppError("Group chat name must not be empty") }
       let members = try decodeArg(args.count > 1 ? args[1] : nil, as: [MemberKey].self)
-      guard !members.isEmpty else { throw AppError("请至少选择 1 位群成员") }
+      guard !members.isEmpty else { throw AppError("Select at least 1 group member") }
       let gid = UUID().uuidString.lowercased()
       store.groupChats.append(GroupChatRecord(
         id: gid, name: String(name.prefix(32)), members: members, createdAtMs: nowMs(),
@@ -3579,16 +6139,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return try toJsonObj(persistAndEmit())
 
     case "updateGroupChat":
-      guard let gid = args.first as? String, args.count >= 3, let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("群聊不存在或参数缺失") }
+      guard let gid = args.first as? String, args.count >= 3, let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("Group chat not found or parameters missing") }
       let name = ((args[1] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       let members = try decodeArg(args[2], as: [MemberKey].self)
-      guard !name.isEmpty, !members.isEmpty else { throw AppError("名称与成员均不能为空") }
+      guard !name.isEmpty, !members.isEmpty else { throw AppError("Name and members must not be empty") }
       store.groupChats[idx].name = String(name.prefix(32))
       store.groupChats[idx].members = members
       return try toJsonObj(persistAndEmit())
 
     case "deleteGroupChat":
-      guard let gid = args.first as? String, let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("群聊不存在") }
+      guard let gid = args.first as? String, let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("Group chat not found") }
       cancelGroupTasksOnly(groupId: gid)
       for m in store.groupChats[idx].messages { messageTurnGen.removeValue(forKey: m.id) }
       store.groupChats.remove(at: idx)
@@ -3597,7 +6157,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     case "updateGroupKnowledge":
       let p = (args.first as? [String: Any]) ?? [:]
-      guard let gid = p["groupId"] as? String, let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("群聊不存在") }
+      guard let gid = p["groupId"] as? String, let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("Group chat not found") }
       store.groupChats[idx].sharedContext = String(((p["sharedContext"] as? String) ?? "").prefix(8000))
       if let skRaw = p["sharedSkills"] { store.groupChats[idx].sharedSkills = try decodeArg(skRaw, as: [GroupSharedSkill].self) }
       if let rlRaw = p["memberRoles"] { store.groupChats[idx].memberRoles = try decodeArg(rlRaw, as: [GroupMemberRole].self) }
@@ -3605,22 +6165,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return try toJsonObj(persistAndEmit())
 
     case "appendGroupSharedContext":
-      guard let gid = args.first as? String, let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("群聊不存在") }
+      guard let gid = args.first as? String, let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("Group chat not found") }
       let snippet = ((args.count > 1 ? args[1] as? String : nil) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !snippet.isEmpty else { throw AppError("沉淀内容不能为空") }
+      guard !snippet.isEmpty else { throw AppError("Content to save to shared context must not be empty") }
       let prev = store.groupChats[idx].sharedContext.trimmingCharacters(in: .whitespacesAndNewlines)
       store.groupChats[idx].sharedContext = String((prev.isEmpty ? snippet : "\(prev)\n\n\(snippet)").suffix(8000))
       groupContextSynced = groupContextSynced.filter { !$0.key.hasPrefix("\(gid)|") }
-      notice = "已沉淀到共享上下文"
+      notice = "Saved to shared context"
       return try toJsonObj(persistAndEmit())
 
     case "pinLatestRoundConclusion":
-      guard let gid = args.first as? String, let g = store.groupChats.first(where: { $0.id == gid }) else { throw AppError("群聊不存在") }
-      guard let sum = summarizeLatestRound(g) else { throw AppError("最近一轮暂无已完成回复可沉淀") }
+      guard let gid = args.first as? String, let g = store.groupChats.first(where: { $0.id == gid }) else { throw AppError("Group chat not found") }
+      guard let sum = summarizeLatestRound(g) else { throw AppError("No completed replies in the latest round to save to shared context") }
       return try await dispatch(method: "appendGroupSharedContext", args: [gid, sum])
 
     case "updateGroupWorkflow":
-      guard let gid = args.first as? String, let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("群聊不存在") }
+      guard let gid = args.first as? String, let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("Group chat not found") }
       let rawMode = (args.count > 1 ? args[1] as? String : nil) ?? "parallel"
       let validModes = Set(["parallel", "review", "a2a_relay", "commander"])
       store.groupChats[idx].workflowMode = validModes.contains(rawMode) ? rawMode : "parallel"
@@ -3628,7 +6188,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return try toJsonObj(persistAndEmit())
 
     case "startGroupNewTopic":
-      guard let gid = args.first as? String, let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("群聊不存在") }
+      guard let gid = args.first as? String, let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("Group chat not found") }
       let keep = (args.count > 1 ? args[1] as? Bool : nil) ?? true
       cancelGroupTasksOnly(groupId: gid)
       for m in store.groupChats[idx].messages { messageTurnGen.removeValue(forKey: m.id) }
@@ -3636,12 +6196,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       store.groupChats[idx].threadBindings = []
       if !keep { store.groupChats[idx].sharedContext = "" }
       groupContextSynced = groupContextSynced.filter { !$0.key.hasPrefix("\(gid)|") }
-      notice = keep ? "已开启新话题（保留共享上下文）" : "已开启新话题"
+      notice = keep ? "Started a new topic (shared context kept)" : "Started a new topic"
       return try toJsonObj(persistAndEmit())
 
     case "sendGroupMessage":
       let p = (args.first as? [String: Any]) ?? [:]
-      guard let gid = p["groupId"] as? String else { throw AppError("缺少群聊 ID") }
+      guard let gid = p["groupId"] as? String else { throw AppError("Missing group chat ID") }
       let content = ((p["content"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       let targets = p["targetMembers"] != nil ? (try? decodeArg(p["targetMembers"], as: [MemberKey].self)) : nil
       let channels = p["autoChannels"] as? [String]
@@ -3665,47 +6225,77 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       ))
 
     case "stopGroupGeneration":
-      guard let gid = args.first as? String else { throw AppError("缺少群聊 ID") }
+      guard let gid = args.first as? String else { throw AppError("Missing group chat ID") }
       return try toJsonObj(stopGroupGeneration(groupId: gid))
 
     case "saveGroupShareImage":
-      guard let dataUrl = args.first as? String else { throw AppError("缺少图片数据") }
+      guard let dataUrl = args.first as? String else { throw AppError("Missing image data") }
       let suggestedRaw = (args.count > 1 ? args[1] as? String : nil) ?? "muse-group-share.png"
       return try saveGroupShareImage(dataUrl: dataUrl, suggestedName: suggestedRaw)
 
     case "saveGroupMarkdown":
-      guard let mdContent = args.first as? String else { throw AppError("缺少 Markdown 内容") }
+      guard let mdContent = args.first as? String else { throw AppError("Missing Markdown content") }
       let suggestedRaw = (args.count > 1 ? args[1] as? String : nil) ?? "muse-group-chat.md"
       return try saveGroupMarkdown(content: mdContent, suggestedName: suggestedRaw)
 
     case "retryGroupMessage":
-      guard let gid = args.first as? String, args.count > 1, let mid = args[1] as? String else { throw AppError("缺少参数") }
+      guard let gid = args.first as? String, args.count > 1, let mid = args[1] as? String else { throw AppError("Missing parameter") }
       return try toJsonObj(try await retryGroupMessage(groupId: gid, messageId: mid))
 
     case "skipGroupMessage":
-      guard let gid = args.first as? String, args.count > 1, let mid = args[1] as? String else { throw AppError("缺少参数") }
+      guard let gid = args.first as? String, args.count > 1, let mid = args[1] as? String else { throw AppError("Missing parameter") }
       return try toJsonObj(try skipGroupMessage(groupId: gid, messageId: mid))
 
     case "rerouteGroupMessage":
-      guard let gid = args.first as? String, args.count > 2, let mid = args[1] as? String, let targetAccId = args[2] as? String else { throw AppError("缺少参数") }
+      guard let gid = args.first as? String, args.count > 2, let mid = args[1] as? String, let targetAccId = args[2] as? String else { throw AppError("Missing parameter") }
       return try toJsonObj(try await rerouteGroupMessage(groupId: gid, messageId: mid, targetAccountId: targetAccId))
+
+    // MARK: Muse Network
+    case "saveNetworkProject":
+      let project = try decodeArg(args.first, as: NetworkProject.self)
+      _ = try saveNetworkProject(project)
+      return try toJsonObj(makeSnapshot())
+
+    case "deleteNetworkProject":
+      guard let pid = args.first as? String else { throw AppError("Missing project ID") }
+      try deleteNetworkProject(pid)
+      return try toJsonObj(makeSnapshot())
+
+    case "runNetworkProject":
+      guard let pid = args.first as? String else { throw AppError("Missing project ID") }
+      _ = try startNetworkRun(pid)
+      return try toJsonObj(makeSnapshot())
+
+    case "planNetworkProject":
+      guard let pid = args.first as? String else { throw AppError("Missing project ID") }
+      _ = try startNetworkPlan(pid)
+      return try toJsonObj(makeSnapshot())
+
+    case "controlNetworkProject":
+      guard let pid = args.first as? String, args.count > 1, let action = args[1] as? String else {
+        throw AppError("Missing project ID or action")
+      }
+      let taskId = (args.count > 2 ? args[2] as? String : nil) ?? ""
+      let accountId = (args.count > 3 ? args[3] as? String : nil) ?? ""
+      _ = try controlNetworkProject(pid, action: action, taskId: taskId, accountId: accountId)
+      return try toJsonObj(makeSnapshot())
 
     // MARK: External Agents
     case "upsertExternalAgent":
       let p = (args.first as? [String: Any]) ?? [:]
       let kind = (p["kind"] as? String) ?? "openai_api"
       let name = ((p["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !name.isEmpty else { throw AppError("外部成员名称不能为空") }
+      guard !name.isEmpty else { throw AppError("External member name must not be empty") }
       let id = (p["id"] as? String) ?? UUID().uuidString.lowercased()
       let rec: ExternalAgentRecord
       if kind == "openai_api" {
         let baseUrl = ((p["baseUrl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let model = ((p["model"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !baseUrl.isEmpty, !model.isEmpty else { throw AppError("Base URL 和 Model 不能为空") }
+        guard !baseUrl.isEmpty, !model.isEmpty else { throw AppError("Base URL and Model must not be empty") }
         rec = ExternalAgentRecord(id: id, kind: kind, name: name, baseUrl: baseUrl, apiKey: (p["apiKey"] as? String) ?? "", model: model, command: "", args: [], workdir: nil, createdAtMs: nowMs())
       } else {
         let cmd = ((p["command"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cmd.isEmpty else { throw AppError("CLI 命令不能为空") }
+        guard !cmd.isEmpty else { throw AppError("CLI command must not be empty") }
         rec = ExternalAgentRecord(id: id, kind: kind, name: name, baseUrl: "", apiKey: "", model: "", command: cmd, args: (p["args"] as? [String]) ?? [], workdir: p["workdir"] as? String, createdAtMs: nowMs())
       }
       if let idx = store.externalAgents.firstIndex(where: { $0.id == id }) { store.externalAgents[idx] = rec }
@@ -3713,7 +6303,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return try toJsonObj(persistAndEmit())
 
     case "deleteExternalAgent":
-      guard let id = args.first as? String, let idx = store.externalAgents.firstIndex(where: { $0.id == id }) else { throw AppError("外部成员不存在") }
+      guard let id = args.first as? String, let idx = store.externalAgents.firstIndex(where: { $0.id == id }) else { throw AppError("External member not found") }
       let key = store.externalAgents.remove(at: idx).memberKey
       for i in store.groupChats.indices { store.groupChats[i].members.removeAll { $0 == key } }
       return try toJsonObj(persistAndEmit())
@@ -3731,8 +6321,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let p = (args.first as? [String: Any]) ?? [:]
       let name = ((p["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       let baseUrl = MuseCodeManager.normalizeBaseUrl((p["baseUrl"] as? String) ?? "")
-      guard !name.isEmpty else { throw AppError("供应商名称不能为空") }
-      guard !baseUrl.isEmpty else { throw AppError("Base URL 不能为空") }
+      guard !name.isEmpty else { throw AppError("Provider name must not be empty") }
+      guard !baseUrl.isEmpty else { throw AppError("Base URL must not be empty") }
       let id = ((p["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         ? UUID().uuidString.lowercased()
         : (p["id"] as! String)
@@ -3770,7 +6360,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     case "deleteMuseCodeProvider":
       guard let id = args.first as? String,
             let idx = store.museCodeProviders.firstIndex(where: { $0.id == id }) else {
-        throw AppError("供应商不存在")
+        throw AppError("Provider not found")
       }
       store.museCodeProviders.remove(at: idx)
       if store.activeMuseCodeProviderId == id {
@@ -3786,19 +6376,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         try MuseCodeManager.applyProvider(nil)
         store.activeMuseCodeProviderId = "official"
         museCodeProxy.setActiveProvider(nil)
-        notice = "已切回 Muse Code 官方默认模式"
+        notice = "Switched back to the official Muse Code default mode"
       } else {
         guard let rec = store.museCodeProviders.first(where: { $0.id == id }) else {
-          throw AppError("供应商不存在")
+          throw AppError("Provider not found")
         }
         museCodeProxy.setActiveProvider(rec)
         if store.museCodeProxyEnabled {
           museCodeProxy.configure(enabled: true, port: store.museCodeProxyPort, activeProvider: rec)
           try MuseCodeManager.applyProvider(rec, proxyBaseUrl: museCodeProxy.status().baseUrl)
-          notice = "Muse Code 已通过本机回环热切到 \(rec.name)（Key 不落盘 + 精确用量统计）"
+          notice = "Muse Code hot-switched to \(rec.name) via the local loopback (key never written to disk + precise usage tracking)"
         } else {
           try MuseCodeManager.applyProvider(rec, proxyBaseUrl: nil)
-          notice = "Muse Code 已直连切换到 \(rec.name)"
+          notice = "Muse Code switched directly to \(rec.name)"
         }
         store.activeMuseCodeProviderId = rec.id
       }
@@ -3817,14 +6407,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         try? MuseCodeManager.applyProvider(activeRec, proxyBaseUrl: proxyUrl)
       }
       notice = store.museCodeProxyEnabled
-        ? "已开启 Muse Code 本机回环转发（127.0.0.1:\(store.museCodeProxyPort)）"
-        : "已关闭本机回环转发，切回直连配置模式"
+        ? "Muse Code local loopback forwarding enabled (127.0.0.1:\(store.museCodeProxyPort))"
+        : "Local loopback forwarding disabled; switched back to direct configuration mode"
       return try toJsonObj(persistAndEmit())
 
     case "resetUsageStats":
       let scope = (args.first as? String) ?? "all"
       usageTracker.reset(scope: scope)
-      notice = scope == "muse" ? "已清空 Muse 账号统计" : scope == "byok" ? "已清空站外 BYOK 统计" : "已清空全部用量统计"
+      notice = scope == "muse" ? "Cleared Muse account statistics" : scope == "byok" ? "Cleared external BYOK statistics" : "Cleared all usage statistics"
       return try toJsonObj(persistAndEmit())
 
     case "testMuseCodeProvider":
@@ -3849,7 +6439,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     case "restoreMuseCodeBackup":
       try MuseCodeManager.restoreBackup()
       store.activeMuseCodeProviderId = nil
-      notice = "已从自动备份恢复 Muse Code 原始 settings.json"
+      notice = "Restored the original Muse Code settings.json from the automatic backup"
       return try toJsonObj(persistAndEmit())
 
     case "openMuseCodeSettingsFile":
@@ -3861,13 +6451,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let p = (args.first as? [String: Any]) ?? [:]
       let name = ((p["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       let content = ((p["content"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !name.isEmpty, !content.isEmpty else { throw AppError("技能名称与内容均不能为空") }
+      guard !name.isEmpty, !content.isEmpty else { throw AppError("Skill name and content must not be empty") }
       let slug = slugifySkillName(((p["slug"] as? String) ?? "").isEmpty ? name : (p["slug"] as! String))
       if let eid = p["id"] as? String, let idx = store.skills.firstIndex(where: { $0.id == eid }) {
         store.skills[idx].name = String(name.prefix(48))
         store.skills[idx].slug = slug
         store.skills[idx].description = String(((p["description"] as? String) ?? "").prefix(160))
-        store.skills[idx].category = String(((p["category"] as? String) ?? "自定义").prefix(24))
+        store.skills[idx].category = String(((p["category"] as? String) ?? "Custom").prefix(24))
         store.skills[idx].scope = (p["scope"] as? String) ?? store.skills[idx].scope
         store.skills[idx].content = String(content.prefix(6000))
         store.skills[idx].updatedAtMs = nowMs()
@@ -3875,7 +6465,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         store.skills.insert(SkillRecord(
           id: UUID().uuidString.lowercased(), name: String(name.prefix(48)), slug: slug,
           description: String(((p["description"] as? String) ?? "").prefix(160)),
-          category: String(((p["category"] as? String) ?? "自定义").prefix(24)),
+          category: String(((p["category"] as? String) ?? "Custom").prefix(24)),
           content: String(content.prefix(6000)), enabled: (p["enabled"] as? Bool) ?? true,
           scope: (p["scope"] as? String) ?? "global", sourcePath: nil, pluginId: nil, updatedAtMs: nowMs()
         ), at: 0)
@@ -3884,13 +6474,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return try toJsonObj(persistAndEmit())
 
     case "toggleSkill":
-      guard let id = args.first as? String, let idx = store.skills.firstIndex(where: { $0.id == id }) else { throw AppError("技能不存在") }
+      guard let id = args.first as? String, let idx = store.skills.firstIndex(where: { $0.id == id }) else { throw AppError("Skill not found") }
       store.skills[idx].enabled = (args.count > 1 ? args[1] as? Bool : nil) ?? true
       await syncPluginsToAllViews()
       return try toJsonObj(persistAndEmit())
 
     case "deleteSkill":
-      guard let id = args.first as? String else { throw AppError("技能不存在") }
+      guard let id = args.first as? String else { throw AppError("Skill not found") }
       store.skills.removeAll { $0.id == id }
       await syncPluginsToAllViews()
       return try toJsonObj(persistAndEmit())
@@ -3911,7 +6501,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           }
         }
         await syncPluginsToAllViews()
-        notice = "已导入 \(imported) 个 SKILL.md"
+        notice = "Imported \(imported) SKILL.md file(s)"
       }
       return ["snapshot": try toJsonObj(persistAndEmit()), "imported": imported]
 
@@ -3932,16 +6522,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
       store.settings.skillsWatchDir = dir.path
       await syncPluginsToAllViews()
-      notice = found.isEmpty ? "目录中未发现 .md / SKILL.md" : "从 \(dir.lastPathComponent) 扫描导入 \(found.count) 个 Skill"
+      notice = found.isEmpty ? "No .md / SKILL.md found in the directory" : "Scanned and imported \(found.count) skills from \(dir.lastPathComponent)"
       return ["snapshot": try toJsonObj(persistAndEmit()), "imported": found.count, "dirPath": dir.path]
 
     case "exportSkillMarkdown":
-      guard let id = args.first as? String, let sk = store.skills.first(where: { $0.id == id }) else { throw AppError("技能不存在") }
+      guard let id = args.first as? String, let sk = store.skills.first(where: { $0.id == id }) else { throw AppError("Skill not found") }
       let panel = NSSavePanel()
       panel.nameFieldStringValue = "\(sk.slug)-SKILL.md"
       if panel.runModal() == .OK, let url = panel.url {
         try serializeSkillMarkdown(sk).write(to: url, atomically: true, encoding: .utf8)
-        notice = "已导出 \(url.lastPathComponent)"
+        notice = "Exported \(url.lastPathComponent)"
         emitSnapshot()
         return ["savedPath": url.path]
       }
@@ -3950,18 +6540,32 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     case "attachSkillToGroup":
       guard let sid = args.first as? String, args.count > 1, let gid = args[1] as? String,
             let sk = store.skills.first(where: { $0.id == sid }),
-            let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("技能或群聊不存在") }
+            let idx = store.groupChats.firstIndex(where: { $0.id == gid }) else { throw AppError("Skill or group chat not found") }
       if let sIdx = store.groupChats[idx].sharedSkills.firstIndex(where: { $0.name == sk.name }) {
         store.groupChats[idx].sharedSkills[sIdx].content = sk.content
         store.groupChats[idx].sharedSkills[sIdx].enabled = true
       } else {
         store.groupChats[idx].sharedSkills.append(GroupSharedSkill(id: UUID().uuidString.lowercased(), name: sk.name, description: sk.description, content: sk.content, enabled: true, globalSkillId: sk.id))
       }
-      notice = "已将「\(sk.name)」挂载到群聊「\(store.groupChats[idx].name)」"
+      notice = "Attached “\(sk.name)” to group chat “\(store.groupChats[idx].name)”"
       return try toJsonObj(persistAndEmit())
 
+    case "attachSkillsToActiveChat":
+      // Positional arg: array of skill id strings.
+      let ids: [String]
+      if let arr = args.first as? [String] {
+        ids = arr
+      } else if let arr = args.first as? [Any] {
+        let strings = arr.compactMap { $0 as? String }
+        guard strings.count == arr.count else { throw AppError("Skill IDs must be strings") }
+        ids = strings
+      } else {
+        throw AppError("Select at least one skill to attach")
+      }
+      return try await attachSkillsToActiveChat(ids)
+
     case "togglePlugin":
-      guard let pid = args.first as? String, let idx = store.plugins.firstIndex(where: { $0.id == pid }) else { throw AppError("插件不存在") }
+      guard let pid = args.first as? String, let idx = store.plugins.firstIndex(where: { $0.id == pid }) else { throw AppError("Plugin not found") }
       let enabled = (args.count > 1 ? args[1] as? Bool : nil) ?? true
       store.plugins[idx].enabled = enabled
       if pid == "builtin-auto-approve" { store.settings.autoApprove = enabled }
@@ -3971,7 +6575,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return try toJsonObj(persistAndEmit())
 
     case "updatePluginConfig":
-      guard let pid = args.first as? String, let idx = store.plugins.firstIndex(where: { $0.id == pid }) else { throw AppError("插件不存在") }
+      guard let pid = args.first as? String, let idx = store.plugins.firstIndex(where: { $0.id == pid }) else { throw AppError("Plugin not found") }
       if args.count > 1, let cfgRaw = args[1] as? [String: Any] {
         for (k, v) in cfgRaw {
           if let b = v as? Bool { store.plugins[idx].config[k] = .bool(b) }
@@ -4000,7 +6604,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         }
       }
       await syncPluginsToAllViews()
-      notice = "已保存插件「\(store.plugins[idx].name)」配置"
+      notice = "Saved configuration for plugin “\(store.plugins[idx].name)”"
       return try toJsonObj(persistAndEmit())
 
     case "installCustomPlugin":
@@ -4019,7 +6623,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         }
       }
       await syncPluginsToAllViews()
-      notice = "已安装插件「\(pl.name) v\(pl.version)」"
+      notice = "Installed plugin “\(pl.name) v\(pl.version)”"
       return try toJsonObj(persistAndEmit())
 
     case "importPluginJsonFile":
@@ -4033,43 +6637,43 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return ["snapshot": try toJsonObj(makeSnapshot()), "pluginName": NSNull()]
 
     case "exportPluginJson":
-      guard let pid = args.first as? String, let pl = store.plugins.first(where: { $0.id == pid }) else { throw AppError("插件不存在") }
+      guard let pid = args.first as? String, let pl = store.plugins.first(where: { $0.id == pid }) else { throw AppError("Plugin not found") }
       let panel = NSSavePanel()
       panel.nameFieldStringValue = "\(pl.id).muse-plugin.json"
       if panel.runModal() == .OK, let url = panel.url {
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted]
         try enc.encode(pl).write(to: url)
-        notice = "已导出插件「\(pl.name)」"
+        notice = "Exported plugin “\(pl.name)”"
         emitSnapshot()
         return ["savedPath": url.path]
       }
       return ["savedPath": NSNull()]
 
     case "deletePlugin":
-      guard let pid = args.first as? String, let idx = store.plugins.firstIndex(where: { $0.id == pid }) else { throw AppError("插件不存在") }
-      if store.plugins[idx].builtin { throw AppError("内置插件不支持删除") }
+      guard let pid = args.first as? String, let idx = store.plugins.firstIndex(where: { $0.id == pid }) else { throw AppError("Plugin not found") }
+      if store.plugins[idx].builtin { throw AppError("Built-in plugins cannot be deleted") }
       let name = store.plugins.remove(at: idx).name
       store.skills.removeAll { $0.pluginId == pid }
       await syncPluginsToAllViews()
-      notice = "已卸载插件「\(name)」"
+      notice = "Uninstalled plugin “\(name)”"
       return try toJsonObj(persistAndEmit())
 
     case "runPluginWebhook":
       guard let pid = args.first as? String, args.count > 1, let wid = args[1] as? String,
             let pl = store.plugins.first(where: { $0.id == pid && $0.enabled }),
-            let action = pl.webhooks?.first(where: { $0.id == wid }) else { throw AppError("Webhook 动作不可用") }
+            let action = pl.webhooks?.first(where: { $0.id == wid }) else { throw AppError("Webhook action unavailable") }
       let input = (args.count > 2 ? args[2] as? String : nil) ?? ""
       let accName = store.accounts.first(where: { $0.id == activeAccountId })?.alias ?? ""
       let curUrl = activeAccountId.flatMap { warmPool[$0]?.webView.url?.absoluteString } ?? "https://muse.ai/"
       let out = try await executePluginWebhook(action: action, input: input, account: accName, url: curUrl)
       if action.insertMode == "copy" {
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(out, forType: .string)
-        notice = "Webhook 结果已复制"
+        notice = "Webhook result copied"
       } else if action.insertMode == "append_composer", activeAccountId != nil {
         _ = try? await dispatch(method: "injectTextToActiveMuse", args: [out, false])
-        notice = "Webhook 结果已填入 Muse 输入框"
+        notice = "Webhook result filled into the Muse composer"
       } else {
-        notice = "Webhook「\(action.name)」执行成功"
+        notice = "Webhook “\(action.name)” executed successfully"
       }
       emitSnapshot()
       return ["output": out]
@@ -4081,16 +6685,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         store.siteAdapterOverrides = []
       } else {
         guard let d = raw.data(using: .utf8), let arr = try? JSONDecoder().decode([SiteAdapterConfig].self, from: d) else {
-          throw AppError("站点适配 JSON 格式无效，请填写 SiteAdapterConfig 数组")
+          throw AppError("Invalid site adapter JSON format; provide a SiteAdapterConfig array")
         }
         store.siteAdapterOverrides = arr
       }
-      notice = "已更新站点适配规则"
+      notice = "Site adapter rules updated"
       return try toJsonObj(persistAndEmit())
 
     case "resetSiteAdapterOverrides":
       store.siteAdapterOverrides = []
-      notice = "已恢复默认 Muse 站点适配规则"
+      notice = "Restored the default Muse site adapter rules"
       return try toJsonObj(persistAndEmit())
 
     case "updateSettings":
@@ -4106,7 +6710,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           if !registerGlobalQuickSendHotKey() {
             store.settings.quickSendHotkey = prev
             _ = registerGlobalQuickSendHotKey()
-            throw NSError(domain: "MuseSwitcher", code: 409, userInfo: [NSLocalizedDescriptionKey: "全局快捷键 \(trimmed) 已被系统或其他应用占用，已恢复原绑定"])
+            throw NSError(domain: "MuseManager", code: 409, userInfo: [NSLocalizedDescriptionKey: "Global shortcut \(trimmed) is already used by the system or another app; the original binding was restored"])
           }
         }
       }
@@ -4190,12 +6794,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let payload = await buildBackupPayload()
       let env = try encryptBackupPayload(payload, passphrase: pass)
       let panel = NSSavePanel()
-      panel.nameFieldStringValue = "muse-switcher-backup.musebackup"
+      panel.nameFieldStringValue = "muse-manager-backup.musebackup"
       if panel.runModal() == .OK, let url = panel.url {
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted]
         try enc.encode(env).write(to: url, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        notice = "已加密导出 \(env.summary.accountCount) 个账号"
+        notice = "Encrypted export of \(env.summary.accountCount) accounts complete"
         emitSnapshot()
         return ["savedPath": url.path, "accountCount": env.summary.accountCount, "cookieAccountCount": env.summary.cookieAccountCount]
       }
@@ -4208,7 +6812,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         let raw = try Data(contentsOf: url)
         let payload = try decryptBackupEnvelope(raw, passphrase: pass)
         let summary = await mergeBackupPayload(payload)
-        notice = "增量导入完成：新增 \(summary.addedAccounts) 个账号、\(summary.mergedSkills) 个技能"
+        notice = "Incremental import complete: added \(summary.addedAccounts) accounts and \(summary.mergedSkills) skills"
         let snap = persistAndEmit()
         Task { @MainActor [weak self] in
           try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -4237,7 +6841,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           if !item.cookies.isEmpty { _ = await writeCookies(item.cookies, toAccountId: id) }
         }
         if activeAccountId == nil { activeAccountId = store.accounts.first?.id }
-        notice = "已从旧版 Chrome 扩展迁移 \(accounts.count) 个 Muse 账号"
+        notice = "Migrated \(accounts.count) Muse accounts from the legacy Chrome extension"
         let snap = persistAndEmit()
         Task { @MainActor [weak self] in
           try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -4259,7 +6863,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       store.settings.webdav = cfg
       StorePersistence.saveAtomic(store, to: storeUrl)
       let res = try await pushEncryptedWebDav(cfg, payload: await buildBackupPayload(), passphrase: pass)
-      notice = "已加密上传 \(res.accountCount) 个账号至 WebDAV"
+      notice = "Encrypted and uploaded \(res.accountCount) accounts to WebDAV"
       emitSnapshot()
       return try toJsonObj(res)
 
@@ -4270,11 +6874,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       StorePersistence.saveAtomic(store, to: storeUrl)
       let payload = try await pullEncryptedWebDav(cfg, passphrase: pass)
       let summary = await mergeBackupPayload(payload)
-      notice = "WebDAV 拉取合并完成：新增 \(summary.addedAccounts) 账号"
+      notice = "WebDAV download and merge complete: added \(summary.addedAccounts) accounts"
       return ["snapshot": try toJsonObj(persistAndEmit()), "summary": try toJsonObj(summary)]
 
     default:
-      throw AppError("未知方法: \(method)")
+      throw AppError("Unknown method: \(method)")
     }
   }
 
@@ -4297,7 +6901,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private func pickAutoChannel(group: GroupChatRecord, channel: String, eligible: [EligibleMember], excluded: [MemberKey]) throws -> EligibleMember {
     let now = nowMs()
     let cands = eligible.filter { $0.key.kind == channel && !excluded.contains($0.key) }
-    guard !cands.isEmpty else { throw AppError("渠道「\(channel)」下暂无可用成员") }
+    guard !cands.isEmpty else { throw AppError("No available members in channel “\(channel)”") }
     var usable: [(member: EligibleMember, cooldown: Bool, busy: Bool, eval: AccountQuotaEval, last: Int64)] = []
     for m in cands {
       var ev = AccountQuotaEval(depleted: false, stickyOk: true, tier: 3, effectiveUsedPercent: 50)
@@ -4310,7 +6914,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let inCd = (cooldownUntilMs[k] ?? 0) > now || (m.key.kind == "muse" && (videoCooldownUntilMs[m.key.id] ?? 0) > now)
       usable.append((m, inCd, busyMembers.contains(k), ev, lastAssignedMs[k] ?? 0))
     }
-    guard !usable.isEmpty else { throw AppError("渠道「\(channel)」下所有账号额度已耗尽") }
+    guard !usable.isEmpty else { throw AppError("All accounts in channel “\(channel)” have exhausted their quota") }
     if let sticky = stickyChannelAccount["\(group.id):\(channel)"],
        let hit = usable.first(where: { $0.member.key == sticky && !$0.busy && !$0.cooldown && $0.eval.stickyOk }) {
       return hit.member
@@ -4384,7 +6988,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         }
       }
     }
-    notice = "已停止本轮群聊生成"
+    notice = "Stopped this round of group chat generation"
     return persistAndEmit()
   }
 
@@ -4392,7 +6996,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let trimmed = dataUrl.trimmingCharacters(in: .whitespacesAndNewlines)
     guard trimmed.lowercased().hasPrefix("data:image/png;base64,"),
           let comma = trimmed.firstIndex(of: ",") else {
-      throw AppError("仅支持保存 PNG 图片")
+      throw AppError("Only PNG images can be saved")
     }
     let b64 = String(trimmed[trimmed.index(after: comma)...])
     let pngMagic: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
@@ -4400,7 +7004,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           let pngData = Data(base64Encoded: b64),
           pngData.count >= 8,
           pngData.starts(with: pngMagic) else {
-      throw AppError("图片数据无效、非 PNG 格式或超出大小限制")
+      throw AppError("Image data is invalid, not PNG format, or exceeds the size limit")
     }
     let cleanBase = String(
       suggestedName
@@ -4416,7 +7020,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     panel.canCreateDirectories = true
     if panel.runModal() == .OK, let url = panel.url {
       try pngData.write(to: url, options: .atomic)
-      notice = "长图已保存至 \(url.lastPathComponent)"
+      notice = "Long image saved to \(url.lastPathComponent)"
       emitSnapshot()
       return ["savedPath": url.path]
     }
@@ -4439,7 +7043,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     panel.canCreateDirectories = true
     if panel.runModal() == .OK, let url = panel.url {
       try Data(content.utf8).write(to: url, options: .atomic)
-      notice = "Markdown 已保存至 \(url.lastPathComponent)"
+      notice = "Markdown saved to \(url.lastPathComponent)"
       emitSnapshot()
       return ["savedPath": url.path]
     }
@@ -4467,12 +7071,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   private func effectiveGroupPrompt(content: String, quote: GroupQuoteRef?, hasAttachments: Bool) -> String {
     let base = content.trimmingCharacters(in: .whitespacesAndNewlines)
-    let text = base.isEmpty && hasAttachments ? "请查看并分析附图内容。" : base
+    let text = base.isEmpty && hasAttachments ? "Please view and analyze the attached image." : base
     guard let quote else { return text }
     let who = quote.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
     let snip = String(quote.snippet.trimmingCharacters(in: .whitespacesAndNewlines).prefix(320))
     guard !snip.isEmpty else { return text }
-    return "[引用「\(who.isEmpty ? "历史消息" : who)」的发言]\n\(snip)\n\n\(text)"
+    return "[Quoting \(who.isEmpty ? "an earlier message" : who)]\n\(snip)\n\n\(text)"
   }
 
   private func sendGroupMessage(
@@ -4484,12 +7088,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     quote rawQuote: GroupQuoteRef? = nil,
     discussionRounds rawRounds: Int = 1
   ) async throws -> ManagerSnapshot {
-    guard let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }) else { throw AppError("未找到群聊") }
+    guard let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }) else { throw AppError("Group chat not found") }
     let attachments = validateGroupAttachments(rawAttachments)
-    guard !content.isEmpty || !attachments.isEmpty else { throw AppError("发送内容不能为空") }
+    guard !content.isEmpty || !attachments.isEmpty else { throw AppError("Message content must not be empty") }
     let g = store.groupChats[gIdx]
     let eligible = eligibleMembers(for: g)
-    guard !eligible.isEmpty else { throw AppError("当前群聊没有可用的在线成员") }
+    guard !eligible.isEmpty else { throw AppError("No available online members in this group chat") }
     let totalRounds = g.workflowMode == "a2a_relay" ? 1 : max(1, min(5, rawRounds))
     let cleanQuote: GroupQuoteRef? = rawQuote.flatMap { q in
       let snip = String(q.snippet.trimmingCharacters(in: .whitespacesAndNewlines).prefix(320))
@@ -4523,9 +7127,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     let ts = nowMs()
     store.groupChats[gIdx].messages.append(GroupChatMessage(
-      id: UUID().uuidString.lowercased(), role: "user", sender: nil, senderName: "我",
+      id: UUID().uuidString.lowercased(), role: "user", sender: nil, senderName: "Me",
       content: content, createdAtMs: ts, status: "done", targets: dispatchList.map(\.member.key),
-      error: nil, stageLabel: totalRounds >= 2 ? "托管讨论 \(totalRounds) 轮" : nil, hopDepth: 0, autoRoutedChannel: nil,
+      error: nil, stageLabel: totalRounds >= 2 ? "Managed discussion, \(totalRounds) rounds" : nil, hopDepth: 0, autoRoutedChannel: nil,
       attachments: attachments.isEmpty ? nil : attachments, quote: cleanQuote
     ))
 
@@ -4534,13 +7138,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     for (idx, item) in dispatchList.enumerated() {
       var stage: String? = nil
       if g.workflowMode == "commander" && total >= 2 {
-        stage = idx == 0 ? "指挥官派活" : "专家执行"
+        stage = idx == 0 ? "Commander assignment" : "Expert execution"
       } else if g.workflowMode == "review" && total >= 2 {
-        if idx == 0 { stage = "方案初稿" }
-        else if idx == total - 1 && total >= 3 { stage = "综合定稿" }
-        else { stage = "交叉评审" }
+        if idx == 0 { stage = "Initial draft" }
+        else if idx == total - 1 && total >= 3 { stage = "Final synthesis" }
+        else { stage = "Cross-review" }
       } else if totalRounds >= 2 {
-        stage = "托管讨论 1/\(totalRounds)"
+        stage = "Managed discussion 1/\(totalRounds)"
       }
       let mid = UUID().uuidString.lowercased()
       store.groupChats[gIdx].messages.append(GroupChatMessage(
@@ -4632,11 +7236,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private func retryGroupMessage(groupId: String, messageId: String) async throws -> ManagerSnapshot {
     guard let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }),
           let mIdx = store.groupChats[gIdx].messages.firstIndex(where: { $0.id == messageId && $0.role == "assistant" }),
-          let sender = store.groupChats[gIdx].messages[mIdx].sender else { throw AppError("未找到可重试消息") }
+          let sender = store.groupChats[gIdx].messages[mIdx].sender else { throw AppError("No message available to retry") }
     let origUser = store.groupChats[gIdx].messages[..<mIdx].last(where: { $0.role == "user" })
     let userContent = origUser?.content ?? ""
     let attachments = origUser?.attachments ?? []
-    guard !userContent.isEmpty || !attachments.isEmpty else { throw AppError("缺少原始提问") }
+    guard !userContent.isEmpty || !attachments.isEmpty else { throw AppError("Missing the original question") }
     let promptText = effectiveGroupPrompt(content: userContent, quote: origUser?.quote, hasAttachments: !attachments.isEmpty)
     let alias = store.groupChats[gIdx].messages[mIdx].senderName
     let autoCh = store.groupChats[gIdx].messages[mIdx].autoRoutedChannel
@@ -4657,7 +7261,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private func skipGroupMessage(groupId: String, messageId: String) throws -> ManagerSnapshot {
     guard let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }),
           let mIdx = store.groupChats[gIdx].messages.firstIndex(where: { $0.id == messageId && $0.role == "assistant" }) else {
-      throw AppError("未找到该消息")
+      throw AppError("Message not found")
     }
     messageTurnGen[messageId, default: 0] += 1
     if let sender = store.groupChats[gIdx].messages[mIdx].sender, sender.kind == "muse", let entry = warmPool[sender.id] {
@@ -4667,22 +7271,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       entry.webView.evaluateJavaScript(stopJs, completionHandler: nil)
     }
     store.groupChats[gIdx].messages[mIdx].status = "stopped"
-    store.groupChats[gIdx].messages[mIdx].error = "已跳过该成员"
+    store.groupChats[gIdx].messages[mIdx].error = "Skipped this member"
     return persistAndEmit()
   }
 
   private func rerouteGroupMessage(groupId: String, messageId: String, targetAccountId: String) async throws -> ManagerSnapshot {
     guard let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }),
           let mIdx = store.groupChats[gIdx].messages.firstIndex(where: { $0.id == messageId && $0.role == "assistant" }) else {
-      throw AppError("未找到可换号补发的消息")
+      throw AppError("No message available to resend with another account")
     }
     guard let targetAcc = store.accounts.first(where: { $0.id == targetAccountId }) else {
-      throw AppError("目标 Muse 账号不存在")
+      throw AppError("Target Muse account not found")
     }
     let origUser = store.groupChats[gIdx].messages[..<mIdx].last(where: { $0.role == "user" })
     let userContent = origUser?.content ?? ""
     let attachments = origUser?.attachments ?? []
-    guard !userContent.isEmpty || !attachments.isEmpty else { throw AppError("缺少原始提问") }
+    guard !userContent.isEmpty || !attachments.isEmpty else { throw AppError("Missing the original question") }
     let promptText = effectiveGroupPrompt(content: userContent, quote: origUser?.quote, hasAttachments: !attachments.isEmpty)
     let nextMsgGen = (messageTurnGen[messageId] ?? 0) + 1
     messageTurnGen[messageId] = nextMsgGen
@@ -4756,7 +7360,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       expectedGen: expectedGen
     ) else {
       if !isGroupRunCancelled(groupId, expectedGen: expectedGen) {
-        for rest in workerJobs { updateMsg(groupId: groupId, msgId: rest.msgId, status: "error", error: .some("指挥官派活失败，专家任务已跳过"), persist: true) }
+        for rest in workerJobs { updateMsg(groupId: groupId, msgId: rest.msgId, status: "error", error: .some("Commander assignment failed; expert tasks skipped"), persist: true) }
       }
       return []
     }
@@ -4820,7 +7424,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     store.groupChats[gIdx].messages.append(GroupChatMessage(
       id: synthMsgId, role: "assistant", sender: planRes.member.key, senderName: planRes.member.alias,
       content: "", createdAtMs: nowMs(), status: "queued", targets: [], error: nil,
-      stageLabel: "指挥官拍板", hopDepth: 0, autoRoutedChannel: commanderJob.autoCh
+      stageLabel: "Commander decision", hopDepth: 0, autoRoutedChannel: commanderJob.autoCh
     ))
     persistAndEmit()
     let synthInstr = buildCommanderStageInstruction(
@@ -4856,7 +7460,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         store.groupChats[gIdx].messages.append(GroupChatMessage(
           id: mid, role: "assistant", sender: p.member.key, senderName: p.member.alias,
           content: "", createdAtMs: baseTs + Int64(i), status: "queued", targets: [], error: nil,
-          stageLabel: "托管讨论 \(roundIdx)/\(totalRounds)", hopDepth: 0, autoRoutedChannel: p.autoCh
+          stageLabel: "Managed discussion \(roundIdx)/\(totalRounds)", hopDepth: 0, autoRoutedChannel: p.autoCh
         ))
         roundJobs.append((p.member, mid, p.autoCh))
       }
@@ -4896,7 +7500,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       hopDepth: 0, autoCh: draftJob.autoCh, attachments: attachments, expectedGen: expectedGen
     ) else {
       if !isGroupRunCancelled(groupId, expectedGen: expectedGen) {
-        for rest in jobs.dropFirst() { updateMsg(groupId: groupId, msgId: rest.msgId, status: "error", error: .some("初稿失败，评审已跳过"), persist: true) }
+        for rest in jobs.dropFirst() { updateMsg(groupId: groupId, msgId: rest.msgId, status: "error", error: .some("Initial draft failed; review skipped"), persist: true) }
       }
       return []
     }
@@ -4966,12 +7570,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       store.groupChats[curIdx].messages.append(GroupChatMessage(
         id: nextMsgId, role: "assistant", sender: nextM.key, senderName: nextM.alias,
         content: "", createdAtMs: nowMs(), status: "queued", targets: [], error: nil,
-        stageLabel: relayedMedia.isEmpty ? "A2A 接力 #\(hopDepth + 1)" : "A2A 媒体接力 #\(hopDepth + 1)",
+        stageLabel: relayedMedia.isEmpty ? "A2A relay #\(hopDepth + 1)" : "A2A media relay #\(hopDepth + 1)",
         hopDepth: hopDepth + 1, autoRoutedChannel: nil
       ))
       persistAndEmit()
-      let mediaNote = relayedMedia.isEmpty ? "" : "\n[已自动附带前序成员生成的 \(relayedMedia.count) 张图片]"
-      let handoff = "前序成员「\(res.member.alias)」向你接力：\(mediaNote)\n---\n\(res.reply.prefix(3200))\n---\n原始问题：\(rawContent)"
+      let mediaNote = relayedMedia.isEmpty ? "" : "\n[Automatically attached \(relayedMedia.count) image(s) generated by the previous member]"
+      let handoff = "Previous member “\(res.member.alias)” is handing off to you:\(mediaNote)\n---\n\(res.reply.prefix(3200))\n---\nOriginal question: \(rawContent)"
       await runA2aChain(groupId: groupId, member: nextM, msgId: nextMsgId, rawContent: handoff, hopDepth: hopDepth + 1, visited: visited + [nk], autoCh: nil, attachments: relayedMedia, expectedGen: expectedGen)
     }
   }
@@ -5065,7 +7669,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     do {
       if member.key.kind == "api" || member.key.kind == "cli" {
         guard let ext = store.externalAgents.first(where: { $0.id == member.key.id }) else {
-          updateMsg(groupId: groupId, msgId: msgId, status: "error", error: .some("外部成员已被删除"), persist: true, expectedMsgGen: expectedMsgGen)
+          updateMsg(groupId: groupId, msgId: msgId, status: "error", error: .some("External member has been deleted"), persist: true, expectedMsgGen: expectedMsgGen)
           return nil
         }
         let reply: String
@@ -5208,7 +7812,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           if arrived {
             sideChatConfirmed = true
           } else {
-            sideChatFailReason = "未能切回已绑定的专属副聊天室，已阻止发送以免污染主聊天"
+            sideChatFailReason = "Could not switch back to the bound dedicated side chat; sending was blocked to avoid polluting the main chat"
           }
         }
       } else if isMuseTarget {
@@ -5218,7 +7822,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           if isCancelled() { return nil }
           probe = (await evalJsonObj(probeJs)) ?? [:]
           if (probe["loggedOut"] as? Bool) == true {
-            sideChatFailReason = "该账号登录态已失效，请前往工作台重新登录"
+            sideChatFailReason = "This account login session has expired; go to the workspace and sign in again"
             break
           }
           if (probe["hasComposer"] as? Bool) == true {
@@ -5272,7 +7876,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
               try? await Task.sleep(nanoseconds: 700_000_000)
             }
             if !sideChatConfirmed {
-              sideChatFailReason = "专属副聊天室创建未确认（可能因并发冷启动页面未加载完成），已阻止发送以免污染主聊天，请先预热或点击重试"
+              sideChatFailReason = "Dedicated side chat creation was not confirmed (the page may not have finished loading during concurrent cold start); sending was blocked to avoid polluting the main chat. Warm up first or click Retry."
             }
           }
         }
@@ -5281,9 +7885,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       if isCancelled() { return nil }
       if isMuseTarget && !sideChatConfirmed {
         let errText = sideChatFailReason.isEmpty
-          ? "专属副聊天室隔离校验未通过，已阻止发送以免污染主聊天"
+          ? "Dedicated side chat isolation check failed; sending was blocked to avoid polluting the main chat"
           : sideChatFailReason
-        let failStatus = errText.contains("登录态已失效") ? "needs_auth" : "error"
+        let failStatus = errText.contains("login session has expired") ? "needs_auth" : "error"
         updateMsg(groupId: groupId, msgId: msgId, status: failStatus, error: .some(errText), persist: true, expectedMsgGen: expectedMsgGen)
         return nil
       }
@@ -5308,7 +7912,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       guard (sendObj["ok"] as? Bool) == true else {
         let st = (sendObj["status"] as? String) ?? "error"
         let finalStatus = (st == "needs_auth" || st == "logged_out") ? "needs_auth" : "error"
-        updateMsg(groupId: groupId, msgId: msgId, status: finalStatus, error: .some((sendObj["error"] as? String) ?? "发送失败"), persist: true, expectedMsgGen: expectedMsgGen)
+        updateMsg(groupId: groupId, msgId: msgId, status: finalStatus, error: .some((sendObj["error"] as? String) ?? "Failed to send"), persist: true, expectedMsgGen: expectedMsgGen)
         return nil
       }
 
@@ -5442,7 +8046,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             let recJs = MuseScripts.buildGroupSendJs(adapter: adapter, jobId: jobId, promptText: prompts.combinedWebPrompt, attachments: attachments, recoverOnly: true, recoverLastText: lastRealText)
             _ = await evalJsonObj(recJs)
           } else if action == "error_foreground" || action == "error_background" {
-            updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("成员页面已切离专属聊天室，请切回原聊天室后重试"), persist: true, expectedMsgGen: expectedMsgGen)
+            updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("The member page has navigated away from the dedicated side chat; switch back and retry"), persist: true, expectedMsgGen: expectedMsgGen)
             return nil
           }
           continue
@@ -5462,7 +8066,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         if state == "sending_stall_reconcile" || stallAct != "wait_generating" {
           if stallAct == "reconcile_reload" {
             sendingStallReconcileDone = true
-            updateMsg(groupId: groupId, msgId: msgId, status: "streaming", content: "疑似卡在传送中，正在重载确认…", expectedMsgGen: expectedMsgGen)
+            updateMsg(groupId: groupId, msgId: msgId, status: "streaming", content: "Possibly stuck sending; reloading to confirm…", expectedMsgGen: expectedMsgGen)
             entry.ready = false
             if let bu = boundThreadUrl, let targetUrl = URL(string: bu) {
               entry.webView.load(URLRequest(url: targetUrl))
@@ -5481,7 +8085,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             }
             continue
           } else if stallAct == "error_sending_stall" {
-            updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("消息持续卡在「仍在传送中」（sending_stall_confirmed），请前往该账号页面检查网络后重试"), persist: true, expectedMsgGen: expectedMsgGen)
+            updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("Message remains stuck in “still sending” (sending_stall_confirmed); check the network on that account page and retry"), persist: true, expectedMsgGen: expectedMsgGen)
             return nil
           } else if state == "sending_stall_reconcile" {
             continue
@@ -5506,7 +8110,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             _ = await evalJsonObj(sendJs)
             continue
           } else if retryAct == "error_still_unsent" {
-            updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("消息未能自动触发发送，请前往该账号页面检查输入框或网络后重试"), persist: true, expectedMsgGen: expectedMsgGen)
+            updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("The message could not be sent automatically; check the composer or network on that account page and retry"), persist: true, expectedMsgGen: expectedMsgGen)
             return nil
           }
           continue
@@ -5529,7 +8133,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           return finalReply
         } else {
           let finalSt = state == "needs_auth" ? "needs_auth" : "error"
-          updateMsg(groupId: groupId, msgId: msgId, status: finalSt, content: lastRealText, error: .some((pObj["error"] as? String) ?? "回复异常"), persist: true, expectedMsgGen: expectedMsgGen)
+          updateMsg(groupId: groupId, msgId: msgId, status: finalSt, content: lastRealText, error: .some((pObj["error"] as? String) ?? "Reply error"), persist: true, expectedMsgGen: expectedMsgGen)
           return nil
         }
       }
@@ -5539,7 +8143,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         updateMsg(groupId: groupId, msgId: msgId, status: "done", content: lastRealText, error: .some(nil), persist: true, expectedMsgGen: expectedMsgGen)
         return lastRealText
       }
-      updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .some("等待回复超时"), persist: true, expectedMsgGen: expectedMsgGen)
+      updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .some("Timed out waiting for a reply"), persist: true, expectedMsgGen: expectedMsgGen)
       return nil
     } catch is CancellationError {
       return nil
@@ -5767,7 +8371,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let svc = RelayService(
       mobileDistDir: dir,
       rpcHandler: { [weak self] method, params in
-        guard let self else { return (false, nil, "桌面端正在关闭") }
+        guard let self else { return (false, nil, "Desktop app is shutting down") }
         return await self.handleRelayRpc(method: method, params: params)
       },
       onStateChange: { [weak self] newState in
@@ -5964,7 +8568,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     var payload: [String: Any] = [
       "accountId": accId,
-      "title": (fallbackTitle?.isEmpty == false ? fallbackTitle! : ((chosenChild?["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (viewObj["title"] as? String) ?? "空间")),
+      "title": (fallbackTitle?.isEmpty == false ? fallbackTitle! : ((chosenChild?["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (viewObj["title"] as? String) ?? "Spaces")),
       "url": (viewObj["url"] as? String) ?? (entry.webView.url?.absoluteString ?? "https://muse.ai/"),
       "tabs": (viewObj["tabs"] as? [[String: Any]]) ?? [],
       "items": (viewObj["items"] as? [[String: Any]]) ?? [],
@@ -6120,7 +8724,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   private func ensureMobileMirrorView(_ accId: String) async throws -> MobileMirrorView {
     guard let acc = store.accounts.first(where: { $0.id == accId }) else {
-      throw AppError("账号不存在")
+      throw AppError("Account not found")
     }
     let mirrorW: CGFloat = 390
     let mirrorH: CGFloat = 680
@@ -6248,6 +8852,188 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     return lastObj
   }
 
+  // MARK: - Mobile Relay Transfer & Skills
+
+  /// Validates and starts a mobile-initiated chat Transfer as a background
+  /// job, returning immediately with the job payload. The phone polls
+  /// relay.transferStatus for stage/final updates, because the desktop
+  /// flow (export generation, download, import) runs far longer than one
+  /// RPC timeout. The shared transferInProgress guard is claimed here,
+  /// synchronously, so desktop Transfer/Skills cannot interleave.
+  private func startRelayTransfer(params: [String: Any]) -> (ok: Bool, data: Any?, error: String?) {
+    let sourceId = ((params["sourceAccountId"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let targetId = ((params["targetAccountId"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !sourceId.isEmpty, let source = store.accounts.first(where: { $0.id == sourceId }) else {
+      return (false, nil, "Transfer failed: the source account was not found on your computer. Nothing was switched.")
+    }
+    guard !targetId.isEmpty, let target = store.accounts.first(where: { $0.id == targetId }) else {
+      return (false, nil, "Transfer failed: the target account was not found on your computer. Nothing was switched.")
+    }
+    guard target.id != source.id else {
+      return (false, nil, "Transfer failed: choose a different account to transfer this chat to. Nothing was switched.")
+    }
+    guard source.authState != "logged_out" else {
+      return (false, nil, "Transfer failed: account “\(source.alias)” is signed out on your computer. Sign in to it first; nothing was switched.")
+    }
+    guard target.authState != "logged_out" else {
+      return (false, nil, "Transfer failed: target account “\(target.alias)” is signed out on your computer. Sign in to it first; nothing was switched.")
+    }
+    guard !transferInProgress else {
+      return (false, nil, "A chat transfer is already in progress on your computer; wait for it to finish before starting another.")
+    }
+    guard !skillAttachInProgress else {
+      return (false, nil, "Skills are being attached to a chat on your computer; wait for that to finish before starting a transfer.")
+    }
+    transferInProgress = true
+    beginTransferJob(sourceId: source.id, targetId: target.id, targetAlias: target.alias)
+    let payload = transferJobPayload()
+    Task { @MainActor [weak self] in
+      await self?.runRelayTransfer(sourceId: source.id, targetId: target.id)
+    }
+    return (true, payload, nil)
+  }
+
+  /// Background body of a relay Transfer: bring the source account to the
+  /// desktop foreground first (the desktop flow operates on the active
+  /// account's current chat, which is the chat the phone is showing), then
+  /// run the exact desktop transfer flow with the guard already claimed.
+  private func runRelayTransfer(sourceId: String, targetId: String) async {
+    do {
+      let sourceAlias = store.accounts.first(where: { $0.id == sourceId })?.alias ?? "the source account"
+      if activeAccountId != sourceId || warmPool[sourceId] == nil {
+        _ = try await selectAccount(sourceId)
+      }
+      transferStage("Transfer: preparing “\(sourceAlias)” on your computer…")
+      // Give a cold/woken view a bounded chance to finish loading before
+      // the export prompt is injected; the desktop flow's own retries and
+      // errors take over after that.
+      var waitedMs = 0
+      while waitedMs < 10_000,
+            let entry = warmPool[sourceId],
+            !entry.ready || entry.webView.isLoading {
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        waitedMs += 250
+      }
+      guard activeAccountId == sourceId, warmPool[sourceId] != nil else {
+        throw AppError("Transfer failed: the source account view could not be opened on your computer. Nothing was switched.")
+      }
+      _ = try await transferChatToAccount(targetId, preclaimed: true)
+    } catch {
+      // transferChatToAccount releases the guard via its defer and records
+      // failures via transferFailure; preparation failures land here with
+      // the guard still claimed and the job still running. This catch runs
+      // on the main actor with no suspension since the throw, so clearing
+      // the guard here cannot race a newer transfer.
+      let message = error.localizedDescription
+      if transferJob?.status == "running" {
+        finishTransferJob(status: "failed", message: message)
+        notice = message
+        emitSnapshot()
+      }
+      transferInProgress = false
+    }
+  }
+
+  /// Skill Library summary for the phone picker. Content is deliberately
+  /// not sent: attaching happens on the desktop, which already has it.
+  private func relaySkillSummary(_ sk: SkillRecord) -> [String: Any] {
+    [
+      "id": sk.id,
+      "name": sk.name,
+      "slug": sk.slug,
+      "description": sk.description,
+      "category": sk.category,
+      "enabled": sk.enabled,
+      "scope": sk.scope,
+    ]
+  }
+
+  private func relaySkillsPayload() -> [String: Any] {
+    ["skills": store.skills.map { relaySkillSummary($0) }]
+  }
+
+  /// Imports one skill file picked on the phone into the desktop Skill
+  /// Library, using the same parser and slug-upsert as the desktop
+  /// "Import SKILL.md" action, then returns the refreshed library.
+  private func importRelaySkill(params: [String: Any]) async throws -> [String: Any] {
+    let filename = ((params["filename"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let content = (params["content"] as? String) ?? ""
+    let lower = filename.lowercased()
+    guard lower.hasSuffix(".md") || lower.hasSuffix(".markdown") || lower.hasSuffix(".txt") else {
+      throw AppError("Choose a SKILL.md (or .md / .markdown / .txt) skill file to import.")
+    }
+    guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      throw AppError("That skill file is empty.")
+    }
+    guard content.count <= 256 * 1024 else {
+      throw AppError("That skill file is larger than 256 KB; trim it before importing.")
+    }
+    let stem = (filename as NSString).deletingPathExtension
+      .components(separatedBy: CharacterSet(charactersIn: "/\\")).last ?? ""
+    let fallbackName = (stem.isEmpty || stem.lowercased() == "skill") ? "Imported skill" : stem
+    let rec = try parseSkillMarkdown(content, fallbackName: fallbackName, sourcePath: nil)
+    if let idx = store.skills.firstIndex(where: { $0.slug == rec.slug }) {
+      store.skills[idx] = rec
+    } else {
+      store.skills.insert(rec, at: 0)
+    }
+    await syncPluginsToAllViews()
+    notice = "Imported SKILL.md file from mobile: “\(rec.name)”"
+    _ = persistAndEmit()
+    var payload = relaySkillsPayload()
+    payload["ok"] = true
+    payload["imported"] = 1
+    payload["skill"] = relaySkillSummary(rec)
+    return payload
+  }
+
+  /// Attaches library skills to the chat the phone is showing. The desktop
+  /// attach flow operates on the active account, so the requested account
+  /// is brought to the desktop foreground first when needed.
+  private func attachRelaySkills(params: [String: Any]) async throws -> [String: Any] {
+    let accountId = ((params["accountId"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let account = store.accounts.first(where: { $0.id == accountId }) else {
+      throw AppError("Account not found on your computer. Refresh and try again.")
+    }
+    guard account.authState != "logged_out" else {
+      throw AppError("Account “\(account.alias)” is signed out on your computer. Sign in to it first, then attach skills.")
+    }
+    let rawIds = params["skillIds"] as? [Any] ?? []
+    var ids: [String] = []
+    for raw in rawIds {
+      guard let id = raw as? String else { throw AppError("Skill IDs must be strings.") }
+      let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty && !ids.contains(trimmed) { ids.append(trimmed) }
+    }
+    guard !ids.isEmpty else { throw AppError("Select at least one skill to attach.") }
+    guard ids.count <= 8 else {
+      throw AppError("Attach at most 8 skills at a time (you selected \(ids.count)).")
+    }
+    guard !transferInProgress else {
+      throw AppError("A chat transfer is in progress on your computer; wait for it to finish before attaching skills.")
+    }
+    guard !skillAttachInProgress else {
+      throw AppError("Skills are already being attached on your computer; wait for that to finish first.")
+    }
+    if activeAccountId != accountId || warmPool[accountId] == nil {
+      _ = try await selectAccount(accountId)
+    }
+    var waitedMs = 0
+    while waitedMs < 10_000,
+          let entry = warmPool[accountId],
+          !entry.ready || entry.webView.isLoading {
+      try? await Task.sleep(nanoseconds: 250_000_000)
+      waitedMs += 250
+    }
+    var result = try await attachSkillsToActiveChat(ids)
+    result["accountId"] = accountId
+    return result
+  }
+
   private func handleRelayRpc(method: String, params: [String: Any]) async -> (ok: Bool, data: Any?, error: String?) {
     do {
       switch method {
@@ -6302,7 +9088,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       case "relay.getChat":
         guard let accId = params["accountId"] as? String,
               store.accounts.contains(where: { $0.id == accId }) else {
-          return (false, nil, "账号不存在")
+          return (false, nil, "Account not found")
         }
         let entry = try await prepareAccountViewForRelay(accId)
         let obj = await readChatWithHydrationRetry(entry)
@@ -6320,7 +9106,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       case "relay.loadEarlierChat":
         guard let accId = params["accountId"] as? String,
               store.accounts.contains(where: { $0.id == accId }) else {
-          return (false, nil, "账号不存在")
+          return (false, nil, "Account not found")
         }
         let entry = try await prepareAccountViewForRelay(accId)
         _ = try? await entry.webView.evaluateJavaScript(MuseScripts.relayScrollEarlierJs)
@@ -6340,20 +9126,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       case "relay.sendChat":
         guard let accId = params["accountId"] as? String,
               store.accounts.contains(where: { $0.id == accId }) else {
-          return (false, nil, "账号不存在")
+          return (false, nil, "Account not found")
         }
         let text = ((params["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let rawAtts = params["attachments"] != nil ? (try? decodeArg(params["attachments"], as: [GroupChatAttachment].self)) : nil
         let attachments = validateGroupAttachments(rawAtts)
-        guard !text.isEmpty || !attachments.isEmpty else { return (false, nil, "消息内容不能为空") }
+        guard !text.isEmpty || !attachments.isEmpty else { return (false, nil, "Message content must not be empty") }
         let entry = try await prepareAccountViewForRelay(accId)
         let host = entry.webView.url?.host ?? "muse.ai"
         let adapter = resolveAdapterForHost(store.siteAdapterOverrides, host: host)
         let jobId = "relay_\(UUID().uuidString.prefix(8))"
-        let promptToSend = text.isEmpty ? "请查看这张图片。" : text
+        let promptToSend = text.isEmpty ? "Please view this image." : text
         let sendJs = MuseScripts.buildGroupSendJs(adapter: adapter, jobId: jobId, promptText: promptToSend, attachments: attachments)
         var okSent = false
-        var lastErr = "发送失败，请确认账号已登录且页面加载完成"
+        var lastErr = "Failed to send; confirm the account is signed in and the page has loaded"
         for attempt in 0..<8 {
           if let raw = (try? await entry.webView.evaluateJavaScript(sendJs)) as? String,
              let obj = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] {
@@ -6375,7 +9161,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       case "relay.newChat":
         guard let accId = params["accountId"] as? String,
               store.accounts.contains(where: { $0.id == accId }) else {
-          return (false, nil, "账号不存在")
+          return (false, nil, "Account not found")
         }
         let entry = try await prepareAccountViewForRelay(accId)
         entry.webView.load(URLRequest(url: URL(string: "https://muse.ai/")!))
@@ -6384,7 +9170,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       case "relay.listThreads":
         guard let accId = params["accountId"] as? String,
               store.accounts.contains(where: { $0.id == accId }) else {
-          return (false, nil, "账号不存在")
+          return (false, nil, "Account not found")
         }
         let entry = try await prepareAccountViewForRelay(accId)
         var raw = (try? await entry.webView.evaluateJavaScript(MuseScripts.relayListThreadsJs)) as? String ?? "{}"
@@ -6421,7 +9207,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       case "relay.listSpaces":
         guard let accId = params["accountId"] as? String,
               store.accounts.contains(where: { $0.id == accId }) else {
-          return (false, nil, "账号不存在")
+          return (false, nil, "Account not found")
         }
         let entry = try await prepareAccountViewForRelay(accId)
         var raw = (try? await entry.webView.evaluateJavaScript(MuseScripts.relayListThreadsJs)) as? String ?? "{}"
@@ -6451,7 +9237,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         let viewObj = (try? JSONSerialization.jsonObject(with: Data(viewRaw.utf8)) as? [String: Any]) ?? [:]
         return (true, [
           "accountId": accId,
-          "title": (obj["title"] as? String) ?? "空间",
+          "title": (obj["title"] as? String) ?? "Spaces",
           "url": (obj["url"] as? String) ?? (entry.webView.url?.absoluteString ?? "https://muse.ai/"),
           "spaces": spaces,
           "items": (viewObj["items"] as? [[String: Any]]) ?? [],
@@ -6465,7 +9251,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       case "relay.openSpace":
         guard let accId = params["accountId"] as? String,
               store.accounts.contains(where: { $0.id == accId }) else {
-          return (false, nil, "账号不存在")
+          return (false, nil, "Account not found")
         }
         let href = (params["href"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let label = (params["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6514,7 +9300,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       case "relay.interactSpace":
         guard let accId = params["accountId"] as? String,
               store.accounts.contains(where: { $0.id == accId }) else {
-          return (false, nil, "账号不存在")
+          return (false, nil, "Account not found")
         }
         let action = ((params["action"] as? String) ?? "refresh").lowercased()
         let wantSnap = (params["wantSnapshot"] as? Bool) ?? (action == "tap" || action == "scroll" || action == "snapshot")
@@ -6566,7 +9352,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       case "relay.selectThread":
         guard let accId = params["accountId"] as? String,
               store.accounts.contains(where: { $0.id == accId }) else {
-          return (false, nil, "账号不存在")
+          return (false, nil, "Account not found")
         }
         let href = (params["href"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let label = (params["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6609,7 +9395,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       case "relay.navigateSection":
         guard let accId = params["accountId"] as? String,
               store.accounts.contains(where: { $0.id == accId }) else {
-          return (false, nil, "账号不存在")
+          return (false, nil, "Account not found")
         }
         let section = ((params["section"] as? String) ?? "spaces").lowercased()
         let customUrl = (params["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6649,11 +9435,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           let openObj = (try? JSONSerialization.jsonObject(with: Data(openRaw.utf8)) as? [String: Any]) ?? [:]
           if (openObj["needsSecondClick"] as? Bool) == true {
             try? await Task.sleep(nanoseconds: 420_000_000)
-            let r1 = (try? await entry.webView.evaluateJavaScript(MuseScripts.buildRelayClickItemJs(href: nil, label: "设置"))) as? String ?? "{}"
-            let o1 = (try? JSONSerialization.jsonObject(with: Data(r1.utf8)) as? [String: Any]) ?? [:]
-            if (o1["ok"] as? Bool) != true {
-              _ = try? await entry.webView.evaluateJavaScript(MuseScripts.buildRelayClickItemJs(href: nil, label: "Settings"))
-            }
+            // Match the muse.ai Settings label in English only; on a
+            // non-English muse.ai UI this simply does not click (fails safe).
+            _ = try? await entry.webView.evaluateJavaScript(MuseScripts.buildRelayClickItemJs(href: nil, label: "Settings"))
           }
           try? await Task.sleep(nanoseconds: 750_000_000)
         case "openitem":
@@ -6685,7 +9469,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       case "relay.approvePending":
         guard let accId = params["accountId"] as? String,
               store.accounts.contains(where: { $0.id == accId }) else {
-          return (false, nil, "账号不存在")
+          return (false, nil, "Account not found")
         }
         let decision = ((params["decision"] as? String) ?? "allow").lowercased() == "deny" ? "deny" : "allow"
         let entry = try await prepareAccountViewForRelay(accId)
@@ -6704,7 +9488,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       case "relay.stopGeneration":
         guard let accId = params["accountId"] as? String,
               store.accounts.contains(where: { $0.id == accId }) else {
-          return (false, nil, "账号不存在")
+          return (false, nil, "Account not found")
         }
         if let entry = warmPool[accId] {
           let host = entry.webView.url?.host ?? "muse.ai"
@@ -6728,18 +9512,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           return qa.effectiveUsedPercent < qb.effectiveUsedPercent
         }
         guard let best = ranked.first ?? store.accounts.first else {
-          return (false, nil, "暂无可用账号")
+          return (false, nil, "No account available")
         }
         if handoff, let srcId = currentId, let srcEntry = warmPool[srcId] {
           let raw = (try? await srcEntry.webView.evaluateJavaScript(MuseScripts.relayReadChatJs)) as? String ?? "{}"
           if let obj = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
              let msgs = obj["messages"] as? [[String: Any]], !msgs.isEmpty {
             let tail = msgs.suffix(6).map { m -> String in
-              let role = (m["role"] as? String) == "user" ? "用户" : "Muse"
+              let role = (m["role"] as? String) == "user" ? "User" : "Muse"
               let txt = String(((m["content"] as? String) ?? "").prefix(600))
               return "[\(role)] \(txt)"
             }.joined(separator: "\n")
-            let prompt = "以下是我在上一个账号刚聊到一半的对话背景，请直接衔接继续：\n\n\(tail)\n\n请先确认已理解上下文，准备继续下一步。"
+            let prompt = "Below is the background of a conversation I was in the middle of on the previous account. Please pick it up directly and continue:\n\n\(tail)\n\nPlease first confirm you understand the context and are ready for the next step."
             let destEntry = try await ensureAccountView(best.id, foreground: false)
             _ = try? await destEntry.webView.evaluateJavaScript(MuseScripts.buildInjectComposerJs(text: prompt, autoSubmit: false))
           }
@@ -6751,7 +9535,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       case "relay.getGroup":
         guard let gid = params["groupId"] as? String,
               let g = store.groupChats.first(where: { $0.id == gid }) else {
-          return (false, nil, "群聊不存在")
+          return (false, nil, "Group chat not found")
         }
         let members: [[String: Any]] = g.members.map { ["kind": $0.kind, "id": $0.id, "name": resolveMemberDisplayName($0)] }
         let msgs: [[String: Any]] = g.messages.suffix(80).map { m in
@@ -6777,16 +9561,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         ], nil)
 
       case "relay.sendGroup":
-        guard let gid = params["groupId"] as? String else { return (false, nil, "缺少 groupId") }
+        guard let gid = params["groupId"] as? String else { return (false, nil, "Missing groupId") }
         let text = ((params["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return (false, nil, "消息不能为空") }
+        guard !text.isEmpty else { return (false, nil, "Message must not be empty") }
         _ = try await sendGroupMessage(groupId: gid, content: text, targetMembers: nil, autoChannels: nil)
         return (true, ["ok": true], nil)
 
       case "relay.mobileMirror":
         guard let accId = params["accountId"] as? String,
               store.accounts.contains(where: { $0.id == accId }) else {
-          return (false, nil, "账号不存在")
+          return (false, nil, "Account not found")
         }
         let action = ((params["action"] as? String) ?? "refresh").lowercased()
         let entry = try await ensureMobileMirrorView(accId)
@@ -6855,10 +9639,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
         let lastHash = (params["lastHash"] as? String) ?? ""
         let snap = await captureMobileMirrorFrame(entry.webView)
-        let title = (entry.webView.title ?? "Muse 空间").replacingOccurrences(of: " - Muse", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (entry.webView.title ?? "Muse Space").replacingOccurrences(of: " - Muse", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
         var data: [String: Any] = [
           "accountId": accId,
-          "title": title.isEmpty ? "Muse 空间" : title,
+          "title": title.isEmpty ? "Muse Space" : title,
           "url": entry.webView.url?.absoluteString ?? "https://muse.ai/",
           "width": Int(mw),
           "height": Int(mh),
@@ -6879,8 +9663,76 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         }
         return (true, ["ok": true], nil)
 
+      case "relay.transferChat":
+        // Starts the transfer as a background job and returns at once;
+        // the phone polls relay.transferStatus (see startRelayTransfer).
+        return startRelayTransfer(params: params)
+
+      case "relay.transferStatus":
+        return (true, transferJobPayload(), nil)
+
+      case "relay.listSkills":
+        return (true, relaySkillsPayload(), nil)
+
+      case "relay.importSkill":
+        return (true, try await importRelaySkill(params: params), nil)
+
+      case "relay.attachSkills":
+        return (true, try await attachRelaySkills(params: params), nil)
+
+      case "relay.networkList":
+        return (true, ["projects": store.networkProjects.map { networkSummaryPayload($0) }], nil)
+
+      case "relay.networkGet":
+        guard let pid = params["projectId"] as? String, let project = networkProject(pid) else {
+          return (false, nil, "Project not found on your computer. Refresh and try again.")
+        }
+        return (true, ["project": try toJsonObj(project)], nil)
+
+      case "relay.networkSave":
+        guard let rawProject = params["project"] else {
+          return (false, nil, "Missing project payload.")
+        }
+        let decoded = try decodeArg(rawProject, as: NetworkProject.self)
+        let saved = try saveNetworkProject(decoded)
+        return (true, ["project": try toJsonObj(saved)], nil)
+
+      case "relay.networkDelete":
+        guard let pid = params["projectId"] as? String else {
+          return (false, nil, "Missing projectId.")
+        }
+        try deleteNetworkProject(pid)
+        return (true, ["ok": true], nil)
+
+      case "relay.networkRun":
+        guard let pid = params["projectId"] as? String else {
+          return (false, nil, "Missing projectId.")
+        }
+        let running = try startNetworkRun(pid)
+        return (true, ["project": try toJsonObj(running)], nil)
+
+      case "relay.networkPlan":
+        guard let pid = params["projectId"] as? String else {
+          return (false, nil, "Missing projectId.")
+        }
+        let planning = try startNetworkPlan(pid)
+        return (true, ["project": try toJsonObj(planning)], nil)
+
+      case "relay.networkControl":
+        guard let pid = params["projectId"] as? String,
+              let action = params["action"] as? String else {
+          return (false, nil, "Missing projectId or action.")
+        }
+        let controlled = try controlNetworkProject(
+          pid,
+          action: action,
+          taskId: (params["taskId"] as? String) ?? "",
+          accountId: (params["accountId"] as? String) ?? ""
+        )
+        return (true, ["project": try toJsonObj(controlled)], nil)
+
       default:
-        return (false, nil, "未知 Relay 指令：\(method)")
+        return (false, nil, "Unknown Relay command: \(method)")
       }
     } catch {
       return (false, nil, error.localizedDescription)
@@ -6981,14 +9833,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let targets: [MuseAccountRecord]
     if let oid = onlyAccountId {
       guard let found = store.accounts.first(where: { $0.id == oid }) else {
-        throw AppError("未找到指定账号")
+        throw AppError("Specified account not found")
       }
       targets = [found]
     } else {
       targets = store.accounts
     }
     guard !targets.isEmpty else {
-      throw AppError("当前还没有可备份的 Muse 账号")
+      throw AppError("No Muse accounts available to back up yet")
     }
     var lastTarget = ""
     let ts = nowMs()
@@ -7008,7 +9860,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       upsertProfileBackupTimestamp(acc.id, ts: ts)
     }
     relayVaultStatus.lastBackupAtMs = ts
-    let msg = "已将 \(targets.count) 个账号的记忆与任务档案备份至共享库（\(lastTarget)）"
+    let msg = "Backed up memory and task profiles for \(targets.count) accounts to the shared vault (\(lastTarget))"
     relayVaultStatus.lastMessage = msg
     notice = msg
     return (targets.count, lastTarget, msg)
@@ -7020,7 +9872,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     reason: String
   ) async throws -> (dispatched: Bool, targetAlias: String?, fileName: String?, message: String) {
     guard let source = store.accounts.first(where: { $0.id == sourceAccountId }) else {
-      throw AppError("未找到源账号")
+      throw AppError("Source account not found")
     }
     let cfg = store.settings.relayVault
     let validChain = cfg.relayChainAccountIds.filter { cid in store.accounts.contains(where: { $0.id == cid }) }
@@ -7058,7 +9910,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     try await RelayVaultService.writeEmergencyTask(fileName: fileName, markdown: md, cfg: cfg, webdav: store.settings.webdav)
 
     guard let target = nextAcc else {
-      let msg = "已将「\(source.alias)」的任务接力包写入 emergency-handoff/pending/\(fileName)，暂未找到可用健康接棒账号，待后续扫描自动认领"
+      let msg = "Wrote the task handoff package for “\(source.alias)” to emergency-handoff/pending/\(fileName); no healthy receiving account is available yet, so it will be claimed automatically by a later scan"
       relayVaultStatus.lastMessage = msg
       notice = msg
       return (false, nil, fileName, msg)
@@ -7076,15 +9928,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       do {
         try await RelayVaultService.archiveEmergencyTask(fileName: fileName, markdown: md, cfg: cfg, webdav: store.settings.webdav)
       } catch {
-        archiveWarning = "（归档至 done/ 稍后重试：\(error.localizedDescription)）"
+        archiveWarning = " (archiving to done/ will be retried later: \(error.localizedDescription))"
       }
       relayVaultStatus.lastRelayAtMs = ts
-      let msg = "已将「\(source.alias)」任务自动接力给「\(target.alias)」\(archiveWarning.isEmpty ? "并归档至 done/" : archiveWarning)"
+      let msg = "Automatically handed off the task from “\(source.alias)” to “\(target.alias)”\(archiveWarning.isEmpty ? " and archived it to done/" : archiveWarning)"
       relayVaultStatus.lastMessage = msg
       notice = msg
       return (true, target.alias, fileName, msg)
     } else {
-      let msg = "已写入紧急接力包 \(fileName) 并切到「\(target.alias)」，页面尚未就绪，下次扫描将继续认领"
+      let msg = "Wrote emergency handoff package \(fileName) and switched to “\(target.alias)”; the page is not ready yet and claiming will continue on the next scan"
       relayVaultStatus.lastMessage = msg
       notice = msg
       return (false, target.alias, fileName, msg)
@@ -7161,11 +10013,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     relayVaultStatus.pendingEmergencyCount = remaining.count
     let msg: String
     if dispatchedCount > 0 {
-      msg = "扫描紧急文件夹完成：已自动认领并接力 \(dispatchedCount) 个任务，剩余 \(remaining.count) 个待处理"
+      msg = "Emergency folder scan complete: automatically claimed and handed off \(dispatchedCount) tasks, \(remaining.count) remaining"
     } else if remaining.isEmpty {
-      msg = "扫描紧急文件夹完成：当前无待接力任务"
+      msg = "Emergency folder scan complete: no pending handoff tasks"
     } else {
-      msg = "发现 \(remaining.count) 个待接力任务"
+      msg = "Found \(remaining.count) pending handoff tasks"
     }
     relayVaultStatus.lastMessage = msg
     notice = msg
@@ -7196,7 +10048,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       _ = try await runEmergencyHandoff(
         sourceAccountId: acc.id,
         explicitTargetId: nil,
-        reason: "自动限额监测：剩余额度 \(rem)% ≤ 阈值 \(cfg.relayThresholdRemainingPct)%"
+        reason: "Automatic quota monitoring: remaining quota \(rem)% ≤ threshold \(cfg.relayThresholdRemainingPct)%"
       )
     } catch {
       relayVaultLatchedAccounts.remove(acc.id)
@@ -7274,7 +10126,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         return ["ok": false, "error": "Failed to initialize account container"]
       }
       setBackgroundSuspended(entry, false)
-      let raw = (try? await entry.webView.evaluateJavaScript(MuseScripts.buildInjectComposerJs(text: prompt, autoSubmit: autoSubmit))) as? String ?? "{\"ok\":false,\"error\":\"注入失败\"}"
+      let raw = (try? await entry.webView.evaluateJavaScript(MuseScripts.buildInjectComposerJs(text: prompt, autoSubmit: autoSubmit))) as? String ?? "{\"ok\":false,\"error\":\"Injection failed\"}"
       var obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? ["ok": false]
       if (obj["ok"] as? Bool) == true && autoSubmit {
         usageTracker.recordMuseTurn(accountId: acc.id, alias: acc.alias, inputText: prompt, outputText: "")
@@ -7339,11 +10191,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let requestedId = ((arguments["accountId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
       guard store.settings.localBridge.enabled else {
-        return ["ok": false, "error": "请先在「Muse Code → 外部连接与自动化」中开启「本机电脑桥接」并配置白名单目录"]
+        return ["ok": false, "error": "Enable “Local Computer Bridge” under “Muse Code → External Connections & Automation” and configure allowlisted directories first"]
       }
       let allowedDirs = store.settings.localBridge.allowedDirs
       guard !allowedDirs.isEmpty else {
-        return ["ok": false, "error": "请先在「本机电脑桥接」中添加至少一个允许访问的白名单目录，以保护本机文件安全"]
+        return ["ok": false, "error": "Add at least one allowlisted directory under “Local Computer Bridge” first, to protect local files"]
       }
       let resolvedUrl: URL
       switch LocalBridgeService.resolveWhitelistedUrl(rawPath: rawPath, allowedDirs: allowedDirs, allowNonExistentLeaf: false) {
@@ -7356,27 +10208,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let readResult: Result<(String, Int), LocalBridgeService.BridgeError> = await Task.detached(priority: .userInitiated) {
         let vals = try? resolvedUrl.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard vals?.isRegularFile == true else {
-          return .failure(LocalBridgeService.BridgeError(message: "目标路径不是普通文件"))
+          return .failure(LocalBridgeService.BridgeError(message: "Target path is not a regular file"))
         }
         let sz = vals?.fileSize ?? -1
         guard sz > 0 else {
-          return .failure(LocalBridgeService.BridgeError(message: "目标文件为空或无法读取大小"))
+          return .failure(LocalBridgeService.BridgeError(message: "Target file is empty or its size cannot be read"))
         }
         guard sz <= maxUploadBytes else {
-          return .failure(LocalBridgeService.BridgeError(message: "文件体积超过 20 MB 上限"))
+          return .failure(LocalBridgeService.BridgeError(message: "File size exceeds the 20 MB limit"))
         }
         do {
           let fh = try FileHandle(forReadingFrom: resolvedUrl)
           defer { try? fh.close() }
           guard let data = try fh.read(upToCount: maxUploadBytes + 1), !data.isEmpty else {
-            return .failure(LocalBridgeService.BridgeError(message: "无法读取目标文件或文件为空"))
+            return .failure(LocalBridgeService.BridgeError(message: "Could not read the target file, or the file is empty"))
           }
           if data.count > maxUploadBytes {
-            return .failure(LocalBridgeService.BridgeError(message: "文件体积超过 20 MB 上限"))
+            return .failure(LocalBridgeService.BridgeError(message: "File size exceeds the 20 MB limit"))
           }
           return .success((data.base64EncodedString(), data.count))
         } catch {
-          return .failure(LocalBridgeService.BridgeError(message: "读取文件失败：\(error.localizedDescription)"))
+          return .failure(LocalBridgeService.BridgeError(message: "Failed to read file: \(error.localizedDescription)"))
         }
       }.value
       let base64Data: String
@@ -7419,7 +10271,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         prompt: prompt,
         autoSubmit: autoSubmit
       )
-      let raw = (try? await entry.webView.evaluateJavaScript(js)) as? String ?? "{\"ok\":false,\"error\":\"上传注入失败\"}"
+      let raw = (try? await entry.webView.evaluateJavaScript(js)) as? String ?? "{\"ok\":false,\"error\":\"Upload injection failed\"}"
       var obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? ["ok": false]
       obj["accountId"] = acc.id
       obj["accountAlias"] = acc.alias

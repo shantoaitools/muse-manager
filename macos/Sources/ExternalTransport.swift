@@ -9,7 +9,7 @@ func normalizeAccountProxy(_ raw: String?) throws -> String? {
         ["http", "https", "socks5"].contains(scheme),
         let host = u.host, !host.isEmpty,
         let port = u.port, (1...65535).contains(port) else {
-    throw AppError("代理格式无效，示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:7890")
+    throw AppError("Invalid proxy format. Example: http://127.0.0.1:7890 or socks5://127.0.0.1:7890")
   }
   return "\(scheme)://\(host):\(port)"
 }
@@ -41,10 +41,10 @@ func testAccountProxy(_ rawProxy: String?) async throws -> ProxyTestResult {
       let (_, resp) = try await URLSession.shared.data(for: req)
       let ms = Int(Date().timeIntervalSince(start) * 1000)
       let code = (resp as? HTTPURLResponse)?.statusCode
-      return ProxyTestResult(ok: true, latencyMs: ms, statusCode: code, targetHost: targetHost, usedProxy: false, message: "系统网络连通 · \(ms) ms (HTTP \(code ?? 200))")
+      return ProxyTestResult(ok: true, latencyMs: ms, statusCode: code, targetHost: targetHost, usedProxy: false, message: "System network reachable · \(ms) ms (HTTP \(code ?? 200))")
     } catch {
       let ms = Int(Date().timeIntervalSince(start) * 1000)
-      return ProxyTestResult(ok: false, latencyMs: ms, statusCode: nil, targetHost: targetHost, usedProxy: false, message: "连接失败（\(error.localizedDescription)，耗时 \(ms) ms）")
+      return ProxyTestResult(ok: false, latencyMs: ms, statusCode: nil, targetHost: targetHost, usedProxy: false, message: "Connection failed (\(error.localizedDescription), took \(ms) ms)")
     }
   }
 
@@ -56,7 +56,7 @@ func testAccountProxy(_ rawProxy: String?) async throws -> ProxyTestResult {
   // result the proxy's. normalizeAccountProxy already guarantees a host
   // and port, so this is a guard rather than an expected path.
   guard let p = proxyUrl, let u = URL(string: p), let host = u.host, let port = u.port else {
-    return ProxyTestResult(ok: false, latencyMs: 0, statusCode: nil, targetHost: targetHost, usedProxy: true, message: "代理配置无效，未发起连接")
+    return ProxyTestResult(ok: false, latencyMs: 0, statusCode: nil, targetHost: targetHost, usedProxy: true, message: "Invalid proxy configuration; no connection attempted")
   }
   if u.scheme?.lowercased() == "socks5" {
     cfg.connectionProxyDictionary = [
@@ -84,10 +84,10 @@ func testAccountProxy(_ rawProxy: String?) async throws -> ProxyTestResult {
     let (_, resp) = try await session.data(for: req)
     let ms = Int(Date().timeIntervalSince(start) * 1000)
     let code = (resp as? HTTPURLResponse)?.statusCode
-    result = ProxyTestResult(ok: true, latencyMs: ms, statusCode: code, targetHost: targetHost, usedProxy: true, message: "代理连通 · \(ms) ms (HTTP \(code ?? 200))")
+    result = ProxyTestResult(ok: true, latencyMs: ms, statusCode: code, targetHost: targetHost, usedProxy: true, message: "Proxy reachable · \(ms) ms (HTTP \(code ?? 200))")
   } catch {
     let ms = Int(Date().timeIntervalSince(start) * 1000)
-    result = ProxyTestResult(ok: false, latencyMs: ms, statusCode: nil, targetHost: targetHost, usedProxy: true, message: "代理不可用（\(error.localizedDescription)，耗时 \(ms) ms）")
+    result = ProxyTestResult(ok: false, latencyMs: ms, statusCode: nil, targetHost: targetHost, usedProxy: true, message: "Proxy unavailable (\(error.localizedDescription), took \(ms) ms)")
   }
   // Same session, so the same proxy — see lookupExitIp. Runs after the
   // latency above was captured and even when muse.ai failed, since
@@ -153,10 +153,10 @@ private func lookupExitIp(session: URLSession) async -> (ip: String?, country: S
   do {
     let (data, resp) = try await session.data(for: req)
     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-    guard code == 200 else { return (nil, nil, "查询端点返回 HTTP \(code)") }
-    guard data.count <= 8 * 1024 else { return (nil, nil, "查询端点响应过大，已放弃解析") }
+    guard code == 200 else { return (nil, nil, "Lookup endpoint returned HTTP \(code)") }
+    guard data.count <= 8 * 1024 else { return (nil, nil, "Lookup endpoint response too large; parsing aborted") }
     guard let parsed = parseCloudflareTrace(String(decoding: data, as: UTF8.self)) else {
-      return (nil, nil, "响应里没有有效的出口 IP")
+      return (nil, nil, "No valid exit IP in the response")
     }
     return (parsed.ip, parsed.country, nil)
   } catch {
@@ -199,7 +199,7 @@ func executeOpenAiApiTurn(
 ) async throws -> String {
   let cleanBase = agent.baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
   let endpointStr = cleanBase.hasSuffix("/chat/completions") ? cleanBase : "\(cleanBase)/chat/completions"
-  guard let endpoint = URL(string: endpointStr) else { throw AppError("API Base URL 无效") }
+  guard let endpoint = URL(string: endpointStr) else { throw AppError("Invalid API Base URL") }
 
   var messages: [[String: Any]] = []
   if !systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -283,7 +283,7 @@ func executeOpenAiApiTurn(
       onProgress(clean)
       return clean
     }
-    throw AppError("API 返回 JSON 缺少有效回复内容")
+    throw AppError("API JSON response is missing valid reply content")
   }
 
   var acc = ""
@@ -325,7 +325,7 @@ func executeOpenAiApiTurn(
     }
   }
   let finalOut = acc.trimmingCharacters(in: .whitespacesAndNewlines)
-  guard !finalOut.isEmpty else { throw AppError("模型 API 未返回有效回复") }
+  guard !finalOut.isEmpty else { throw AppError("Model API did not return a valid reply") }
   if sawExactUsage {
     onUsage?(ExternalApiUsage(inputTokens: exactIn, outputTokens: exactOut, totalTokens: exactTot, exact: true))
   } else {
@@ -431,7 +431,7 @@ func executeLocalCliTurn(
         } catch {
           outPipe.fileHandleForReading.readabilityHandler = nil
           errPipe.fileHandleForReading.readabilityHandler = nil
-          cont.resume(throwing: AppError("启动本地 CLI「\(agent.command)」失败：\(error.localizedDescription)"))
+          cont.resume(throwing: AppError("Failed to start local CLI “\(agent.command)”: \(error.localizedDescription)"))
           return
         }
 
@@ -456,7 +456,7 @@ func executeLocalCliTurn(
           outPipe.fileHandleForReading.readabilityHandler = nil
           errPipe.fileHandleForReading.readabilityHandler = nil
           proc.terminate()
-          cont.resume(throwing: AppError("本地 CLI 执行超时（120 秒）"))
+          cont.resume(throwing: AppError("Local CLI execution timed out (120 seconds)"))
           return
         }
         outPipe.fileHandleForReading.readabilityHandler = nil
@@ -476,7 +476,7 @@ func executeLocalCliTurn(
           onProgress(outText)
           cont.resume(returning: outText)
         } else {
-          let msg = errText.isEmpty ? "本地 CLI 退出码 \(proc.terminationStatus)，未输出有效内容" : String(errText.prefix(240))
+          let msg = errText.isEmpty ? "Local CLI exited with code \(proc.terminationStatus) and produced no valid output" : String(errText.prefix(240))
           cont.resume(throwing: AppError(msg))
         }
       }
@@ -593,7 +593,7 @@ private func isForbiddenWebhookHost(_ host: String) -> Bool {
 private func validateResolvedWebhookHost(_ host: String, port: Int) throws {
   let cleanHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
   if isForbiddenWebhookHost(cleanHost) {
-    throw AppError("出于 SSRF 安全限制，Webhook 仅允许公网 HTTPS 地址")
+    throw AppError("For SSRF safety, webhooks may only use public HTTPS addresses")
   }
   var hints = addrinfo()
   hints.ai_socktype = SOCK_STREAM
@@ -601,7 +601,7 @@ private func validateResolvedWebhookHost(_ host: String, port: Int) throws {
   var res: UnsafeMutablePointer<addrinfo>?
   let rc = getaddrinfo(cleanHost, String(port), &hints, &res)
   guard rc == 0, let head = res else {
-    throw AppError("Webhook 域名解析失败，已拒绝请求")
+    throw AppError("Webhook domain resolution failed; request rejected")
   }
   defer { freeaddrinfo(head) }
   var resolvedCount = 0
@@ -610,13 +610,13 @@ private func validateResolvedWebhookHost(_ host: String, port: Int) throws {
     if let sa = info.pointee.ai_addr {
       resolvedCount += 1
       if isForbiddenSockaddr(sa) {
-        throw AppError("出于 SSRF 安全限制，Webhook 解析到内网或保留地址，已拒绝请求")
+        throw AppError("For SSRF safety, the webhook resolved to a private or reserved address; request rejected")
       }
     }
     cursor = info.pointee.ai_next
   }
   if resolvedCount == 0 {
-    throw AppError("Webhook 未解析到任何公网地址")
+    throw AppError("Webhook did not resolve to any public address")
   }
 }
 
@@ -626,7 +626,7 @@ func executePluginWebhook(action: PluginWebhookAction, input: String, account: S
         templateBase.scheme?.lowercased() == "https",
         let templateHost = templateBase.host,
         !action.url.prefix(while: { $0 != "/" && $0 != "?" && $0 != "#" }).contains("{{") else {
-    throw AppError("出于 SSRF 安全限制，Webhook 仅允许固定公网 HTTPS 主机")
+    throw AppError("For SSRF safety, webhooks may only use fixed public HTTPS hosts")
   }
   let encodedInput = input.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
   let encodedAccount = account.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
@@ -636,7 +636,7 @@ func executePluginWebhook(action: PluginWebhookAction, input: String, account: S
         endpoint.scheme?.lowercased() == "https",
         let host = endpoint.host,
         host.lowercased() == templateHost.lowercased() else {
-    throw AppError("出于 SSRF 安全限制，Webhook 仅允许公网 HTTPS 地址")
+    throw AppError("For SSRF safety, webhooks may only use public HTTPS addresses")
   }
   let port = endpoint.port ?? 443
   try await Task.detached(priority: .userInitiated) {
@@ -664,7 +664,7 @@ func executePluginWebhook(action: PluginWebhookAction, input: String, account: S
   let (data, resp) = try await session.data(for: req)
   let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
   if (300...399).contains(code) {
-    throw AppError("Webhook 返回重定向（HTTP \(code)），出于安全策略禁止自动跟随")
+    throw AppError("Webhook returned a redirect (HTTP \(code)); automatic following is blocked by security policy")
   }
   let text = String(data: data, encoding: .utf8) ?? ""
   guard (200...299).contains(code) else { throw AppError("Webhook HTTP \(code): \(text.prefix(200))") }
@@ -673,5 +673,5 @@ func executePluginWebhook(action: PluginWebhookAction, input: String, account: S
       if let s = obj[k] as? String { return s }
     }
   }
-  return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Webhook 执行成功" : text.trimmingCharacters(in: .whitespacesAndNewlines)
+  return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Webhook executed successfully" : text.trimmingCharacters(in: .whitespacesAndNewlines)
 }
