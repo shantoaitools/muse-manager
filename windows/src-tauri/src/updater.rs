@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::Duration;
 
 const GITHUB_RELEASE_API: &str =
-  "https://api.github.com/repos/lucaisgrowing/muse-switcher/releases/latest";
+  "https://api.github.com/repos/shantoaitoolsforsmartwork/muse-manager/releases/latest";
 
 fn normalize_proxy_entry(raw: &str) -> Option<String> {
   let trimmed = raw.trim().trim_matches('"');
@@ -94,8 +94,8 @@ fn is_trusted_updater_hop(raw: &str) -> bool {
     return false;
   }
   match u.host_str() {
-    Some("api.github.com") => u.path().starts_with("/repos/lucaisgrowing/muse-switcher/"),
-    Some("github.com") => u.path().starts_with("/lucaisgrowing/muse-switcher/releases/download/"),
+    Some("api.github.com") => u.path().starts_with("/repos/shantoaitoolsforsmartwork/muse-manager/"),
+    Some("github.com") => u.path().starts_with("/shantoaitoolsforsmartwork/muse-manager/releases/download/"),
     Some("objects.githubusercontent.com" | "release-assets.githubusercontent.com") => true,
     _ => false,
   }
@@ -104,10 +104,10 @@ fn is_trusted_updater_hop(raw: &str) -> bool {
 fn build_updater_client(timeout_secs: u64, http1_only: bool, proxy_url: Option<&str>) -> Result<reqwest::Client, reqwest::Error> {
   let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
     if attempt.previous().len() >= 5 {
-      return attempt.error("更新跳转次数过多");
+      return attempt.error("Too many update redirects");
     }
     if !is_trusted_updater_hop(attempt.url().as_str()) {
-      return attempt.error("拒绝跳转到非受信任域名");
+      return attempt.error("Refusing to redirect to an untrusted domain");
     }
     attempt.follow()
   });
@@ -115,7 +115,7 @@ fn build_updater_client(timeout_secs: u64, http1_only: bool, proxy_url: Option<&
     .timeout(Duration::from_secs(timeout_secs))
     .connect_timeout(Duration::from_secs(15))
     .redirect(redirect_policy)
-    .user_agent("Muse-Switcher-Windows");
+    .user_agent("Muse-Manager-Windows");
   if http1_only {
     builder = builder.http1_only();
   }
@@ -127,16 +127,31 @@ fn build_updater_client(timeout_secs: u64, http1_only: bool, proxy_url: Option<&
   builder.build()
 }
 
-fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
-  let parse = |s: &str| -> Vec<u32> {
-    s.trim()
-      .trim_start_matches('v')
-      .split('.')
-      .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0))
-      .collect()
+// Version scheme (see UPDATING.md): "<upstream core>-custom.<n>", e.g. 1.9.9-custom.1.
+// The custom revision is a post-release revision of that core, so it sorts AFTER the
+// plain core (1.9.9 < 1.9.9-custom.1 < 1.9.9-custom.2 < 1.9.10). Plain = revision 0.
+// Mirrored in macOS Updater.swift, Android WebDavSync.kt and src/shared/version.ts.
+fn parse_version_parts(raw: &str) -> (Vec<u32>, u32) {
+  let cleaned = raw.trim().trim_start_matches(['v', 'V']);
+  let no_build = cleaned.split('+').next().unwrap_or(cleaned);
+  let (core_str, suffix) = match no_build.split_once('-') {
+    Some((core, suffix)) => (core, Some(suffix)),
+    None => (no_build, None),
   };
-  let va = parse(a);
-  let vb = parse(b);
+  let core: Vec<u32> = core_str
+    .split('.')
+    .map(|p| p.trim().parse::<u32>().unwrap_or(0))
+    .collect();
+  let revision = suffix
+    .and_then(|s| s.to_ascii_lowercase().strip_prefix("custom.").map(str::to_string))
+    .and_then(|n| n.parse::<u32>().ok())
+    .unwrap_or(0);
+  (core, revision)
+}
+
+fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+  let (va, ra) = parse_version_parts(a);
+  let (vb, rb) = parse_version_parts(b);
   let len = va.len().max(vb.len());
   for i in 0..len {
     let x = *va.get(i).unwrap_or(&0);
@@ -145,7 +160,20 @@ fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
       return x.cmp(&y);
     }
   }
-  std::cmp::Ordering::Equal
+  ra.cmp(&rb)
+}
+
+// Accept both pre-rename (Muse-Switcher-*) and post-rename (Muse-Manager-*) asset
+// names so the app rename (Change #7) cannot break in-app updates; prefer Manager.
+fn update_asset_rank(name: &str) -> u8 {
+  let n = name.to_ascii_lowercase();
+  if n.starts_with("muse-manager-") {
+    0
+  } else if n.starts_with("muse-switcher-") {
+    1
+  } else {
+    2
+  }
 }
 
 pub async fn fetch_latest_github_release(current_version: &str) -> UpdateState {
@@ -156,7 +184,7 @@ pub async fn fetch_latest_github_release(current_version: &str) -> UpdateState {
     Ok(c) => c,
     Err(e) => {
       st.status = "error".into();
-      st.message = Some(format!("检查更新失败：{e}"));
+      st.message = Some(format!("Failed to check for updates: {e}"));
       return st;
     }
   };
@@ -170,18 +198,18 @@ pub async fn fetch_latest_github_release(current_version: &str) -> UpdateState {
     Ok(r) => r,
     Err(e) => {
       st.status = "error".into();
-      st.message = Some(format!("无法连接 GitHub Releases：{e}"));
+      st.message = Some(format!("Could not connect to GitHub Releases: {e}"));
       return st;
     }
   };
   if !resp.status().is_success() {
     st.status = "error".into();
-    st.message = Some(format!("检查更新返回 HTTP {}", resp.status().as_u16()));
+    st.message = Some(format!("Update check returned HTTP {}", resp.status().as_u16()));
     return st;
   }
   let Ok(val) = resp.json::<Value>().await else {
     st.status = "error".into();
-    st.message = Some("解析版本信息失败".into());
+    st.message = Some("Failed to parse version information".into());
     return st;
   };
   let tag = val.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
@@ -194,20 +222,19 @@ pub async fn fetch_latest_github_release(current_version: &str) -> UpdateState {
   let mut asset_size: Option<i64> = None;
   let mut asset_sha256: Option<String> = None;
   if let Some(assets) = val.get("assets").and_then(|a| a.as_array()) {
+    let asset_name_of = |a: &Value| a.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let pick = assets
       .iter()
-      .find(|a| {
-        let n = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+      .filter(|a| {
+        let n = asset_name_of(a).to_lowercase();
         n.ends_with(".exe") && (n.contains("windows") || n.contains("setup"))
       })
+      .min_by_key(|a| update_asset_rank(asset_name_of(a)))
       .or_else(|| {
-        assets.iter().find(|a| {
-          a.get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_lowercase()
-            .ends_with(".exe")
-        })
+        assets
+          .iter()
+          .filter(|a| asset_name_of(a).to_lowercase().ends_with(".exe"))
+          .min_by_key(|a| update_asset_rank(asset_name_of(a)))
       });
     if let Some(a) = pick {
       dl_url = a.get("browser_download_url").and_then(|v| v.as_str()).map(String::from);
@@ -236,9 +263,9 @@ pub async fn fetch_latest_github_release(current_version: &str) -> UpdateState {
     "up_to_date".into()
   };
   st.message = Some(if has_update {
-    format!("发现新版本 v{latest}")
+    format!("New version v{latest} found")
   } else {
-    format!("当前已是最新版本 v{current_version}")
+    format!("You are already on the latest version v{current_version}")
   });
   st
 }
@@ -259,7 +286,7 @@ fn is_trusted_release_url(raw: &str) -> bool {
     return false;
   }
   match u.host_str() {
-    Some("github.com") => u.path().starts_with("/lucaisgrowing/muse-switcher/releases/download/"),
+    Some("github.com") => u.path().starts_with("/shantoaitoolsforsmartwork/muse-manager/releases/download/"),
     Some("objects.githubusercontent.com" | "release-assets.githubusercontent.com") => true,
     _ => false,
   }
@@ -269,22 +296,22 @@ async fn fetch_expected_sha256(download_url: &str, sys_proxy: Option<&str>) -> R
   let sha_url = format!("{download_url}.sha256");
   let client = build_updater_client(20, false, sys_proxy)
     .or_else(|_| build_updater_client(20, true, None))
-    .map_err(|e| format!("初始化校验客户端失败：{e}"))?;
+    .map_err(|e| format!("Failed to initialize the verification client: {e}"))?;
   let resp = client
     .get(&sha_url)
     .send()
     .await
-    .map_err(|e| format!("无法获取官方 SHA-256 校验文件：{e}"))?;
+    .map_err(|e| format!("Could not fetch the official SHA-256 checksum file: {e}"))?;
   if !resp.status().is_success() {
     return Err(format!(
-      "该版本缺少官方 .sha256 校验文件（HTTP {}），为保障安全已中止自动安装，请前往 GitHub 手动核对下载",
+      "This release is missing the official .sha256 checksum file (HTTP {}). Automatic installation was aborted for safety; please verify and download manually from GitHub",
       resp.status().as_u16()
     ));
   }
   let body = resp
     .text()
     .await
-    .map_err(|e| format!("读取 .sha256 校验文件失败：{e}"))?;
+    .map_err(|e| format!("Failed to read the .sha256 checksum file: {e}"))?;
   let first = body
     .split_whitespace()
     .next()
@@ -292,7 +319,7 @@ async fn fetch_expected_sha256(download_url: &str, sys_proxy: Option<&str>) -> R
     .trim()
     .to_ascii_lowercase();
   if first.len() != 64 || !first.chars().all(|c| c.is_ascii_hexdigit()) {
-    return Err("官方 .sha256 校验文件格式无效，已中止自动安装".into());
+    return Err("The official .sha256 checksum file has an invalid format; automatic installation was aborted".into());
   }
   Ok(first)
 }
@@ -307,10 +334,10 @@ where
   F: FnMut(f64, String),
 {
   if !is_trusted_release_url(download_url) {
-    return Err("更新下载地址非受信任的 GitHub 官方域名，已拦截".into());
+    return Err("The update download URL is not a trusted official GitHub domain and was blocked".into());
   }
-  let out_path = std::env::temp_dir().join(format!("Muse-Switcher-Update-{}.exe", now_ms()));
-  let mut last_err = String::from("下载更新包失败");
+  let out_path = std::env::temp_dir().join(format!("Muse-Manager-Update-{}.exe", now_ms()));
+  let mut last_err = String::from("Failed to download the update package");
   let mut downloaded_ok = false;
   let mut actual_sha256 = String::new();
 
@@ -318,14 +345,14 @@ where
   let expected_sha256 = match expected_sha256_hint.and_then(parse_github_sha256_digest) {
     Some(valid) => valid,
     None => {
-      on_progress(0.02, "正在获取官方 SHA-256 校验指纹…".into());
+      on_progress(0.02, "Fetching the official SHA-256 checksum…".into());
       fetch_expected_sha256(download_url, sys_proxy.as_deref()).await?
     }
   };
 
   for attempt in 1..=3 {
     if attempt > 1 {
-      on_progress(0.05, format!("网络波动，正在第 {attempt} 次重试下载…"));
+      on_progress(0.05, format!("Network hiccup; retrying the download (attempt {attempt})…"));
       tokio::time::sleep(Duration::from_millis(900)).await;
     }
     let _ = std::fs::remove_file(&out_path);
@@ -343,12 +370,12 @@ where
     let resp = match client.get(download_url).send().await {
       Ok(r) => r,
       Err(e) => {
-        last_err = format!("下载更新包失败：{e}");
+        last_err = format!("Failed to download the update package: {e}");
         continue;
       }
     };
     if !resp.status().is_success() {
-      last_err = format!("下载返回 HTTP {}", resp.status().as_u16());
+      last_err = format!("Download returned HTTP {}", resp.status().as_u16());
       continue;
     }
     let total = resp
@@ -358,7 +385,7 @@ where
       .unwrap_or(0);
     let mut file = match File::create(&out_path) {
       Ok(f) => f,
-      Err(e) => return Err(format!("创建临时安装文件失败：{e}")),
+      Err(e) => return Err(format!("Failed to create the temporary installer file: {e}")),
     };
     let mut downloaded: i64 = 0;
     let mut hasher = Sha256::new();
@@ -380,14 +407,14 @@ where
           };
           let mb = (downloaded as f64) / (1024.0 * 1024.0);
           let label = if via_proxy {
-            format!("正在通过系统代理下载 Windows 安装包（{mb:.1} MB）…")
+            format!("Downloading the Windows installer via the system proxy ({mb:.1} MB)…")
           } else {
-            format!("正在下载 Windows 安装包（{mb:.1} MB）…")
+            format!("Downloading the Windows installer ({mb:.1} MB)…")
           };
           on_progress(prog, label);
         }
         Err(e) => {
-          stream_err = Some(format!("下载中断：{e}"));
+          stream_err = Some(format!("Download interrupted: {e}"));
           break;
         }
       }
@@ -405,26 +432,67 @@ where
         break;
       }
       last_err = format!(
-        "安装包 SHA-256 校验失败（期望 {}…，实际 {}…），文件可能被篡改或下载损坏",
+        "Installer SHA-256 verification failed (expected {}…, got {}…); the file may have been tampered with or corrupted during download",
         &expected_sha256[..12],
         &actual_sha256[..12]
       );
       continue;
     }
-    last_err = format!("下载文件不完整（仅 {downloaded} 字节）");
+    last_err = format!("Downloaded file is incomplete (only {downloaded} bytes)");
   }
 
   if !downloaded_ok {
     let _ = std::fs::remove_file(&out_path);
     return Err(last_err);
   }
-  on_progress(0.99, format!("SHA-256 校验通过（{}…），正在自动静默覆盖升级…", &actual_sha256[..10]));
+  on_progress(0.99, format!("SHA-256 verified ({}…); silently upgrading in place…", &actual_sha256[..10]));
   // /P = Tauri NSIS passive mode (progress bar only, no Next/Finish clicks);
-  // /R = automatically relaunch Muse Switcher after upgrade completes.
+  // /R = automatically relaunch Muse Manager after upgrade completes.
   Command::new(&out_path)
     .arg("/P")
     .arg("/R")
     .spawn()
-    .map_err(|e| format!("无法启动安装程序：{e}"))?;
+    .map_err(|e| format!("Could not launch the installer: {e}"))?;
   Ok(out_path)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::cmp::Ordering;
+
+  #[test]
+  fn custom_revision_sorts_after_plain_core() {
+    assert_eq!(compare_semver("1.9.9-custom.1", "1.9.9"), Ordering::Greater);
+    assert_eq!(compare_semver("1.9.9", "1.9.9-custom.1"), Ordering::Less);
+    assert_eq!(compare_semver("v1.9.9-custom.2", "1.9.9-custom.1"), Ordering::Greater);
+    assert_eq!(compare_semver("1.9.9-custom.1", "1.9.9-custom.1"), Ordering::Equal);
+    assert_eq!(compare_semver("1.9.10-custom.1", "1.9.9-custom.9"), Ordering::Greater);
+    assert_eq!(compare_semver("1.10.0", "1.9.9-custom.9"), Ordering::Greater);
+    assert_eq!(compare_semver("1.9.9", "1.9.9"), Ordering::Equal);
+  }
+
+  #[test]
+  fn asset_rank_prefers_manager_then_switcher() {
+    assert!(update_asset_rank("Muse-Manager-1.9.9-custom.1-Windows-x64-setup.exe")
+      < update_asset_rank("Muse-Switcher-1.9.9-Windows-x64-setup.exe"));
+    assert!(update_asset_rank("Muse-Switcher-1.9.9-Windows-x64-setup.exe")
+      < update_asset_rank("other-setup.exe"));
+  }
+
+  #[test]
+  fn trusted_urls_are_scoped_to_our_repo() {
+    assert!(is_trusted_updater_hop(
+      "https://api.github.com/repos/shantoaitoolsforsmartwork/muse-manager/releases/latest"
+    ));
+    assert!(is_trusted_release_url(
+      "https://github.com/shantoaitoolsforsmartwork/muse-manager/releases/download/v1.9.9-custom.1/Muse-Switcher-1.9.9-custom.1-Windows-x64-setup.exe"
+    ));
+    assert!(!is_trusted_release_url(
+      "https://github.com/lucaisgrowing/muse-switcher/releases/download/v1.9.9/Muse-Switcher-1.9.9-Windows-x64-setup.exe"
+    ));
+    assert!(!is_trusted_updater_hop(
+      "https://api.github.com/repos/lucaisgrowing/muse-switcher/releases/latest"
+    ));
+  }
 }

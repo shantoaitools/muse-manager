@@ -44,7 +44,7 @@ fn make_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     .timeout(Duration::from_secs(timeout_secs))
     .redirect(reqwest::redirect::Policy::none())
     .build()
-    .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))
+    .map_err(|e| format!("Failed to initialize the HTTP client: {e}"))
 }
 
 pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
@@ -152,7 +152,7 @@ pub fn sanitize_vault_subdir(raw: &str) -> String {
 pub fn remaining_quota_percent(acc: &MuseAccountRecord) -> Option<i32> {
   if let Some(d) = &acc.quota_detail {
     let lower = d.plan_value.to_ascii_lowercase();
-    if d.plan_value.contains("无限") || lower.contains("unlimited") || d.plan_value.contains('∞') {
+    if lower.contains("unlimited") || d.plan_value.contains('∞') {
       return Some(100);
     }
     if let Some(used) = d.plan_used_percent {
@@ -324,10 +324,10 @@ pub fn build_account_vault_documents(
   let trimmed_soul = soul_md.trim();
   let soul_body = if trimmed_soul.is_empty() {
     format!(
-      "# Soul · {}\n\n- 账号别名：{}\n- 备注：{}\n- 角色定位：通用 AI 协作助手（可在 Muse Switcher 共享接力库中自定义人设与长期记忆）\n",
+      "# Soul · {}\n\n- Account alias: {}\n- Note: {}\n- Role: general-purpose AI collaboration assistant (customize the persona and long-term memory in the Muse Manager shared handoff vault)\n",
       account.alias,
       account.alias,
-      if account.note.is_empty() { "无" } else { &account.note }
+      if account.note.is_empty() { "None" } else { &account.note }
     )
   } else {
     format!("{trimmed_soul}\n")
@@ -398,7 +398,7 @@ pub fn build_account_vault_documents(
     account.alias,
     account.id,
     if conv_body.is_empty() {
-      "_暂无最近会话摘录（打开该账号页面后再次备份可自动抓取最新对话进度）。_".to_string()
+      "_No recent conversation excerpt yet (open this account's page and back up again to capture the latest conversation progress automatically)._".to_string()
     } else {
       truncate_chars(conv_body, 8000)
     }
@@ -422,39 +422,39 @@ pub fn build_peer_share_prompt(
   tasks: Option<&str>,
 ) -> String {
   let mut sections = vec![
-    format!("【跨账号共享记忆同步 · 来源：{source_alias}】"),
-    "请先吸收以下来自协作账号的最新共享档案，再结合当前会话继续执行任务：".to_string(),
+    format!("[Cross-account shared memory sync · Source: {source_alias}]"),
+    "First absorb the latest shared profile from the collaborating account below, then continue the task in the current session:".to_string(),
     String::new(),
   ];
   if rule.include_soul {
     if let Some(s) = soul.map(str::trim).filter(|s| !s.is_empty()) {
-      sections.push("## 1. 共享人设与记忆 (soul.md)".into());
+      sections.push("## 1. Shared persona and memory (soul.md)".into());
       sections.push(truncate_chars(s, 2800));
       sections.push(String::new());
     }
   }
   if rule.include_skills {
     if let Some(s) = skills.map(str::trim).filter(|s| !s.is_empty()) {
-      sections.push("## 2. 共享技能清单 (skills.md)".into());
+      sections.push("## 2. Shared skills list (skills.md)".into());
       sections.push(truncate_chars(s, 2800));
       sections.push(String::new());
     }
   }
   if rule.include_agents {
     if let Some(s) = agents.map(str::trim).filter(|s| !s.is_empty()) {
-      sections.push("## 3. 共享 Agent 与指令 (agents.md)".into());
+      sections.push("## 3. Shared agents and instructions (agents.md)".into());
       sections.push(truncate_chars(s, 1800));
       sections.push(String::new());
     }
   }
   if rule.include_tasks {
     if let Some(s) = tasks.map(str::trim).filter(|s| !s.is_empty()) {
-      sections.push("## 4. 最新任务进度 (tasks.md)".into());
+      sections.push("## 4. Latest task progress (tasks.md)".into());
       sections.push(truncate_chars(s, 4000));
       sections.push(String::new());
     }
   }
-  sections.push("请简短确认你已接收到以上共享上下文，并准备接手或协同推进下一步工作。".into());
+  sections.push("Briefly confirm that you have received the shared context above and are ready to take over or help advance the next step.".into());
   sections.join("\n")
 }
 
@@ -475,12 +475,12 @@ pub fn build_emergency_handoff_markdown(
   let s_skills = skills_summary.trim();
   let s_conv = conversation_context.trim();
   format!(
-    "---\ntaskId: {task_id}\nsourceAccountId: {source_account_id}\nsourceAccountAlias: {safe_alias}\ntargetAccountId: {}\ncreatedAtMs: {created_at_ms}\ncreatedAt: {}\nreason: {safe_reason}\n---\n\n# 紧急任务接力包 · 来自「{safe_alias}」\n\n> 触发原因：{safe_reason}\n\n## 账号人设与原则 (soul.md)\n{}\n\n## 关联技能 (skills)\n{}\n\n## 当前任务上下文与未完成进度\n{}\n\n---\n请作为接棒账号立即无缝承接上述未完成任务，从断点处继续推进并直接输出下一步进展。\n",
+    "---\ntaskId: {task_id}\nsourceAccountId: {source_account_id}\nsourceAccountAlias: {safe_alias}\ntargetAccountId: {}\ncreatedAtMs: {created_at_ms}\ncreatedAt: {}\nreason: {safe_reason}\n---\n\n# Emergency task handoff package · From "{safe_alias}"\n\n> Trigger reason: {safe_reason}\n\n## Account persona and principles (soul.md)\n{}\n\n## Related skills (skills)\n{}\n\n## Current task context and unfinished progress\n{}\n\n---\nAs the receiving account, seamlessly take over the unfinished task above right away, continue from the breakpoint, and directly output the next progress.\n",
     target_account_id.unwrap_or(""),
     format_utc_iso(created_at_ms),
-    if s_soul.is_empty() { "_未配置自定义 soul.md_".into() } else { truncate_chars(s_soul, 2400) },
-    if s_skills.is_empty() { "_无附加技能_".into() } else { truncate_chars(s_skills, 2000) },
-    if s_conv.is_empty() { "_未抓取到正文，请根据提示继续执行_".into() } else { truncate_chars(s_conv, 6000) },
+    if s_soul.is_empty() { "_No custom soul.md configured_".into() } else { truncate_chars(s_soul, 2400) },
+    if s_skills.is_empty() { "_No additional skills_".into() } else { truncate_chars(s_skills, 2000) },
+    if s_conv.is_empty() { "_No body text captured; continue based on the prompt_".into() } else { truncate_chars(s_conv, 6000) },
   )
 }
 
@@ -530,7 +530,7 @@ pub fn parse_emergency_task_markdown(file_name: &str, raw: &str, status: &str) -
       .get("sourceAccountAlias")
       .filter(|s| !s.is_empty())
       .cloned()
-      .unwrap_or_else(|| "外部投递".into()),
+      .unwrap_or_else(|| "External delivery".into()),
     target_account_id: target_id,
     title: heading,
     created_at_ms: meta
@@ -627,22 +627,22 @@ fn resolve_deepest_existing_ancestor(p: &Path) -> Result<PathBuf, String> {
 pub fn resolve_safe_local_vault_root(raw_path: &str, create_if_missing: bool) -> Result<PathBuf, String> {
   let trimmed = raw_path.trim();
   if trimmed.is_empty() {
-    return Err("请先选择一个本地共享目录（如 Google Drive / OneDrive 同步文件夹）".into());
+    return Err("Select a local shared directory first (e.g. a Google Drive / OneDrive sync folder)".into());
   }
   // Explicitly block UNC / verbatim / device namespace paths before touching FS (prevents SMB NTLM leak)
   if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
-    return Err("不允许使用网络共享 UNC 或设备路径作为本地共享库目录".into());
+    return Err("Network-share UNC or device paths cannot be used as the local shared vault directory".into());
   }
   let p = PathBuf::from(trimmed);
   if !p.is_absolute() {
-    return Err("共享目录必须是绝对路径".into());
+    return Err("Shared directory must be an absolute path".into());
   }
   for comp in p.components() {
     match comp {
-      Component::ParentDir => return Err("共享目录路径不能包含 ..".into()),
+      Component::ParentDir => return Err("Shared directory path must not contain ..".into()),
       Component::Prefix(pref) => {
         if !matches!(pref.kind(), Prefix::Disk(_)) {
-          return Err("仅支持本地磁盘路径（不允许 UNC / 设备命名空间路径）".into());
+          return Err("Only local disk paths are supported (UNC / device namespace paths are not allowed)".into());
         }
       }
       _ => {}
@@ -650,19 +650,19 @@ pub fn resolve_safe_local_vault_root(raw_path: &str, create_if_missing: bool) ->
   }
   let pre_resolved = resolve_deepest_existing_ancestor(&p)?;
   if is_forbidden_root(&pre_resolved) {
-    return Err("不能选择系统目录、磁盘根目录或用户主目录作为共享库路径，请选择专用子目录".into());
+    return Err("System directories, drive roots, or the user home directory cannot be used as the shared vault path; choose a dedicated subdirectory".into());
   }
   if create_if_missing {
-    fs::create_dir_all(&p).map_err(|e| format!("无法创建共享库目录：{e}"))?;
-    let canon = fs::canonicalize(&p).map_err(|e| format!("无法规范化共享库目录：{e}"))?;
+    fs::create_dir_all(&p).map_err(|e| format!("Could not create the shared vault directory: {e}"))?;
+    let canon = fs::canonicalize(&p).map_err(|e| format!("Could not canonicalize the shared vault directory: {e}"))?;
     if is_forbidden_root(&canon) {
-      return Err("共享目录解析后位于受保护路径，已拒绝访问".into());
+      return Err("The shared directory resolves to a protected path; access denied".into());
     }
     Ok(canon)
   } else if p.exists() {
-    let canon = fs::canonicalize(&p).map_err(|e| format!("无法规范化共享库目录：{e}"))?;
+    let canon = fs::canonicalize(&p).map_err(|e| format!("Could not canonicalize the shared vault directory: {e}"))?;
     if is_forbidden_root(&canon) {
-      return Err("共享目录解析后位于受保护路径，已拒绝访问".into());
+      return Err("The shared directory resolves to a protected path; access denied".into());
     }
     Ok(canon)
   } else {
@@ -677,7 +677,7 @@ fn is_symlink_path(p: &Path) -> bool {
 }
 
 fn ensure_local_child(root: &Path, components: &[&str], create_parents: bool) -> Result<PathBuf, String> {
-  let canon_root = fs::canonicalize(root).map_err(|e| format!("校验根目录失败：{e}"))?;
+  let canon_root = fs::canonicalize(root).map_err(|e| format!("Failed to validate the root directory: {e}"))?;
   let mut cur = canon_root.clone();
   for (idx, comp) in components.iter().enumerate() {
     if comp.is_empty()
@@ -687,88 +687,88 @@ fn ensure_local_child(root: &Path, components: &[&str], create_parents: bool) ->
       || comp.contains('\\')
       || comp.contains('\0')
     {
-      return Err(format!("检测到非法路径段：{comp}"));
+      return Err(format!("Illegal path segment detected: {comp}"));
     }
     cur.push(comp);
     if is_symlink_path(&cur) {
-      return Err(format!("检测到符号链接（已拒绝越界读写）：{comp}"));
+      return Err(format!("Symbolic link detected (out-of-bounds read/write denied): {comp}"));
     }
     let is_last = idx + 1 == components.len();
     if !is_last {
       if create_parents {
         if let Err(err) = fs::create_dir(&cur) {
           if err.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(format!("创建子目录失败：{err}"));
+            return Err(format!("Failed to create subdirectory: {err}"));
           }
         }
         if !cur.is_dir() {
-          return Err(format!("共享库路径中存在同名文件冲突：{comp}"));
+          return Err(format!("A file with the same name conflicts in the shared vault path: {comp}"));
         }
       } else if !cur.exists() {
         return Ok(cur);
       }
-      let canon = fs::canonicalize(&cur).map_err(|e| format!("校验目录失败：{e}"))?;
+      let canon = fs::canonicalize(&cur).map_err(|e| format!("Failed to validate the directory: {e}"))?;
       if !canon.starts_with(&canon_root) {
-        return Err("目标路径超出共享库目录边界".into());
+        return Err("Target path is outside the shared vault directory boundary".into());
       }
     }
   }
-  let parent = cur.parent().ok_or_else(|| "无效目标路径".to_string())?;
+  let parent = cur.parent().ok_or_else(|| "Invalid target path".to_string())?;
   if parent.exists() {
-    let canon_parent = fs::canonicalize(parent).map_err(|e| format!("校验目录失败：{e}"))?;
+    let canon_parent = fs::canonicalize(parent).map_err(|e| format!("Failed to validate the directory: {e}"))?;
     if !canon_parent.starts_with(&canon_root) {
-      return Err("目标路径超出共享库目录边界".into());
+      return Err("Target path is outside the shared vault directory boundary".into());
     }
   }
   Ok(cur)
 }
 
 fn read_limited_file_no_symlink(root: &Path, path: &Path) -> Result<String, String> {
-  let sym_meta = fs::symlink_metadata(path).map_err(|e| format!("读取文件属性失败：{e}"))?;
+  let sym_meta = fs::symlink_metadata(path).map_err(|e| format!("Failed to read file attributes: {e}"))?;
   if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
-    return Err("检测到符号链接或非普通文件，已拒绝读取".into());
+    return Err("Symbolic link or non-regular file detected; read denied".into());
   }
-  let canon_root = fs::canonicalize(root).map_err(|e| format!("校验根目录失败：{e}"))?;
-  let canon_file = fs::canonicalize(path).map_err(|e| format!("校验文件边界失败：{e}"))?;
+  let canon_root = fs::canonicalize(root).map_err(|e| format!("Failed to validate the root directory: {e}"))?;
+  let canon_file = fs::canonicalize(path).map_err(|e| format!("Failed to validate the file boundary: {e}"))?;
   if !canon_file.starts_with(&canon_root) {
-    return Err("目标文件超出共享库目录边界".into());
+    return Err("Target file is outside the shared vault directory boundary".into());
   }
-  let file = File::open(&canon_file).map_err(|e| format!("打开共享文件失败：{e}"))?;
-  let meta = file.metadata().map_err(|e| format!("读取文件大小失败：{e}"))?;
+  let file = File::open(&canon_file).map_err(|e| format!("Failed to open the shared file: {e}"))?;
+  let meta = file.metadata().map_err(|e| format!("Failed to read the file size: {e}"))?;
   if meta.len() as usize > MAX_FILE_BYTES {
-    return Err("共享文件超过 512KB 安全上限".into());
+    return Err("Shared file exceeds the 512 KB safety limit".into());
   }
   let mut buf = Vec::new();
   file
     .take((MAX_FILE_BYTES + 1) as u64)
     .read_to_end(&mut buf)
-    .map_err(|e| format!("读取共享文件失败：{e}"))?;
+    .map_err(|e| format!("Failed to read the shared file: {e}"))?;
   if buf.len() > MAX_FILE_BYTES {
-    return Err("共享文件超过 512KB 安全上限".into());
+    return Err("Shared file exceeds the 512 KB safety limit".into());
   }
   Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn write_atomic_no_symlink(dest: &Path, content: &str) -> Result<(), String> {
   if is_symlink_path(dest) {
-    return Err("目标文件为符号链接，已拒绝覆盖".into());
+    return Err("Target file is a symbolic link; overwrite denied".into());
   }
-  let parent = dest.parent().ok_or_else(|| "无效目标目录".to_string())?;
+  let parent = dest.parent().ok_or_else(|| "Invalid target directory".to_string())?;
   let tmp = parent.join(format!(".muse-vault-tmp-{}", uuid::Uuid::new_v4().simple()));
   {
     let mut f = OpenOptions::new()
       .write(true)
       .create_new(true)
       .open(&tmp)
-      .map_err(|e| format!("创建临时写入文件失败：{e}"))?;
+      .map_err(|e| format!("Failed to create the temporary write file: {e}"))?;
     if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
       let _ = fs::remove_file(&tmp);
-      return Err(format!("写入临时文件失败：{e}"));
+      return Err(format!("Failed to write the temporary file: {e}"));
     }
   }
   if is_symlink_path(dest) {
     let _ = fs::remove_file(&tmp);
-    return Err("目标文件为符号链接，已拒绝覆盖".into());
+    return Err("Target file is a symbolic link; overwrite denied".into());
   }
   // On Windows fs::rename fails if dest exists; remove regular file first then rename
   if dest.exists() {
@@ -776,7 +776,7 @@ fn write_atomic_no_symlink(dest: &Path, content: &str) -> Result<(), String> {
   }
   if let Err(e) = fs::rename(&tmp, dest) {
     let _ = fs::remove_file(&tmp);
-    return Err(format!("保存共享文件失败：{e}"));
+    return Err(format!("Failed to save the shared file: {e}"));
   }
   Ok(())
 }
@@ -790,17 +790,17 @@ async fn read_response_bounded(
 ) -> Result<Vec<u8>, String> {
   if let Some(len) = resp.content_length() {
     if len as usize > max_bytes {
-      return Err(format!("远端响应体超过 {}KB 安全上限", max_bytes / 1024));
+      return Err(format!("Remote response body exceeds the {} KB safety limit", max_bytes / 1024));
     }
   }
   let mut out = Vec::new();
   while let Some(chunk) = resp
     .chunk()
     .await
-    .map_err(|e| redact_secrets(&format!("读取响应失败：{e}"), secrets))?
+    .map_err(|e| redact_secrets(&format!("Failed to read the response: {e}"), secrets))?
   {
     if out.len().saturating_add(chunk.len()) > max_bytes {
-      return Err(format!("远端响应体超过 {}KB 安全上限", max_bytes / 1024));
+      return Err(format!("Remote response body exceeds the {} KB safety limit", max_bytes / 1024));
     }
     out.extend_from_slice(&chunk);
   }
@@ -843,14 +843,14 @@ fn webdav_secret_list(webdav: &WebDavConfig) -> Vec<String> {
 fn resolve_webdav_base_and_subdir(webdav: &WebDavConfig, subdir: &str) -> Result<(Url, Vec<String>, Url), String> {
   let base_raw = webdav.url.trim();
   let mut parsed =
-    Url::parse(base_raw).map_err(|_| "请先在「加密备份与云同步」中配置有效的 WebDAV 地址".to_string())?;
+    Url::parse(base_raw).map_err(|_| "Configure a valid WebDAV address under "Encrypted backup & cloud sync" first".to_string())?;
   let host = parsed.host_str().unwrap_or("");
   if host.is_empty() {
-    return Err("WebDAV 地址缺少主机名".into());
+    return Err("WebDAV address is missing a hostname".into());
   }
   let scheme = parsed.scheme();
   if !(scheme == "https" || (scheme == "http" && is_strict_lan_host(host))) {
-    return Err("公网 WebDAV 仅支持 HTTPS（局域网地址支持 HTTP）".into());
+    return Err("Public WebDAV only supports HTTPS (HTTP is allowed for LAN addresses)".into());
   }
   parsed.set_query(None);
   parsed.set_fragment(None);
@@ -863,7 +863,7 @@ fn resolve_webdav_base_and_subdir(webdav: &WebDavConfig, subdir: &str) -> Result
   {
     let mut segs = root
       .path_segments_mut()
-      .map_err(|_| "WebDAV URL 路径无效".to_string())?;
+      .map_err(|_| "Invalid WebDAV URL path".to_string())?;
     segs.pop_if_empty();
     for s in &sub_segments {
       segs.push(s);
@@ -877,7 +877,7 @@ fn join_url_segments(base: &Url, extra: &[&str]) -> Result<Url, String> {
   {
     let mut segs = out
       .path_segments_mut()
-      .map_err(|_| "构造 WebDAV URL 失败".to_string())?;
+      .map_err(|_| "Failed to build the WebDAV URL".to_string())?;
     segs.pop_if_empty();
     for s in extra {
       segs.push(s);
@@ -891,7 +891,7 @@ fn join_url_dir(base: &Url, extra: &[&str]) -> Result<Url, String> {
   {
     let mut segs = out
       .path_segments_mut()
-      .map_err(|_| "构造 WebDAV 目录 URL 失败".to_string())?;
+      .map_err(|_| "Failed to build the WebDAV directory URL".to_string())?;
     segs.pop_if_empty();
     segs.push("");
   }
@@ -939,9 +939,9 @@ async fn webdav_put(client: &reqwest::Client, url: &Url, text: &str, webdav: &We
   let resp = req
     .send()
     .await
-    .map_err(|e| redact_secrets(&format!("WebDAV 写入失败：{e}"), &secrets))?;
+    .map_err(|e| redact_secrets(&format!("WebDAV write failed: {e}"), &secrets))?;
   if !resp.status().is_success() {
-    return Err(format!("WebDAV 写入失败（HTTP {}）", resp.status().as_u16()));
+    return Err(format!("WebDAV write failed (HTTP {})", resp.status().as_u16()));
   }
   Ok(())
 }
@@ -956,12 +956,12 @@ async fn webdav_get(client: &reqwest::Client, url: &Url, webdav: &WebDavConfig) 
   let resp = req
     .send()
     .await
-    .map_err(|e| redact_secrets(&format!("WebDAV 读取失败：{e}"), &secrets))?;
+    .map_err(|e| redact_secrets(&format!("WebDAV read failed: {e}"), &secrets))?;
   if resp.status().as_u16() == 404 {
     return Ok(None);
   }
   if !resp.status().is_success() {
-    return Err(format!("WebDAV 读取失败（HTTP {}）", resp.status().as_u16()));
+    return Err(format!("WebDAV read failed (HTTP {})", resp.status().as_u16()));
   }
   let bytes = read_response_bounded(resp, MAX_FILE_BYTES, &secrets).await?;
   Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
@@ -1054,13 +1054,13 @@ async fn webdav_list_pending(
   let resp = req
     .send()
     .await
-    .map_err(|e| redact_secrets(&format!("WebDAV 列举失败：{e}"), &secrets))?;
+    .map_err(|e| redact_secrets(&format!("WebDAV listing failed: {e}"), &secrets))?;
   let code = resp.status().as_u16();
   if code == 404 {
     return Ok(Vec::new());
   }
   if !(200..=299).contains(&code) && code != 207 {
-    return Err(format!("WebDAV 列举目录失败（HTTP {code}）"));
+    return Err(format!("WebDAV directory listing failed (HTTP {code})"));
   }
   let bytes = read_response_bounded(resp, MAX_PROPFIND_BYTES, &secrets).await?;
   let xml = String::from_utf8_lossy(&bytes);
@@ -1076,15 +1076,15 @@ fn escape_drive_query(val: &str) -> String {
 fn require_drive_token(cfg: &RelayVaultConfig) -> Result<String, String> {
   let tok = cfg.google_drive_access_token.trim().to_string();
   if tok.len() < 12 {
-    return Err("请先填写有效的 Google Drive OAuth Access Token（或改用「本地同步目录」直接指向 Google Drive 桌面版文件夹）".into());
+    return Err("Enter a valid Google Drive OAuth access token first (or use a "local sync directory" pointing directly at the Google Drive desktop folder)".into());
   }
   Ok(tok)
 }
 
 fn make_drive_url(base: &str, suffix: &str) -> Result<Url, String> {
-  let parsed = Url::parse(&format!("{base}{suffix}")).map_err(|_| "构造 Google Drive API 地址失败".to_string())?;
+  let parsed = Url::parse(&format!("{base}{suffix}")).map_err(|_| "Failed to build the Google Drive API URL".to_string())?;
   if parsed.scheme() != "https" || parsed.host_str() != Some("www.googleapis.com") {
-    return Err("Google Drive API 主机校验失败".into());
+    return Err("Google Drive API host validation failed".into());
   }
   Ok(parsed)
 }
@@ -1101,13 +1101,13 @@ async fn drive_query_first_id(client: &reqwest::Client, query: &str, token: &str
     .bearer_auth(token)
     .send()
     .await
-    .map_err(|e| redact_token(&format!("Google Drive 查询失败：{e}"), token))?;
+    .map_err(|e| redact_token(&format!("Google Drive lookup failed: {e}"), token))?;
   let code = resp.status().as_u16();
   if code == 401 || code == 403 {
-    return Err(format!("Google Drive Token 无效或已过期（HTTP {code}），请更新 Access Token"));
+    return Err(format!("Google Drive token is invalid or expired (HTTP {code}); update the access token"));
   }
   if !resp.status().is_success() {
-    return Err(format!("Google Drive 查询失败（HTTP {code}）"));
+    return Err(format!("Google Drive lookup failed (HTTP {code})"));
   }
   let bytes = read_response_bounded(resp, MAX_FILE_BYTES, &[token]).await?;
   let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -1121,7 +1121,7 @@ async fn drive_query_first_id(client: &reqwest::Client, query: &str, token: &str
     return Ok(None);
   };
   if !is_valid_drive_id(id) {
-    return Err("Google Drive 返回了非法资源 ID".into());
+    return Err("Google Drive returned an invalid resource ID".into());
   }
   Ok(Some(id.to_string()))
 }
@@ -1165,19 +1165,19 @@ async fn drive_ensure_folder(
     .json(&body)
     .send()
     .await
-    .map_err(|e| redact_token(&format!("Google Drive 创建目录失败：{e}"), token))?;
+    .map_err(|e| redact_token(&format!("Google Drive directory creation failed: {e}"), token))?;
   let code = resp.status().as_u16();
   if !resp.status().is_success() {
-    return Err(format!("Google Drive 创建目录失败（HTTP {code}）"));
+    return Err(format!("Google Drive directory creation failed (HTTP {code})"));
   }
   let bytes = read_response_bounded(resp, MAX_FILE_BYTES, &[token]).await?;
   let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
   let id = v
     .get("id")
     .and_then(|s| s.as_str())
-    .ok_or_else(|| "Google Drive 返回的目录 ID 为空".to_string())?;
+    .ok_or_else(|| "Google Drive returned an empty directory ID".to_string())?;
   if !is_valid_drive_id(id) {
-    return Err("Google Drive 返回的目录 ID 格式无效".into());
+    return Err("Google Drive returned a directory ID with an invalid format".into());
   }
   Ok(id.to_string())
 }
@@ -1191,7 +1191,7 @@ async fn drive_resolve_root_id(
   let custom = cfg.google_drive_folder_id.trim();
   if !custom.is_empty() {
     if !is_valid_drive_id(custom) {
-      return Err("Google Drive Folder ID 格式无效".into());
+      return Err("Invalid Google Drive folder ID format".into());
     }
     return Ok(Some(custom.to_string()));
   }
@@ -1225,9 +1225,9 @@ async fn drive_upsert_markdown(
       .body(text.to_string())
       .send()
       .await
-      .map_err(|e| redact_token(&format!("Google Drive 更新文件失败：{e}"), token))?;
+      .map_err(|e| redact_token(&format!("Google Drive file update failed: {e}"), token))?;
     if !resp.status().is_success() {
-      return Err(format!("Google Drive 更新文件失败（HTTP {}）", resp.status().as_u16()));
+      return Err(format!("Google Drive file update failed (HTTP {})", resp.status().as_u16()));
     }
     return Ok(());
   }
@@ -1251,9 +1251,9 @@ async fn drive_upsert_markdown(
     .body(body)
     .send()
     .await
-    .map_err(|e| redact_token(&format!("Google Drive 上传文件失败：{e}"), token))?;
+    .map_err(|e| redact_token(&format!("Google Drive file upload failed: {e}"), token))?;
   if !resp.status().is_success() {
-    return Err(format!("Google Drive 上传文件失败（HTTP {}）", resp.status().as_u16()));
+    return Err(format!("Google Drive file upload failed (HTTP {})", resp.status().as_u16()));
   }
   Ok(())
 }
@@ -1279,16 +1279,16 @@ async fn drive_read_markdown(
     .bearer_auth(token)
     .send()
     .await
-    .map_err(|e| redact_token(&format!("Google Drive 读取失败：{e}"), token))?;
+    .map_err(|e| redact_token(&format!("Google Drive read failed: {e}"), token))?;
   let code = resp.status().as_u16();
   if code == 404 {
     return Ok(None);
   }
   if code == 401 || code == 403 {
-    return Err(format!("Google Drive Token 无效或权限不足（HTTP {code}）"));
+    return Err(format!("Google Drive token is invalid or lacks permission (HTTP {code})"));
   }
   if !resp.status().is_success() {
-    return Err(format!("Google Drive 读取文件失败（HTTP {code}）"));
+    return Err(format!("Google Drive file read failed (HTTP {code})"));
   }
   let bytes = read_response_bounded(resp, MAX_FILE_BYTES, &[token]).await?;
   Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
@@ -1321,7 +1321,7 @@ pub async fn write_account_documents(
       let client = make_http_client(25)?;
       let root_id = drive_resolve_root_id(&client, cfg, &token, true)
         .await?
-        .ok_or_else(|| "无法解析 Google Drive 根目录".to_string())?;
+        .ok_or_else(|| "Could not resolve the Google Drive root directory".to_string())?;
       let profiles_id = drive_ensure_folder(&client, "profiles", Some(&root_id), &token).await?;
       let slug_id = drive_ensure_folder(&client, &docs.slug, Some(&profiles_id), &token).await?;
       drive_upsert_markdown(&client, "soul.md", &slug_id, &docs.soul_md, &token).await?;
@@ -1404,7 +1404,7 @@ pub async fn write_emergency_task(
   webdav: &WebDavConfig,
 ) -> Result<(), String> {
   if !is_safe_vault_file_name(file_name) {
-    return Err("非法的接力任务文件名".into());
+    return Err("Invalid handoff task file name".into());
   }
   match cfg.storage_mode.as_str() {
     "webdav" => {
@@ -1421,7 +1421,7 @@ pub async fn write_emergency_task(
       let client = make_http_client(25)?;
       let root_id = drive_resolve_root_id(&client, cfg, &token, true)
         .await?
-        .ok_or_else(|| "无法解析 Google Drive 根目录".to_string())?;
+        .ok_or_else(|| "Could not resolve the Google Drive root directory".to_string())?;
       let handoff_id = drive_ensure_folder(&client, "emergency-handoff", Some(&root_id), &token).await?;
       let pending_id = drive_ensure_folder(&client, "pending", Some(&handoff_id), &token).await?;
       drive_upsert_markdown(&client, file_name, &pending_id, markdown, &token).await
@@ -1485,13 +1485,13 @@ pub async fn list_pending_emergency_tasks(
         .bearer_auth(&token)
         .send()
         .await
-        .map_err(|e| redact_token(&format!("Google Drive 列举任务失败：{e}"), &token))?;
+        .map_err(|e| redact_token(&format!("Google Drive task listing failed: {e}"), &token))?;
       let code = resp.status().as_u16();
       if code == 401 || code == 403 {
-        return Err(format!("Google Drive Token 无效或已过期（HTTP {code}）"));
+        return Err(format!("Google Drive token is invalid or expired (HTTP {code})"));
       }
       if !resp.status().is_success() {
-        return Err(format!("Google Drive 列举任务失败（HTTP {code}）"));
+        return Err(format!("Google Drive task listing failed (HTTP {code})"));
       }
       let list_bytes = read_response_bounded(resp, MAX_FILE_BYTES, &[&token]).await?;
       let v: Value = serde_json::from_slice(&list_bytes).unwrap_or(Value::Null);
@@ -1591,10 +1591,10 @@ pub async fn archive_emergency_task(
       let resp = del
         .send()
         .await
-        .map_err(|e| redact_secrets(&format!("WebDAV 清理 pending 失败：{e}"), &secrets))?;
+        .map_err(|e| redact_secrets(&format!("WebDAV pending cleanup failed: {e}"), &secrets))?;
       let code = resp.status().as_u16();
       if !(200..=299).contains(&code) && code != 404 {
-        return Err(format!("WebDAV 清理 pending 失败（HTTP {code}）"));
+        return Err(format!("WebDAV pending cleanup failed (HTTP {code})"));
       }
       Ok(())
     }
@@ -1603,7 +1603,7 @@ pub async fn archive_emergency_task(
       let client = make_http_client(25)?;
       let root_id = drive_resolve_root_id(&client, cfg, &token, true)
         .await?
-        .ok_or_else(|| "无法解析 Google Drive 根目录".to_string())?;
+        .ok_or_else(|| "Could not resolve the Google Drive root directory".to_string())?;
       let handoff_id = drive_ensure_folder(&client, "emergency-handoff", Some(&root_id), &token).await?;
       let pending_id = drive_ensure_folder(&client, "pending", Some(&handoff_id), &token).await?;
       let done_id = drive_ensure_folder(&client, "done", Some(&handoff_id), &token).await?;
@@ -1624,9 +1624,9 @@ pub async fn archive_emergency_task(
           .body("{}")
           .send()
           .await
-          .map_err(|e| redact_token(&format!("Google Drive 归档任务失败：{e}"), &token))?;
+          .map_err(|e| redact_token(&format!("Google Drive task archiving failed: {e}"), &token))?;
         if !resp.status().is_success() {
-          return Err(format!("Google Drive 归档任务失败（HTTP {}）", resp.status().as_u16()));
+          return Err(format!("Google Drive task archiving failed (HTTP {})", resp.status().as_u16()));
         }
       }
       Ok(())
@@ -1636,7 +1636,7 @@ pub async fn archive_emergency_task(
       let src = ensure_local_child(&root, &["emergency-handoff", "pending", file_name], false)?;
       let dst = ensure_local_child(&root, &["emergency-handoff", "done", file_name], true)?;
       if is_symlink_path(&src) || is_symlink_path(&dst) {
-        return Err("检测到符号链接，已拒绝归档操作".into());
+        return Err("Symbolic link detected; archive operation denied".into());
       }
       if src.exists() {
         if dst.exists() {
@@ -1644,7 +1644,7 @@ pub async fn archive_emergency_task(
         }
         if fs::rename(&src, &dst).is_err() {
           write_atomic_no_symlink(&dst, markdown)?;
-          fs::remove_file(&src).map_err(|e| format!("删除 pending 文件失败：{e}"))?;
+          fs::remove_file(&src).map_err(|e| format!("Failed to delete the pending file: {e}"))?;
         }
       } else {
         write_atomic_no_symlink(&dst, markdown)?;

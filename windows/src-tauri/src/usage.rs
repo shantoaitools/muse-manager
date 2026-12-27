@@ -418,7 +418,7 @@ mod tests {
     let dir = std::env::temp_dir().join(format!("muse-usage-test-{}", now_ms()));
     let _ = fs::create_dir_all(&dir);
     let tracker = UsageTracker::new(&dir);
-    tracker.record_muse_turn("acc1", "Alpha", "hello world", "你好世界");
+    tracker.record_muse_turn("acc1", "Alpha", "hello world", "hello world");
     tracker.record_muse_quota("acc1", "Alpha", 10);
     tracker.record_muse_quota("acc1", "Alpha", 18);
     tracker.record_byok(

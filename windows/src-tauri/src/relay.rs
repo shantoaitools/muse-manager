@@ -170,30 +170,30 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
   let Some((ws_base, http_base)) = normalize_relay_base_url(raw_url) else {
     steps.push(json!({
       "id": "format",
-      "label": "中继地址格式",
+      "label": "Relay address format",
       "ok": false,
-      "detail": "地址格式不正确，请填写如 wss://muse-switcher-relay.xxx.workers.dev"
+      "detail": "Incorrect address format. Enter something like wss://muse-manager-relay.xxx.workers.dev"
     }));
     return json!({
       "ok": false,
       "normalizedUrl": "",
-      "summary": "中继地址格式无效",
-      "hint": "请填写 Cloudflare Worker 部署完成后显示的 workers.dev 域名（支持直接粘贴 https:// 或 wss://）。",
+      "summary": "Invalid relay address format",
+      "hint": "Enter the workers.dev domain shown after deploying the Cloudflare Worker (pasting https:// or wss:// directly is supported).",
       "steps": steps
     });
   };
   steps.push(json!({
     "id": "format",
-    "label": "中继地址格式",
+    "label": "Relay address format",
     "ok": true,
-    "detail": format!("已规范化为 {ws_base}")
+    "detail": format!("Normalized to {ws_base}")
   }));
 
   let client = match reqwest::Client::builder().timeout(Duration::from_secs(8)).build() {
     Ok(c) => c,
     Err(e) => {
-      steps.push(json!({ "id": "health", "label": "中继服务可达性 (/health)", "ok": false, "detail": e.to_string() }));
-      return json!({ "ok": false, "normalizedUrl": ws_base, "summary": "初始化网络检测失败", "hint": "请检查系统网络配置", "steps": steps });
+      steps.push(json!({ "id": "health", "label": "Relay service reachability (/health)", "ok": false, "detail": e.to_string() }));
+      return json!({ "ok": false, "normalizedUrl": ws_base, "summary": "Failed to initialize the network check", "hint": "Check your system network configuration", "steps": steps });
     }
   };
   let t0 = std::time::Instant::now();
@@ -212,43 +212,43 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
         supports_header_auth = auth_header_cap || worker_ver >= 2;
         steps.push(json!({
           "id": "health",
-          "label": "中继服务可达性 (/health)",
+          "label": "Relay service reachability (/health)",
           "ok": true,
           "ms": ms,
           "detail": if supports_header_auth {
-            format!("已检测到 Muse Switcher 中继服务 v{worker_ver}（{ms}ms，支持 Header 鉴权）")
+            format!("Detected Muse Manager relay service v{worker_ver} ({ms} ms, header authentication supported)")
           } else {
-            format!("已检测到旧版 v1 中继 Worker（{ms}ms，建议执行 npx wrangler deploy 升级至 v2）")
+            format!("Detected a legacy v1 relay Worker ({ms} ms); run npx wrangler deploy to upgrade to v2")
           }
         }));
       } else if code == 404 {
         steps.push(json!({
           "id": "health",
-          "label": "中继服务可达性 (/health)",
+          "label": "Relay service reachability (/health)",
           "ok": false,
           "ms": ms,
-          "detail": "返回 HTTP 404（未找到中继路由）"
+          "detail": "Returned HTTP 404 (relay route not found)"
         }));
         return json!({
           "ok": false,
           "normalizedUrl": ws_base,
-          "summary": "该域名上未部署 Muse 中继服务（HTTP 404）",
-          "hint": "请确认已进入仓库的 relay-worker 目录执行 npx wrangler deploy，而不是在根目录或 Cloudflare Pages 部署。",
+          "summary": "No Muse relay service is deployed on this domain (HTTP 404)",
+          "hint": "Make sure you ran npx wrangler deploy from the repository's relay-worker directory, not from the root directory or via Cloudflare Pages.",
           "steps": steps
         });
       } else {
         steps.push(json!({
           "id": "health",
-          "label": "中继服务可达性 (/health)",
+          "label": "Relay service reachability (/health)",
           "ok": false,
           "ms": ms,
-          "detail": format!("HTTP {code}，未检测到 Muse 中继服务")
+          "detail": format!("HTTP {code}; no Muse relay service detected")
         }));
         return json!({
           "ok": false,
           "normalizedUrl": ws_base,
-          "summary": format!("中继服务返回异常（HTTP {code}）"),
-          "hint": "请检查是否填错了域名，或 Worker 是否已正常上线。",
+          "summary": format!("Relay service returned an error (HTTP {code})"),
+          "hint": "Check that the domain is correct and that the Worker is deployed and online.",
           "steps": steps
         });
       }
@@ -257,16 +257,16 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
       let ms = t0.elapsed().as_millis() as u64;
       steps.push(json!({
         "id": "health",
-        "label": "中继服务可达性 (/health)",
+        "label": "Relay service reachability (/health)",
         "ok": false,
         "ms": ms,
-        "detail": format!("连接失败：{e}")
+        "detail": format!("Connection failed: {e}")
       }));
       return json!({
         "ok": false,
         "normalizedUrl": ws_base,
-        "summary": "无法连接到中继服务器",
-        "hint": "请确认电脑网络/代理畅通，且域名拼写正确。",
+        "summary": "Could not connect to the relay server",
+        "hint": "Make sure your computer's network/proxy is working and the domain is spelled correctly.",
         "steps": steps
       });
     }
@@ -297,7 +297,7 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
       let _ = stream.close(None).await;
       Ok::<(), String>(())
     } else {
-      Err("连接被服务器立即关闭".into())
+      Err("Connection was immediately closed by the server".into())
     }
   })
   .await;
@@ -307,27 +307,27 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
     Ok(Ok(())) => {
       steps.push(json!({
         "id": "ws",
-        "label": "实时加密通道握手 (WebSocket)",
+        "label": "Real-time encrypted channel handshake (WebSocket)",
         "ok": true,
         "ms": ws_ms,
         "detail": if supports_header_auth {
-          format!("双向加密通道正常（握手 {ws_ms}ms，Header 鉴权已启用）")
+          format!("Two-way encrypted channel is healthy (handshake {ws_ms} ms, header authentication enabled)")
         } else {
-          format!("双向加密通道正常（握手 {ws_ms}ms，当前为旧版 v1 兼容模式）")
+          format!("Two-way encrypted channel is healthy (handshake {ws_ms} ms, currently in legacy v1 compatibility mode)")
         }
       }));
       json!({
         "ok": true,
         "normalizedUrl": ws_base,
         "summary": if supports_header_auth {
-          format!("中继服务完全正常（延迟 {ws_ms}ms），可以扫码配对手机！")
+          format!("Relay service is fully healthy (latency {ws_ms} ms). You can scan the code to pair your phone!")
         } else {
-          format!("中继服务可用（延迟 {ws_ms}ms，旧版 v1 兼容模式）")
+          format!("Relay service is available (latency {ws_ms} ms, legacy v1 compatibility mode)")
         },
         "hint": if supports_header_auth {
           ""
         } else {
-          "检测到你部署的仍是旧版 v1 relay-worker，桌面端已自动兼容连接；建议拉取最新仓库代码并在 relay-worker 目录重新执行 npx wrangler deploy 升级至 v2 Header 鉴权。"
+          "Your deployment is still the legacy v1 relay-worker; the desktop app connected in compatibility mode automatically. Pull the latest repository code and re-run npx wrangler deploy in the relay-worker directory to upgrade to v2 header authentication."
         },
         "steps": steps
       })
@@ -335,32 +335,32 @@ pub async fn test_relay_endpoint(raw_url: &str) -> Value {
     Ok(Err(e)) => {
       steps.push(json!({
         "id": "ws",
-        "label": "实时加密通道握手 (WebSocket)",
+        "label": "Real-time encrypted channel handshake (WebSocket)",
         "ok": false,
         "ms": ws_ms,
-        "detail": format!("WebSocket 握手失败：{e}")
+        "detail": format!("WebSocket handshake failed: {e}")
       }));
       json!({
         "ok": false,
         "normalizedUrl": ws_base,
-        "summary": "HTTP 可达但 WebSocket 通道握手失败",
-        "hint": "常见原因：1) 本地代理未开启 WebSocket 转发；2) Worker 未包含 Durable Objects（请在 relay-worker 目录重新执行 npx wrangler deploy）。",
+        "summary": "HTTP is reachable but the WebSocket channel handshake failed",
+        "hint": "Common causes: 1) the local proxy does not forward WebSocket traffic; 2) the Worker does not include Durable Objects (re-run npx wrangler deploy in the relay-worker directory).",
         "steps": steps
       })
     }
     Err(_) => {
       steps.push(json!({
         "id": "ws",
-        "label": "实时加密通道握手 (WebSocket)",
+        "label": "Real-time encrypted channel handshake (WebSocket)",
         "ok": false,
         "ms": ws_ms,
-        "detail": "等待中继握手响应超时（6秒）"
+        "detail": "Timed out waiting for the relay handshake response (6 seconds)"
       }));
       json!({
         "ok": false,
         "normalizedUrl": ws_base,
-        "summary": "WebSocket 握手超时",
-        "hint": "请检查代理/防火墙是否阻止了 WebSocket 连接。",
+        "summary": "WebSocket handshake timed out",
+        "hint": "Check whether your proxy/firewall is blocking WebSocket connections.",
         "steps": steps
       })
     }
@@ -413,7 +413,7 @@ async fn run_lan_http_server(
       mgr
         .update_relay_state(&app, |st| {
           st.running = false;
-          st.error = Some(format!("无法监听端口 {port}：{e}"));
+          st.error = Some(format!("Could not listen on port {port}: {e}"));
         })
         .await;
       return;
@@ -480,6 +480,7 @@ fn allowed_cors_origin(origin: &str) -> Option<String> {
   if host == "museswitcher.org"
     || host == "www.museswitcher.org"
     || host == "lucaisgrowing.github.io"
+    || host == "shantoaitoolsforsmartwork.github.io"
     || host == "localhost"
     || host == "127.0.0.1"
   {
@@ -784,7 +785,7 @@ async fn run_remote_ws_loop(mgr: Arc<AppManager>, app: AppHandle, cfg: RelayConf
     _ => {
       mgr
         .update_relay_state(&app, |st| {
-          st.error = Some("端到端加密密钥无效，请点击重置配对密钥".into());
+          st.error = Some("The end-to-end encryption key is invalid. Click to reset the pairing key".into());
         })
         .await;
       return;
@@ -843,7 +844,7 @@ async fn run_remote_ws_loop(mgr: Arc<AppManager>, app: AppHandle, cfg: RelayConf
         let legacy_notice = if supports_header {
           None
         } else {
-          Some("当前已兼容连接旧版 v1 中继 Worker，建议进入 relay-worker 目录执行 npx wrangler deploy 升级至 v2 Header 鉴权".to_string())
+          Some("Connected to a legacy v1 relay Worker in compatibility mode. Run npx wrangler deploy in the relay-worker directory to upgrade to v2 header authentication".to_string())
         };
         mgr
           .update_relay_state(&app, |st| {
@@ -941,7 +942,7 @@ async fn run_remote_ws_loop(mgr: Arc<AppManager>, app: AppHandle, cfg: RelayConf
               &tx,
               &req_id,
               &cfg.room_id,
-              "手机端页面版本过旧（缺少安全时间戳），请下拉刷新或重新打开 museswitcher.org/mobile/ 升级后再试",
+              "The mobile page version is too old (missing the security timestamp). Pull to refresh or reopen museswitcher.org/mobile/ to upgrade, then retry",
             );
             continue;
           };
@@ -951,7 +952,7 @@ async fn run_remote_ws_loop(mgr: Arc<AppManager>, app: AppHandle, cfg: RelayConf
               &tx,
               &req_id,
               &cfg.room_id,
-              "请求时间戳偏差超过 90 秒，请检查手机与电脑系统时间后重试",
+              "Request timestamp differs by more than 90 seconds. Check the system time on your phone and computer, then retry",
             );
             continue;
           }
@@ -1014,7 +1015,7 @@ async fn run_remote_ws_loop(mgr: Arc<AppManager>, app: AppHandle, cfg: RelayConf
             .update_relay_state(&app, |st| {
               st.remote_connected = false;
               st.connected_peers = 0;
-              st.error = Some(format!("公网中继连接失败（{e}），正在重连…"));
+              st.error = Some(format!("Public relay connection failed ({e}); reconnecting…"));
             })
             .await;
         }
@@ -1025,7 +1026,7 @@ async fn run_remote_ws_loop(mgr: Arc<AppManager>, app: AppHandle, cfg: RelayConf
             .update_relay_state(&app, |st| {
               st.remote_connected = false;
               st.connected_peers = 0;
-              st.error = Some("公网中继连接超时，正在重连…".into());
+              st.error = Some("Public relay connection timed out; reconnecting…".into());
             })
             .await;
         }
