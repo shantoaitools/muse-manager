@@ -25,7 +25,7 @@ import org.museswitcher.android.data.MuseJson
 object ErrorPageRecovery {
 
     /** Foreground watchdog grace before reloading a newly seen error page. */
-    const val GRACE_MS: Long = 4_500L
+    const val GRACE_MS: Long = 800L
 
     /**
      * How long a working / needs-auth flag may veto recovery of the exact
@@ -35,10 +35,10 @@ object ErrorPageRecovery {
      * The probe already clears these flags on the exact page; this is the
      * native backstop.
      */
-    const val STUCK_WORKING_MS: Long = 15_000L
+    const val STUCK_WORKING_MS: Long = 2_500L
 
     /** Same backstop for native busy flags (Transfer / Skills / Network). */
-    const val STUCK_BUSY_MS: Long = 60_000L
+    const val STUCK_BUSY_MS: Long = 10_000L
 
     /** Consecutive unanswered watchdog probes before bounded recovery. */
     const val PROBE_FAILURE_LIMIT: Int = 3
@@ -47,10 +47,10 @@ object ErrorPageRecovery {
     const val EXHAUSTED_COOLDOWN_MS: Long = 90_000L
 
     /** Watchdog probe cadence while an account is in the foreground. */
-    const val WATCHDOG_INTERVAL_MS: Long = 5_000L
+    const val WATCHDOG_INTERVAL_MS: Long = 1_000L
 
     /** Settle delay after a page load / switch-back before probing. */
-    const val SETTLE_MS: Long = 1_200L
+    const val SETTLE_MS: Long = 400L
 
     enum class Trigger {
         /** Account just became foreground: recover immediately. */

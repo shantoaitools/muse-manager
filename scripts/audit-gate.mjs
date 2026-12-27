@@ -384,18 +384,18 @@ for (const rel of ["docs/zh.html", "docs/v2/zh.html", "docs/guide-zh.html", "doc
   const macProbe = read("macos/Sources/MuseScripts.swift");
   const andRec = read("android/app/src/main/java/org/museswitcher/android/webview/ErrorPageRecovery.kt");
   const andPool = read("android/app/src/main/java/org/museswitcher/android/webview/ProfileWebViewPool.kt");
-  assert(winMgr.includes("ERROR_BOUNDARY_GRACE_MS: i64 = 4_500")
-    && macCtrl.includes("errorBoundaryGraceMs: Int64 = 4_500")
-    && andRec.includes("GRACE_MS: Long = 4_500L"),
-    "error-boundary watchdog grace is 4.5s on all platforms");
-  assert(winMgr.includes("ERROR_BOUNDARY_STUCK_WORKING_MS: i64 = 15_000")
-    && macCtrl.includes("errorBoundaryStuckWorkingMs: Int64 = 15_000")
-    && andRec.includes("STUCK_WORKING_MS: Long = 15_000L"),
-    "stuck working/needs-auth expiry is 15s on all platforms");
-  assert(winMgr.includes("ERROR_BOUNDARY_STUCK_BUSY_MS: i64 = 60_000")
-    && macCtrl.includes("errorBoundaryStuckBusyMs: Int64 = 60_000")
-    && andRec.includes("STUCK_BUSY_MS: Long = 60_000L"),
-    "stuck busy expiry is 60s on all platforms");
+  assert(winMgr.includes("ERROR_BOUNDARY_GRACE_MS: i64 = 800")
+    && macCtrl.includes("errorBoundaryGraceMs: Int64 = 800")
+    && andRec.includes("GRACE_MS: Long = 800L"),
+    "error-boundary watchdog grace is 800ms on all platforms");
+  assert(winMgr.includes("ERROR_BOUNDARY_STUCK_WORKING_MS: i64 = 2_500")
+    && macCtrl.includes("errorBoundaryStuckWorkingMs: Int64 = 2_500")
+    && andRec.includes("STUCK_WORKING_MS: Long = 2_500L"),
+    "stuck working/needs-auth expiry is 2.5s on all platforms");
+  assert(winMgr.includes("ERROR_BOUNDARY_STUCK_BUSY_MS: i64 = 10_000")
+    && macCtrl.includes("errorBoundaryStuckBusyMs: Int64 = 10_000")
+    && andRec.includes("STUCK_BUSY_MS: Long = 10_000L"),
+    "stuck busy expiry is 10s on all platforms");
   assert(macCtrl.includes("errorBoundaryExhaustedCooldownMs: Int64 = 90_000")
     && andRec.includes("EXHAUSTED_COOLDOWN_MS: Long = 90_000L")
     && winMgr.includes("RESTORE_COOLDOWN_MS: i64 = 90_000"),
@@ -404,6 +404,10 @@ for (const rel of ["docs/zh.html", "docs/v2/zh.html", "docs/guide-zh.html", "doc
     && macProbe.includes("out.botWorking = false;")
     && andRec.includes("out.working = false;"),
     "probes clear stale working flag on the exact error page");
+  assert(winMgr.includes("1s fast error-boundary watchdog")
+    && macCtrl.includes("errorWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 1.0")
+    && andRec.includes("WATCHDOG_INTERVAL_MS: Long = 1_000L"),
+    "fast 1s error-boundary watchdog on all platforms");
   assert(winMgr.includes("error_boundary_decision_stuck_flags_age_out_but_draft_never_does")
     && andPool.includes("errorBoundaryProbeFailures"),
     "stuck-flag regression tests / probe-failure recovery present");

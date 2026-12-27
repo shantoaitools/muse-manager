@@ -118,10 +118,10 @@ const RESTORE_COOLDOWN_MS: i64 = 90_000;
 /// Waits after each restore reload attempt before re-checking health.
 const RESTORE_BACKOFF_MS: [u64; 3] = [2_000, 5_000, 12_000];
 /// Foreground watchdog grace: the exact error-boundary page must still be
-/// showing this long after first detection (the probe loop runs every 5s,
-/// so at least two sightings) before the watchdog reloads it. Switch-back
+/// showing this long after first detection (the fast watchdog probes
+/// every 1s, so at least two sightings) before it reloads. Switch-back
 /// detection is immediate instead: the page was already settled while away.
-const ERROR_BOUNDARY_GRACE_MS: i64 = 4_500;
+const ERROR_BOUNDARY_GRACE_MS: i64 = 800;
 /// How long a working / needs-auth flag may veto recovery of the exact
 /// error-boundary page. That page has no composer and no chat, so a real
 /// generation or approval prompt cannot be on it: the flag is necessarily
@@ -129,12 +129,12 @@ const ERROR_BOUNDARY_GRACE_MS: i64 = 4_500;
 /// matching dead DOM) and must not block recovery forever. The probe
 /// already clears these flags on the exact page; this is the native
 /// backstop for a stuck bot-state / older probe result.
-const ERROR_BOUNDARY_STUCK_WORKING_MS: i64 = 15_000;
+const ERROR_BOUNDARY_STUCK_WORKING_MS: i64 = 2_500;
 /// Same backstop for native busy flags (Transfer / Skills / Muse Network /
 /// group turn / sync): a flow still claiming the account this long after
 /// the page crashed to the error boundary cannot be making progress in a
 /// page with no composer, so recovery may proceed (still bounded).
-const ERROR_BOUNDARY_STUCK_BUSY_MS: i64 = 60_000;
+const ERROR_BOUNDARY_STUCK_BUSY_MS: i64 = 10_000;
 /// Consecutive watchdog probe failures (eval timeout / dead JS) on the
 /// shown account before the bounded restore sequence is started anyway:
 /// a page that cannot even answer the health probe is not healthy.
@@ -2765,6 +2765,40 @@ impl AppManager {
       let hk = self.inner.lock().await.store.settings.quick_send_hotkey.clone();
       let _ = crate::update_global_quick_send_hotkey(&hk);
     }
+
+    // 1s fast error-boundary watchdog: the exact "Something went wrong"
+    // page is unambiguous (no composer, no chat), so probe the shown
+    // account(s) every second and reload after the 800ms grace instead
+    // of leaving the error visible for a 5s tick + grace. Healthy,
+    // draft, and auth pages are never reloaded; recovery stays bounded
+    // by the restore sequence attempts/backoff/cooldown. The heavier
+    // identity/quota probe keeps its 5s cadence below.
+    let mgr_fast = Arc::clone(self);
+    let app_fast = app.clone();
+    tauri::async_runtime::spawn(async move {
+      loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (fg, secondary) = {
+          let st = mgr_fast.inner.lock().await;
+          let fg = st.active_account_id.clone();
+          let secondary = st
+            .split_secondary_account_id
+            .clone()
+            .filter(|sid| fg.as_deref() != Some(sid.as_str()));
+          (fg, secondary)
+        };
+        if let Some(id) = fg {
+          mgr_fast
+            .check_foreground_error_boundary(&app_fast, &id, false)
+            .await;
+        }
+        if let Some(sid) = secondary {
+          mgr_fast
+            .check_foreground_error_boundary(&app_fast, &sid, false)
+            .await;
+        }
+      }
+    });
 
     // 5s live probe loop (foreground + lightweight background needs_auth check; throttles 4x when hidden & idle)
     let mgr_probe = Arc::clone(self);
