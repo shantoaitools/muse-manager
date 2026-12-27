@@ -475,7 +475,7 @@ pub fn build_emergency_handoff_markdown(
   let s_skills = skills_summary.trim();
   let s_conv = conversation_context.trim();
   format!(
-    "---\ntaskId: {task_id}\nsourceAccountId: {source_account_id}\nsourceAccountAlias: {safe_alias}\ntargetAccountId: {}\ncreatedAtMs: {created_at_ms}\ncreatedAt: {}\nreason: {safe_reason}\n---\n\n# Emergency task handoff package · From "{safe_alias}"\n\n> Trigger reason: {safe_reason}\n\n## Account persona and principles (soul.md)\n{}\n\n## Related skills (skills)\n{}\n\n## Current task context and unfinished progress\n{}\n\n---\nAs the receiving account, seamlessly take over the unfinished task above right away, continue from the breakpoint, and directly output the next progress.\n",
+    "---\ntaskId: {task_id}\nsourceAccountId: {source_account_id}\nsourceAccountAlias: {safe_alias}\ntargetAccountId: {}\ncreatedAtMs: {created_at_ms}\ncreatedAt: {}\nreason: {safe_reason}\n---\n\n# Emergency task handoff package · From \"{safe_alias}\"\n\n> Trigger reason: {safe_reason}\n\n## Account persona and principles (soul.md)\n{}\n\n## Related skills (skills)\n{}\n\n## Current task context and unfinished progress\n{}\n\n---\nAs the receiving account, seamlessly take over the unfinished task above right away, continue from the breakpoint, and directly output the next progress.\n",
     target_account_id.unwrap_or(""),
     format_utc_iso(created_at_ms),
     if s_soul.is_empty() { "_No custom soul.md configured_".into() } else { truncate_chars(s_soul, 2400) },
@@ -843,7 +843,7 @@ fn webdav_secret_list(webdav: &WebDavConfig) -> Vec<String> {
 fn resolve_webdav_base_and_subdir(webdav: &WebDavConfig, subdir: &str) -> Result<(Url, Vec<String>, Url), String> {
   let base_raw = webdav.url.trim();
   let mut parsed =
-    Url::parse(base_raw).map_err(|_| "Configure a valid WebDAV address under "Encrypted backup & cloud sync" first".to_string())?;
+    Url::parse(base_raw).map_err(|_| "Configure a valid WebDAV address under \"Encrypted backup & cloud sync\" first".to_string())?;
   let host = parsed.host_str().unwrap_or("");
   if host.is_empty() {
     return Err("WebDAV address is missing a hostname".into());
@@ -1076,7 +1076,7 @@ fn escape_drive_query(val: &str) -> String {
 fn require_drive_token(cfg: &RelayVaultConfig) -> Result<String, String> {
   let tok = cfg.google_drive_access_token.trim().to_string();
   if tok.len() < 12 {
-    return Err("Enter a valid Google Drive OAuth access token first (or use a "local sync directory" pointing directly at the Google Drive desktop folder)".into());
+    return Err("Enter a valid Google Drive OAuth access token first (or use a \"local sync directory\" pointing directly at the Google Drive desktop folder)".into());
   }
   Ok(tok)
 }

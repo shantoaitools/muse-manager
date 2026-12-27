@@ -1429,7 +1429,7 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
       id: "builtin-auto-approve".into(),
       name: "Muse auto-approve guard".into(),
       version: "1.0.0".into(),
-      description: "Watches for Muse tool/web action approval dialogs and automatically clicks "Allow once"; automatically skips high-risk actions such as delete, payment, and sign-out.".into(),
+      description: "Watches for Muse tool/web action approval dialogs and automatically clicks \"Allow once\"; automatically skips high-risk actions such as delete, payment, and sign-out.".into(),
       author: "Muse Manager".into(),
       builtin: true,
       enabled: false,

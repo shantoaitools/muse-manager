@@ -36,7 +36,7 @@ pub fn resolve_whitelisted_path(
     .filter(|p| p.is_dir())
     .collect();
   if canonical_roots.is_empty() {
-    return Err("No valid local allowlist directory is configured yet. Add a directory under "Local Computer Bridge" first".into());
+    return Err("No valid local allowlist directory is configured yet. Add a directory under \"Local Computer Bridge\" first".into());
   }
 
   let input_path = Path::new(trimmed);
@@ -197,7 +197,7 @@ pub async fn execute_local_tool(
 
     "shell_run" => {
       if !config.allow_shell {
-        return json!({ "ok": false, "tool": tool, "error": "Local terminal command execution is not enabled. Enable it manually under "Local Computer Bridge"" });
+        return json!({ "ok": false, "tool": tool, "error": "Local terminal command execution is not enabled. Enable it manually under \"Local Computer Bridge\"" });
       }
       let cmd = args
         .get("command")

@@ -137,7 +137,7 @@ pub fn build_review_stage_instruction(
   match stage {
     "draft" => "You are responsible for this round's [Draft proposal]: give a clear, complete, structured first version so the other members can review it.".into(),
     "critique" => format!(
-      "You are responsible for this round's [Cross-review]: below is the draft from "{draft_author}". Focus on omissions, factual errors, edge-case risks, or better alternatives, and give concrete revision suggestions:\n---\n{}\n---",
+      "You are responsible for this round's [Cross-review]: below is the draft from \"{draft_author}\". Focus on omissions, factual errors, edge-case risks, or better alternatives, and give concrete revision suggestions:\n---\n{}\n---",
       draft_text.chars().take(3200).collect::<String>()
     ),
     _ => {
@@ -180,7 +180,7 @@ pub fn build_commander_stage_instruction(
         .collect::<Vec<_>>()
         .join("\n");
       format!(
-        "You are this round's "commander ({commander_alias})", responsible for breaking down the task and assigning work to the following expert members:\n{roster}\nOutput a clear task breakdown and assignment plan, specifying each member's subtask goal (@member-name), scope boundaries, and delivery requirements. Keep it concise and actionable."
+        "You are this round's \"commander ({commander_alias})\", responsible for breaking down the task and assigning work to the following expert members:\n{roster}\nOutput a clear task breakdown and assignment plan, specifying each member's subtask goal (@member-name), scope boundaries, and delivery requirements. Keep it concise and actionable."
       )
     }
     "execute" => {
@@ -190,7 +190,7 @@ pub fn build_commander_stage_instruction(
         format!(", role: {}", worker_role.trim())
       };
       format!(
-        "You are executing an expert subtask assigned by the commander "{commander_alias}" (you are "{worker_alias}"{role_suffix}).\n--- Commander assignment plan ---\n{}\n---\nFocus on your assigned subtask and professional perspective, and deliver solid, verifiable results or analysis without repeating other members' parts.",
+        "You are executing an expert subtask assigned by the commander \"{commander_alias}\" (you are \"{worker_alias}\"{role_suffix}).\n--- Commander assignment plan ---\n{}\n---\nFocus on your assigned subtask and professional perspective, and deliver solid, verifiable results or analysis without repeating other members' parts.",
         plan_text.chars().take(3200).collect::<String>()
       )
     }
@@ -206,7 +206,7 @@ pub fn build_commander_stage_instruction(
         .collect::<Vec<_>>()
         .join("\n\n");
       format!(
-        "You are the commander "{commander_alias}", now entering the "final decision" stage.\n--- Your earlier assignment plan ---\n{}\n--- Expert deliverables ---\n{}\n---\nIntegrate all expert deliverables, resolve disagreements, fill in the gaps, and output the final actionable synthesis and action list.",
+        "You are the commander \"{commander_alias}\", now entering the \"final decision\" stage.\n--- Your earlier assignment plan ---\n{}\n--- Expert deliverables ---\n{}\n---\nIntegrate all expert deliverables, resolve disagreements, fill in the gaps, and output the final actionable synthesis and action list.",
         plan_text.chars().take(1600).collect::<String>(),
         results_text.chars().take(4800).collect::<String>()
       )
@@ -236,7 +236,7 @@ pub fn build_discussion_round_instruction(
     "Respond directly to the other members' views: point out what you agree with or question, add key omissions, and move the discussion toward an actionable conclusion."
   };
   format!(
-    "This is round {round_index}/{total_rounds} of the multi-round moderated discussion (you are "{member_alias}"). Here are the members' views from the previous round:\n---\n{}\n---\n{tail}",
+    "This is round {round_index}/{total_rounds} of the multi-round moderated discussion (you are \"{member_alias}\"). Here are the members' views from the previous round:\n---\n{}\n---\n{tail}",
     prev_summary.chars().take(4200).collect::<String>()
   )
 }
@@ -299,7 +299,7 @@ pub fn build_group_member_prompt(
       .collect();
     if !peers.is_empty() {
       sys_parts.push(format!(
-        "[A2A collaboration handoff]\nYou are group member "{member_alias}". If the next step should go to another member, @mention them at the end of your reply (options: {}).",
+        "[A2A collaboration handoff]\nYou are group member \"{member_alias}\". If the next step should go to another member, @mention them at the end of your reply (options: {}).",
         peers.join(" ")
       ));
     }
@@ -320,7 +320,7 @@ pub fn build_group_member_prompt(
     web_parts.push(system_prompt.clone());
   }
   web_parts.push(user_prompt.clone());
-  web_parts.push("(Answer the "Current question" directly; do not repeat the bracketed headings above)".into());
+  web_parts.push("(Answer the \"Current question\" directly; do not repeat the bracketed headings above)".into());
 
   BuiltGroupPrompt {
     system_prompt,
@@ -897,7 +897,7 @@ pub fn validate_custom_plugin_manifest(raw: &str) -> Result<PluginRecord, String
         && !w.url.starts_with("http://127.0.0.1")
         && !w.url.starts_with("http://localhost")
       {
-        return Err(format!("Plugin webhook "{}" only allows HTTPS or localhost", w.name));
+        return Err(format!("Plugin webhook \"{}\" only allows HTTPS or localhost", w.name));
       }
     }
   }
