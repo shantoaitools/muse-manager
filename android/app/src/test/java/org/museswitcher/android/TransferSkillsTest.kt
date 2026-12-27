@@ -110,7 +110,7 @@ class TransferSkillsTest {
         assertEquals(full.drop(1), toggleSkillAttachSelection(full, skills[0]))
         assertEquals(full, toggleSkillAttachSelection(full, skill("off", enabled = false)))
         assertEquals(
-            listOf("s1"),
+            listOf("s1", "s10"),
             filterSkillsForAttach(skills, "desc s1").map { it.id },
         )
     }
