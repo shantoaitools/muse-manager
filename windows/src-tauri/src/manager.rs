@@ -11372,8 +11372,8 @@ impl AppManager {
         .iter_mut()
         .find(|t| t.id == existing_id)
       {
-        task.assignee_account_id = integrator_id;
-        task.depends_on = worker_ids;
+        task.assignee_account_id = integrator_id.clone();
+        task.depends_on = worker_ids.clone();
         if task.status == "done" {
           completed_result = Some(task.result.clone());
         }

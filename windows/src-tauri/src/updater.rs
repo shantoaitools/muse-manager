@@ -222,7 +222,9 @@ pub async fn fetch_latest_github_release(current_version: &str) -> UpdateState {
   let mut asset_size: Option<i64> = None;
   let mut asset_sha256: Option<String> = None;
   if let Some(assets) = val.get("assets").and_then(|a| a.as_array()) {
-    let asset_name_of = |a: &Value| a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    fn asset_name_of<'a>(a: &'a Value) -> &'a str {
+      a.get("name").and_then(|v| v.as_str()).unwrap_or("")
+    }
     let pick = assets
       .iter()
       .filter(|a| {
