@@ -25,7 +25,7 @@ export function maskMcpGatewayToken(token: string): string {
 export function buildClaudeCodeMcpCommand(port: number, token: string): string {
   const p = normalizeMcpGatewayPort(port);
   const url = `http://127.0.0.1:${p}/mcp`;
-  return `claude mcp add --transport http muse-switcher "${url}" --header "Authorization: Bearer ${token}"`;
+  return `claude mcp add --transport http muse-manager "${url}" --header "Authorization: Bearer ${token}"`;
 }
 
 export function buildCursorMcpJson(port: number, token: string): string {
@@ -33,7 +33,7 @@ export function buildCursorMcpJson(port: number, token: string): string {
   return JSON.stringify(
     {
       mcpServers: {
-        "muse-switcher": {
+        "muse-manager": {
           url: `http://127.0.0.1:${p}/mcp`,
           headers: {
             Authorization: `Bearer ${token}`,
@@ -49,7 +49,7 @@ export function buildCursorMcpJson(port: number, token: string): string {
 export function buildCodexMcpToml(port: number, token: string): string {
   const p = normalizeMcpGatewayPort(port);
   return [
-    "[mcp_servers.muse_switcher]",
+    "[mcp_servers.muse_manager]",
     `url = "http://127.0.0.1:${p}/mcp"`,
     `http_headers = { Authorization = "Bearer ${token}" }`,
   ].join("\n");

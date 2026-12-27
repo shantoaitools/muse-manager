@@ -17,7 +17,7 @@ test("shared-spaces normalizes valid muse.ai URLs and rejects external/non-HTTPS
 
 test("shared-spaces derives titles, deduplicates by URL, and removes entries cleanly", () => {
   assert.equal(deriveSpaceTitle("https://muse.ai/spaces/launch-roadmap"), "Space · launch-roadmap");
-  assert.equal(deriveSpaceTitle("https://muse.ai/spaces/x", "  产品发布看板  "), "产品发布看板");
+  assert.equal(deriveSpaceTitle("https://muse.ai/spaces/x", "  Product Launch Board  "), "Product Launch Board");
 
   const list1 = upsertSharedSpaceBookmark([], {
     url: "https://muse.ai/spaces/demo-1",

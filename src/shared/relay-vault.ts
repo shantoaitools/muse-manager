@@ -100,7 +100,7 @@ export function getAccountRemainingPercent(account: MuseAccountRecord): number |
   const detail = account.quotaDetail;
   if (detail) {
     const pv = (detail.planValue || "").toLowerCase();
-    if (detail.planValue?.includes("无限") || pv.includes("unlimited") || pv.includes("∞")) {
+    if (pv.includes("unlimited") || pv.includes("∞")) {
       return 100;
     }
     if (typeof detail.planUsedPercent === "number") {
@@ -133,7 +133,7 @@ export function buildAccountVaultDocuments(params: {
   const slug = sanitizeVaultSlug(account.alias, account.id);
 
   const soulBody = (soulMd || "").trim() ||
-    `# Soul · ${account.alias}\n\n- 账号别名：${account.alias}\n- 备注：${account.note || "无"}\n- 角色定位：通用 AI 协作助手（可在 Muse Switcher 共享接力库中自定义人设与长期记忆）\n`;
+    `# Soul · ${account.alias}\n\n- Account alias: ${account.alias}\n- Note: ${account.note || "None"}\n- Role: General-purpose AI collaboration assistant (customize persona and long-term memory in the Muse Manager shared relay vault)\n`;
 
   const enabledSkills = skills.filter((s) => s.enabled);
   const skillsLines = [
@@ -182,7 +182,7 @@ export function buildAccountVaultDocuments(params: {
     `# Tasks & Conversation Snapshot · ${account.alias}`,
     `> Account ID: ${account.id} · Updated: ${iso}${typeof quotaPct === "number" ? ` · Remaining Quota: ${quotaPct}%` : ""}`,
     "",
-    (recentConversationMd || "").trim() || "_暂无最近会话摘录（打开该账号页面后再次备份可自动抓取最新对话进度）。_",
+    (recentConversationMd || "").trim() || "_No recent conversation excerpt yet (open this account page and back up again to capture the latest conversation progress automatically)._",
     "",
   ];
 
@@ -202,23 +202,23 @@ export function buildPeerSharePrompt(params: {
 }): string {
   const { sourceAlias, rule, docs } = params;
   const sections: string[] = [
-    `【跨账号共享记忆同步 · 来源：${sourceAlias}】`,
-    "请先吸收以下来自协作账号的最新共享档案，再结合当前会话继续执行任务：",
+    `[Cross-Account Shared Memory Sync · Source: ${sourceAlias}]`,
+    "First absorb the latest shared profile from the collaborating account below, then continue the task in this conversation:",
     "",
   ];
   if (rule.includeSoul && docs.soulMd?.trim()) {
-    sections.push("## 1. 共享人设与记忆 (soul.md)", docs.soulMd.trim().slice(0, 2800), "");
+    sections.push("## 1. Shared Persona & Memory (soul.md)", docs.soulMd.trim().slice(0, 2800), "");
   }
   if (rule.includeSkills && docs.skillsMd?.trim()) {
-    sections.push("## 2. 共享技能清单 (skills.md)", docs.skillsMd.trim().slice(0, 2800), "");
+    sections.push("## 2. Shared Skills (skills.md)", docs.skillsMd.trim().slice(0, 2800), "");
   }
   if (rule.includeAgents && docs.agentsMd?.trim()) {
-    sections.push("## 3. 共享 Agent 与指令 (agents.md)", docs.agentsMd.trim().slice(0, 1800), "");
+    sections.push("## 3. Shared Agents & Prompts (agents.md)", docs.agentsMd.trim().slice(0, 1800), "");
   }
   if (rule.includeTasks && docs.tasksMd?.trim()) {
-    sections.push("## 4. 最新任务进度 (tasks.md)", docs.tasksMd.trim().slice(0, 4000), "");
+    sections.push("## 4. Latest Task Progress (tasks.md)", docs.tasksMd.trim().slice(0, 4000), "");
   }
-  sections.push("请简短确认你已接收到以上共享上下文，并准备接手或协同推进下一步工作。");
+  sections.push("Briefly confirm you have received the shared context above and are ready to take over or help advance the next step.");
   return sections.join("\n");
 }
 
@@ -246,21 +246,21 @@ export function buildEmergencyHandoffMarkdown(params: {
     `reason: ${params.reason.replace(/[\r\n]+/g, " ")}`,
     "---",
     "",
-    `# 紧急任务接力包 · 来自「${params.sourceAccountAlias}」`,
+    `# Emergency Task Handoff · From "${params.sourceAccountAlias}"`,
     "",
-    `> 触发原因：${params.reason}`,
+    `> Trigger: ${params.reason}`,
     "",
-    "## 账号人设与原则 (soul.md)",
-    (params.soulMd || "").trim().slice(0, 2400) || "_未配置自定义 soul.md_",
+    "## Account Persona & Principles (soul.md)",
+    (params.soulMd || "").trim().slice(0, 2400) || "_No custom soul.md configured_",
     "",
-    "## 关联技能 (skills)",
-    (params.skillsSummary || "").trim().slice(0, 2000) || "_无附加技能_",
+    "## Related Skills (skills)",
+    (params.skillsSummary || "").trim().slice(0, 2000) || "_No additional skills_",
     "",
-    "## 当前任务上下文与未完成进度",
-    (params.conversationContext || "").trim().slice(0, 6000) || "_未抓取到正文，请根据提示继续执行_",
+    "## Current Task Context & Unfinished Progress",
+    (params.conversationContext || "").trim().slice(0, 6000) || "_No content captured; continue based on the prompt_",
     "",
     "---",
-    "请作为接棒账号立即无缝承接上述未完成任务，从断点处继续推进并直接输出下一步进展。",
+    "As the receiving account, seamlessly take over the unfinished task above, continue from the breakpoint, and directly output the next progress.",
     "",
   ].join("\n");
 }
@@ -294,7 +294,7 @@ export function parseEmergencyTaskMarkdown(
     id: meta.taskId || fileName.replace(/\.md$/i, ""),
     fileName,
     sourceAccountId: meta.sourceAccountId || "",
-    sourceAccountAlias: meta.sourceAccountAlias || "外部投递",
+    sourceAccountAlias: meta.sourceAccountAlias || "External Delivery",
     targetAccountId: meta.targetAccountId || null,
     title: heading,
     createdAtMs: Number(meta.createdAtMs) || Date.now(),

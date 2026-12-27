@@ -2,12 +2,9 @@ import type { GroupMemberRole, GroupWorkflowMode, MemberKey } from "./types";
 
 export interface GroupScenarioTemplate {
   id: string;
-  nameZh: string;
-  nameEn: string;
-  badgeZh: string;
-  badgeEn: string;
-  descZh: string;
-  descEn: string;
+  name: string;
+  badge: string;
+  desc: string;
   workflowMode: GroupWorkflowMode;
   roles: string[];
   sharedContext: string;
@@ -16,71 +13,59 @@ export interface GroupScenarioTemplate {
 export const GROUP_SCENARIO_TEMPLATES: GroupScenarioTemplate[] = [
   {
     id: "code_review",
-    nameZh: "代码评审团",
-    nameEn: "Code Review Squad",
-    badgeZh: "指挥官派活",
-    badgeEn: "Commander",
-    descZh: "总架构师拆解审查面，安全审计与性能专家并行排雷，最后汇总修复清单。",
-    descEn: "Lead architect dispatches security & performance reviewers in parallel, then synthesizes fixes.",
+    name: "Code Review Squad",
+    badge: "Commander",
+    desc: "Lead architect dispatches security & performance reviewers in parallel, then synthesizes fixes.",
     workflowMode: "commander",
     roles: [
-      "总架构师（指挥官：拆解评审维度并汇总最终修复清单）",
-      "安全审计专家（专注鉴权、注入、SSRF、并发竞态与边界漏洞）",
-      "性能与可靠性专家（专注内存泄漏、复杂度、错误处理与兼容性）",
+      "Lead Architect (Commander: splits review dimensions and synthesizes the final fix list)",
+      "Security Auditor (auth, injection, SSRF, race conditions, and edge-case vulnerabilities)",
+      "Performance & Reliability Expert (memory leaks, complexity, error handling, and compatibility)",
     ],
     sharedContext:
-      "评审原则：只输出基于代码证据的实锤问题，按 P1/P2/P3 分级，每条包含具体位置、复现场景与最小修复方案，不写空泛建议。",
+      "Review principles: report only evidence-backed issues from the code, graded P1/P2/P3, each with a specific location, reproduction scenario, and minimal fix. No generic advice.",
   },
   {
     id: "product_debate",
-    nameZh: "产品需求辩论",
-    nameEn: "Product Debate Room",
-    badgeZh: "多视角拍板",
-    badgeEn: "Debate",
-    descZh: "产品负责人控盘，技术架构与增长体验正面交锋，快速收敛 MVP 优先级。",
-    descEn: "PM frames goals while engineering & growth challenge scope to converge on a sharp MVP.",
+    name: "Product Debate Room",
+    badge: "Debate",
+    desc: "PM frames goals while engineering & growth challenge scope to converge on a sharp MVP.",
     workflowMode: "commander",
     roles: [
-      "产品负责人（指挥官：框定目标、裁决取舍并输出 MVP 路线图）",
-      "技术负责人（评估工程复杂度、维护成本与风险边界）",
-      "增长与体验专家（聚焦留存、转化路径、上手门槛与传播点）",
+      "Product Lead (Commander: frames goals, decides trade-offs, and outputs the MVP roadmap)",
+      "Tech Lead (evaluates engineering complexity, maintenance cost, and risk boundaries)",
+      "Growth & UX Expert (retention, conversion paths, onboarding friction, and shareability)",
     ],
     sharedContext:
-      "讨论原则：直指核心假设，给出可量化指标或反例；优先做 20% 投入带来 80% 价值的高杠杆方案。",
+      "Discussion principles: challenge core assumptions directly with measurable metrics or counterexamples; prefer high-leverage options where 20% effort delivers 80% value.",
   },
   {
     id: "paper_reading",
-    nameZh: "科研与论文精读",
-    nameEn: "Paper Deep-Dive",
-    badgeZh: "拆解 + 审稿",
-    badgeEn: "Research",
-    descZh: "主笔拆解核心贡献，审稿人挑刺实验局限，工程师评估复现与落地价值。",
-    descEn: "Lead breaks down contributions, critical reviewer probes limitations, engineer evaluates reproduction.",
+    name: "Paper Deep-Dive",
+    badge: "Research",
+    desc: "Lead breaks down contributions, critical reviewer probes limitations, engineer evaluates reproduction.",
     workflowMode: "commander",
     roles: [
-      "学术主笔（指挥官：梳理核心创新点并汇总精读报告）",
-      "严格审稿人（质疑实验基线、消融完整性、统计显著性与边界假设）",
-      "算法工程专家（评估算力成本、复现路径与实际业务迁移价值）",
+      "Lead Reader (Commander: maps core contributions and synthesizes the deep-dive report)",
+      "Critical Reviewer (questions baselines, ablation completeness, statistical significance, and boundary assumptions)",
+      "ML Engineering Expert (compute cost, reproduction path, and practical transfer value)",
     ],
     sharedContext:
-      "精读输出要求：区分论文声称的结论与实验真正证明的结论，关键公式与流程图尽量用结构化要点或 Mermaid 表达。",
+      "Deep-dive requirements: distinguish claims the paper makes from what experiments actually prove; express key formulas and flows as structured points or Mermaid where possible.",
   },
   {
     id: "content_studio",
-    nameZh: "出海内容创作部",
-    nameEn: "Global Content Studio",
-    badgeZh: "选题到爆款",
-    badgeEn: "Content",
-    descZh: "主编定切入点，技术深度文案与 X/Twitter 爆款改写并行出稿，统一润色交付。",
-    descEn: "Editor picks angle, technical writer & X/Twitter growth copywriter draft in parallel, editor polishes.",
+    name: "Global Content Studio",
+    badge: "Content",
+    desc: "Editor picks angle, technical writer & X/Twitter growth copywriter draft in parallel, editor polishes.",
     workflowMode: "commander",
     roles: [
-      "内容主编（指挥官：定调受众与钩子，汇总终稿）",
-      "技术深度文案（提炼硬核差异化卖点、实测数据与对比案例）",
-      "X / Twitter 爆款改写（打磨首句 Hook、短句节奏与中英双语传播感）",
+      "Content Editor (Commander: sets audience and hook, synthesizes the final draft)",
+      "Technical Writer (hard differentiation, measured data, and comparison cases)",
+      "X / Twitter Growth Copywriter (opening hook, short-sentence rhythm, and shareability)",
     ],
     sharedContext:
-      "写作原则：去 AI 模板味，少用空洞形容词，多用具体数字、真实痛点与截图/代码示例；保持口语自然克制。",
+      "Writing principles: avoid AI-template phrasing and empty adjectives; use concrete numbers, real pain points, and screenshot/code examples; keep the tone natural and restrained.",
   },
 ];
 

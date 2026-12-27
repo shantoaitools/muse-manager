@@ -33,53 +33,29 @@ export function isReadOnlyLocalTool(tool: LocalBridgeToolName): boolean {
   return tool === "fs_list_dir" || tool === "fs_read_file";
 }
 
-export function buildLocalBridgeSystemPrompt(cfg: LocalBridgeConfig, isEn: boolean): string {
+export function buildLocalBridgeSystemPrompt(cfg: LocalBridgeConfig): string {
   const dirs = (cfg.allowedDirs || []).map((d) => d.trim()).filter(Boolean);
   const dirList = dirs.length > 0 ? dirs.map((d) => `- ${d}`).join("\n") : "- (none)";
   const shellLine = cfg.allowShell
-    ? isEn
-      ? '- `shell_run`: `{ "command": "...", "cwd": "<whitelisted dir>" }` (always requires user confirmation)'
-      : '- `shell_run`: `{ "command": "要执行的命令", "cwd": "白名单内的工作目录" }`（每次执行均需用户手动确认）'
-    : isEn
-      ? "- `shell_run`: disabled by user"
-      : "- `shell_run`：当前未开启";
-
-  if (isEn) {
-    return [
-      "[Muse Switcher Local Computer Bridge Enabled]",
-      "You can request local computer actions strictly inside the whitelisted directories below by outputting a single block in this exact format:",
-      '<<<MUSE_LOCAL_TOOL {"tool":"fs_list_dir","args":{"path":"<dir>"}} >>>',
-      "",
-      "Whitelisted directories:",
-      dirList,
-      "",
-      "Available tools:",
-      '- `fs_list_dir`: `{ "path": "<whitelisted dir>" }`',
-      '- `fs_read_file`: `{ "path": "<whitelisted file>" }`',
-      '- `fs_write_file`: `{ "path": "<whitelisted file>", "content": "<full text>" }` (requires user confirmation)',
-      '- `sys_open_path`: `{ "path": "<whitelisted file or folder>" }`',
-      shellLine,
-      "",
-      "Rules: Output at most ONE `<<<MUSE_LOCAL_TOOL ... >>>` block per reply and wait for the `[LOCAL_TOOL_RESULT]` response before continuing.",
-    ].join("\n");
-  }
+    ? '- `shell_run`: `{ "command": "...", "cwd": "<whitelisted dir>" }` (always requires user confirmation)'
+    : "- `shell_run`: disabled by user";
 
   return [
-    "【已挂载 Muse Switcher 本机电脑桥接】",
-    "你现在可以在下方白名单目录范围内请求操作我的本机电脑。需要调用时，请在回复末尾输出如下精确格式的单条指令块：",
-    '<<<MUSE_LOCAL_TOOL {"tool":"fs_list_dir","args":{"path":"目录路径"}} >>>',
+    "[Muse Manager Local Computer Bridge Enabled]",
+    "You can request local computer actions strictly inside the whitelisted directories below by outputting a single block in this exact format:",
+    '<<<MUSE_LOCAL_TOOL {"tool":"fs_list_dir","args":{"path":"<dir>"}} >>>',
     "",
-    "已授权白名单目录：",
+    "Whitelisted directories:",
     dirList,
     "",
-    "可用本机工具：",
-    '- `fs_list_dir`：`{ "path": "白名单内目录路径" }`（列出目录文件）',
-    '- `fs_read_file`：`{ "path": "白名单内文件路径" }`（读取文本文件）',
-    '- `fs_write_file`：`{ "path": "白名单内文件路径", "content": "完整文件内容" }`（写入/修改文件，需用户审批）',
-    '- `sys_open_path`：`{ "path": "白名单内文件或文件夹" }`（用系统默认应用打开）',
+    "Available tools:",
+    '- `fs_list_dir`: `{ "path": "<whitelisted dir>" }`',
+    '- `fs_read_file`: `{ "path": "<whitelisted file>" }`',
+    '- `fs_write_file`: `{ "path": "<whitelisted file>", "content": "<full text>" }` (requires user confirmation)',
+    '- `sys_open_path`: `{ "path": "<whitelisted file or folder>" }`',
     shellLine,
     "",
-    "规则：每次回复最多输出 1 个 `<<<MUSE_LOCAL_TOOL ... >>>` 调用块，然后等待我回传 `[LOCAL_TOOL_RESULT]` 后再继续下一步。",
+    "Rules: Output at most ONE `<<<MUSE_LOCAL_TOOL ... >>>` block per reply and wait for the `[LOCAL_TOOL_RESULT]` response before continuing.",
   ].join("\n");
 }
 

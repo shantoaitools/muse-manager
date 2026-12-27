@@ -128,9 +128,9 @@ test("emergency handoff Markdown round-trips frontmatter cleanly", () => {
   const md = buildEmergencyHandoffMarkdown({
     taskId: "relay-42",
     sourceAccountId: "a1",
-    sourceAccountAlias: "账号1",
+    sourceAccountAlias: "Account 1",
     targetAccountId: "a2",
-    reason: "剩余额度 3% <= 阈值 5%",
+    reason: "Remaining quota 3% <= threshold 5%",
     soulMd: "Keep answers concise.",
     skillsSummary: "- Code Audit",
     conversationContext: "Step 1 done, step 2 pending.",
@@ -139,7 +139,7 @@ test("emergency handoff Markdown round-trips frontmatter cleanly", () => {
   const parsed = parseEmergencyTaskMarkdown("relay-42.md", md, "pending");
   assert.equal(parsed.id, "relay-42");
   assert.equal(parsed.sourceAccountId, "a1");
-  assert.equal(parsed.sourceAccountAlias, "账号1");
+  assert.equal(parsed.sourceAccountAlias, "Account 1");
   assert.equal(parsed.targetAccountId, "a2");
   assert.equal(parsed.status, "pending");
   assert.ok(parsed.preview.includes("Step 1 done"));
@@ -147,11 +147,11 @@ test("emergency handoff Markdown round-trips frontmatter cleanly", () => {
 
 test("pickNextRelayAccount skips depleted/logged-out accounts and wraps around the 5-account ring", () => {
   const accounts = [
-    mkAcc("a1", "账号1", 2), // depleted
-    mkAcc("a2", "账号2", 4), // depleted
-    mkAcc("a3", "账号3", 90, "logged_out"), // logged out
-    mkAcc("a4", "账号4", 65), // healthy!
-    mkAcc("a5", "账号5", 80), // healthy!
+    mkAcc("a1", "Account 1", 2), // depleted
+    mkAcc("a2", "Account 2", 4), // depleted
+    mkAcc("a3", "Account 3", 90, "logged_out"), // logged out
+    mkAcc("a4", "Account 4", 65), // healthy!
+    mkAcc("a5", "Account 5", 80), // healthy!
   ];
   const chain = ["a1", "a2", "a3", "a4", "a5"];
 
@@ -182,7 +182,7 @@ test("pickNextRelayAccount skips depleted/logged-out accounts and wraps around t
 });
 
 test("shouldTriggerAutoRelay enforces threshold and 10-minute cooldown against loops", () => {
-  const acc = mkAcc("a1", "账号1", 4);
+  const acc = mkAcc("a1", "Account 1", 4);
   const now = 1_766_100_000_000;
   assert.equal(
     shouldTriggerAutoRelay({
@@ -208,7 +208,7 @@ test("shouldTriggerAutoRelay enforces threshold and 10-minute cooldown against l
   // Healthy quota (20%) -> does not trigger
   assert.equal(
     shouldTriggerAutoRelay({
-      account: mkAcc("a1", "账号1", 20),
+      account: mkAcc("a1", "Account 1", 20),
       chainIds: ["a1", "a2"],
       thresholdRemainingPct: 5,
       lastTriggeredAtMs: null,

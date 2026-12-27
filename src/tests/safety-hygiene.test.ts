@@ -57,10 +57,11 @@ test("detectAccountRestrictionText flags account-level restriction but ignores o
   assert.equal(detectAccountRestrictionText("Your account has been temporarily suspended due to unusual activity.").restricted, true);
   assert.equal(detectAccountRestrictionText("We suspended your account because of policy violations.").restricted, true);
   assert.equal(detectAccountRestrictionText("Your account was permanently deactivated.").restricted, true);
-  assert.equal(detectAccountRestrictionText("您的账号已被停用，请前往申诉。").restricted, true);
-  assert.equal(detectAccountRestrictionText("未检测到账号限制，一切正常").restricted, false);
-  assert.equal(detectAccountRestrictionText("如何避免账号封禁的注意事项").restricted, false);
-  assert.equal(detectAccountRestrictionText("抱歉，我暂时无法帮你完成这一请求。还有其他问题需要帮助吗？").restricted, false);
+  assert.equal(detectAccountRestrictionText("We detected unusual activity on your account; verify your identity to continue.").restricted, true);
+  assert.equal(detectAccountRestrictionText("Your account is under security review.").restricted, true);
+  assert.equal(detectAccountRestrictionText("No account restriction detected; everything is normal.").restricted, false);
+  assert.equal(detectAccountRestrictionText("Tips on how to avoid an account ban").restricted, false);
+  assert.equal(detectAccountRestrictionText("Access to Muse is available; your account is in good standing.").restricted, false);
   assert.equal(detectAccountRestrictionText("I'm sorry, I can't assist with that request.").restricted, false);
 });
 

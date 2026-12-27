@@ -1,31 +1,31 @@
-# Muse Switcher Telegram 社区助手
+# Muse Manager Telegram Community Bot
 
-零依赖（仅需 Node.js 20+）轻量群管脚本，用于 `@MuseSwitcherBot`：
+A zero-dependency (Node.js 20+ only) lightweight group-management script for a Muse Manager Telegram community bot:
 
-- **新成员入群欢迎语**（2 分钟后自动清理，不刷屏）
-- **快捷指令**：`/download`、`/release`（实时拉取最新 GitHub Release）、`/faq`、`/relay`、`/issue`、`/rules`
-- **防广告/防号商过滤**：自动清理非管理员发送的卖号、中转站硬广等垃圾消息
+- **New-member welcome message** (auto-cleaned after 2 minutes, no spam)
+- **Quick commands**: `/download`, `/release` (fetches the latest GitHub Release live), `/faq`, `/relay`, `/issue`, `/rules`
+- **Anti-ad / anti-account-seller filter**: automatically removes account-selling, relay-service hard ads, and similar spam from non-admins
 
-## 快速启动
+## Quick Start
 
-1. 在 `tools/tg-bot/.env` 中写入你的 Bot Token（该文件已被 `.gitignore` 忽略，不会提交到 Git）：
+1. Put your Bot Token in `tools/tg-bot/.env` (ignored by `.gitignore`, never committed to Git):
 
 ```env
-TELEGRAM_BOT_TOKEN=你的_bot_token
+TELEGRAM_BOT_TOKEN=<your-bot-token>
 ```
 
-2. 运行：
+2. Run:
 
 ```bash
 node tools/tg-bot/index.mjs
 ```
 
-如需后台常驻（macOS / Linux / VPS），可用 `pm2 start tools/tg-bot/index.mjs --name muse-tg-bot` 或 `systemd` 托管。
+For always-on hosting (macOS / Linux / VPS), use `pm2 start tools/tg-bot/index.mjs --name muse-tg-bot` or a `systemd` service.
 
-## GitHub Release 自动播报（零服务器成本）
+## GitHub Release Announcements (zero server cost)
 
-仓库已配置 [notify-telegram-release.yml](../../.github/workflows/notify-telegram-release.yml)，只需在 GitHub 仓库 Secrets 中配置：
+The repository already includes [notify-telegram-release.yml](../../.github/workflows/notify-telegram-release.yml). Configure these GitHub repository Secrets:
 - `TELEGRAM_BOT_TOKEN`
-- `TELEGRAM_CHAT_ID`（群组数字 ID，例如 `-100xxxxxxxxxx`）
+- `TELEGRAM_CHAT_ID` (numeric group ID, e.g. `-100xxxxxxxxxx`)
 
-每次发布新 Release 时会自动向群组发送更新公告并尝试置顶。
+Every new Release then automatically posts an update announcement to the group and tries to pin it.

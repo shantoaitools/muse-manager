@@ -265,7 +265,7 @@ export function extractPromptsFromGroupReply(content: string, maxItems = 200): s
 
   // 2. Parse numbered or bulleted list items (ignoring code fences; stopping at headings/HRs)
   const lines = raw.split("\n");
-  const listMarkerRe = /^\s*(?:(?:\d{1,3}|[一二三四五六七八九十]+)[.)、:：]|[-*•])\s+(.*)$/;
+  const listMarkerRe = /^\s*(?:\d{1,3}[.)\]:]|[-*•])\s+(.*)$/;
   const headingOrHrRe = /^\s*(?:#{1,6}\s+\S|[-*_]{3,}\s*$)/;
   const items: string[] = [];
   let currentItem: string[] | null = null;
@@ -403,7 +403,7 @@ export function buildCompactHistorySummary(
   const turns = groupMessagesIntoTurns(messages);
   if (turns.length === 0) return "";
 
-  const header = `【历史轮次压缩摘要 · 共 ${turns.length} 轮】`;
+  const header = `[Compressed history summary · ${turns.length} turn(s)]`;
   const parts: string[] = [header];
   let budget = Math.max(400, maxChars) - header.length - 2;
 

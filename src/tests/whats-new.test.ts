@@ -22,9 +22,12 @@ test("whats-new matches normalized version tags and shows once per release", () 
   assert.equal(shouldAutoShowWhatsNew("1.9.3", "v1.9.3"), false);
   assert.equal(shouldAutoShowWhatsNew("9.9.9", null), false);
 
-  assert.equal(getLatestWhatsNew().version, "1.9.9");
-  assert.equal(shouldAutoShowWhatsNew("1.9.9", "1.9.8"), true);
-  assert.equal(shouldAutoShowWhatsNew("1.9.9", "v1.9.9"), false);
+  assert.equal(getLatestWhatsNew().version, "1.9.9-custom.1");
+  assert.ok(getLatestWhatsNew().items.some((item) => item.id === "renamed-muse-manager"));
+  assert.ok(getLatestWhatsNew().items.some((item) => item.id === "chat-transfer"));
+  assert.ok(getLatestWhatsNew().items.some((item) => item.id === "skill-attach"));
+  assert.equal(shouldAutoShowWhatsNew("1.9.9-custom.1", "1.9.9"), true);
+  assert.equal(shouldAutoShowWhatsNew("1.9.9-custom.1", "v1.9.9-custom.1"), false);
   assert.equal(shouldAutoShowWhatsNew("1.9.8", "1.9.7"), true);
   assert.equal(shouldAutoShowWhatsNew("1.9.8", "v1.9.8"), false);
   assert.equal(shouldAutoShowWhatsNew("1.9.6", "1.9.5"), true);

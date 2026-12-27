@@ -48,11 +48,11 @@ test("mcp-gateway normalizes ports, masks tokens, and generates CLI client confi
   assert.ok(claudeCmd.includes("Bearer tok_1234567890ab"));
 
   const cursorObj = JSON.parse(buildCursorMcpJson(18422, "tok_1234567890ab"));
-  assert.equal(cursorObj.mcpServers["muse-switcher"].url, "http://127.0.0.1:18422/mcp");
-  assert.equal(cursorObj.mcpServers["muse-switcher"].headers.Authorization, "Bearer tok_1234567890ab");
+  assert.equal(cursorObj.mcpServers["muse-manager"].url, "http://127.0.0.1:18422/mcp");
+  assert.equal(cursorObj.mcpServers["muse-manager"].headers.Authorization, "Bearer tok_1234567890ab");
 
   const codexToml = buildCodexMcpToml(18422, "tok_1234567890ab");
-  assert.ok(codexToml.includes("[mcp_servers.muse_switcher]"));
+  assert.ok(codexToml.includes("[mcp_servers.muse_manager]"));
   assert.ok(codexToml.includes('url = "http://127.0.0.1:18422/mcp"'));
 });
 

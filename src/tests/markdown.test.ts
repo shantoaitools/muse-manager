@@ -4,23 +4,23 @@ import { renderReleaseNotesMarkdown } from "../shared/markdown";
 
 test("renderReleaseNotesMarkdown formats headings, bullets, bold, inline code, and links", () => {
   const md = [
-    "## 中文更新说明",
+    "## Release Notes",
     "",
-    "### 核心新功能",
-    "- **顶栏更新中心**：支持 `v1.9.8` 升级，详见 [Release](https://github.com/lucaisgrowing/muse-switcher/releases)",
-    "  - 子条目 *斜体*",
+    "### Core Features",
+    "- **Topbar Updates Hub**: supports `v1.9.8` upgrades, see [Release](https://github.com/shantoaitoolsforsmartwork/muse-manager/releases)",
+    "  - Sub-item *italic*",
     "",
-    "> 提示：支持双端",
+    "> Tip: supports both platforms",
   ].join("\n");
 
   const html = renderReleaseNotesMarkdown(md);
-  assert.match(html, /<h3 class="rn-h2">中文更新说明<\/h3>/);
-  assert.match(html, /<h4 class="rn-h3">核心新功能<\/h4>/);
-  assert.match(html, /<strong>顶栏更新中心<\/strong>/);
+  assert.match(html, /<h3 class="rn-h2">Release Notes<\/h3>/);
+  assert.match(html, /<h4 class="rn-h3">Core Features<\/h4>/);
+  assert.match(html, /<strong>Topbar Updates Hub<\/strong>/);
   assert.match(html, /<code class="rn-code">v1\.9\.8<\/code>/);
-  assert.match(html, /<a class="rn-link" href="#" data-open-url="https:\/\/github\.com\/lucaisgrowing\/muse-switcher\/releases"/);
-  assert.match(html, /<li class="rn-sub-item">子条目 <em>斜体<\/em><\/li>/);
-  assert.match(html, /<blockquote class="rn-quote">提示：支持双端<\/blockquote>/);
+  assert.match(html, /<a class="rn-link" href="#" data-open-url="https:\/\/github\.com\/shantoaitoolsforsmartwork\/muse-manager\/releases"/);
+  assert.match(html, /<li class="rn-sub-item">Sub-item <em>italic<\/em><\/li>/);
+  assert.match(html, /<blockquote class="rn-quote">Tip: supports both platforms<\/blockquote>/);
 });
 
 test("renderReleaseNotesMarkdown escapes raw HTML and blocks javascript: links", () => {
@@ -41,17 +41,23 @@ test("renderReleaseNotesMarkdown escapes raw HTML and blocks javascript: links",
 
 test("renderReleaseNotesMarkdown renders semantic pills for tagged changelog items", () => {
   const md = [
-    "- [新增] 支持极简模式，可一键隐藏顶栏多余模块",
-    "- 改进：前 20 个账号支持快捷键直切",
-    "- **修复** Windows 下载 `.js` 文件后一直显示下载中",
+    "- [New] Minimal mode hides extra topbar modules in one click",
+    "- Improved: direct shortcuts for the first 20 accounts",
+    "- **Fixed** Windows `.js` downloads stuck on downloading",
     "- [Fixed] Android microphone permission in voice calls",
-    "- 普通条目保持原有圆点",
+    "- [Feature] Transfer a chat between accounts",
+    "- Enhancement: faster account switching",
+    "- [Bugfix] Quota label flicker on refresh",
+    "- Plain items keep their bullet",
   ].join("\n");
 
   const html = renderReleaseNotesMarkdown(md);
-  assert.match(html, /<li class="rn-tagged-item"><span class="rn-tag rn-tag-new">新增<\/span><span class="rn-item-text">支持极简模式，可一键隐藏顶栏多余模块<\/span><\/li>/);
-  assert.match(html, /<li class="rn-tagged-item"><span class="rn-tag rn-tag-improve">改进<\/span><span class="rn-item-text">前 20 个账号支持快捷键直切<\/span><\/li>/);
-  assert.match(html, /<li class="rn-tagged-item"><span class="rn-tag rn-tag-fix">修复<\/span><span class="rn-item-text">Windows 下载 <code class="rn-code">\.js<\/code> 文件后一直显示下载中<\/span><\/li>/);
+  assert.match(html, /<li class="rn-tagged-item"><span class="rn-tag rn-tag-new">New<\/span><span class="rn-item-text">Minimal mode hides extra topbar modules in one click<\/span><\/li>/);
+  assert.match(html, /<li class="rn-tagged-item"><span class="rn-tag rn-tag-improve">Improved<\/span><span class="rn-item-text">direct shortcuts for the first 20 accounts<\/span><\/li>/);
+  assert.match(html, /<li class="rn-tagged-item"><span class="rn-tag rn-tag-fix">Fixed<\/span><span class="rn-item-text">Windows <code class="rn-code">\.js<\/code> downloads stuck on downloading<\/span><\/li>/);
   assert.match(html, /<li class="rn-tagged-item"><span class="rn-tag rn-tag-fix">Fixed<\/span><span class="rn-item-text">Android microphone permission in voice calls<\/span><\/li>/);
-  assert.match(html, /<li>普通条目保持原有圆点<\/li>/);
+  assert.match(html, /<span class="rn-tag rn-tag-new">Feature<\/span>/);
+  assert.match(html, /<span class="rn-tag rn-tag-improve">Enhancement<\/span>/);
+  assert.match(html, /<span class="rn-tag rn-tag-fix">Bugfix<\/span>/);
+  assert.match(html, /<li>Plain items keep their bullet<\/li>/);
 });

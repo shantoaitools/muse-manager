@@ -1,11 +1,16 @@
 export type MemberKind = "muse" | "api" | "cli";
 export type AuthState = "unknown" | "authenticated" | "logged_out";
 export type ThemeMode = "system" | "light" | "dark";
-export type LanguageMode = "auto" | "zh-CN" | "en-US" | "ko-KR";
+/**
+ * English-only UI. The language field is kept in persisted settings/snapshots
+ * for compatibility with older data; any stored value is ignored at runtime
+ * and English is always used.
+ */
+export type LanguageMode = "en-US";
 
-/** Resolved UI locale after applying language preference and system default. */
-export type ResolvedLang = "zh-CN" | "en-US" | "ko-KR";
-export type AppSection = "accounts" | "groups" | "skills_plugins" | "muse_code" | "usage" | "sync" | "settings";
+/** Resolved UI locale (English-only). */
+export type ResolvedLang = "en-US";
+export type AppSection = "accounts" | "groups" | "network" | "skills_plugins" | "muse_code" | "usage" | "sync" | "settings";
 
 export interface ScheduledTaskItem {
   id: string;
@@ -352,6 +357,57 @@ export interface GroupChatRecord {
   threadBindings: GroupThreadBinding[];
 }
 
+
+export type NetworkMemberRole = "worker" | "integrator" | "coordinator";
+export type NetworkProjectStatus =
+  | "draft"
+  | "ready"
+  | "running"
+  | "paused"
+  | "done"
+  | "failed"
+  | "cancelled";
+export type NetworkTaskStatus = "pending" | "running" | "done" | "failed" | "blocked";
+
+export interface NetworkMember {
+  accountId: string;
+  alias: string;
+  responsibility: string;
+  role: NetworkMemberRole;
+  skillIds: string[];
+}
+
+export interface NetworkTask {
+  id: string;
+  title: string;
+  instructions: string;
+  assigneeAccountId: string;
+  dependsOn: string[];
+  status: NetworkTaskStatus;
+  result: string;
+  error: string;
+  skillIds: string[];
+}
+
+export interface NetworkActivityEntry {
+  atMs: number;
+  message: string;
+}
+
+/** Muse Network project; exact shape shared with mobile/Android relay. */
+export interface NetworkProject {
+  id: string;
+  name: string;
+  goal: string;
+  status: NetworkProjectStatus;
+  members: NetworkMember[];
+  tasks: NetworkTask[];
+  finalResult: string;
+  activityLog: NetworkActivityEntry[];
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
 export interface SiteAdapterConfig {
   id: string;
   name: string;
@@ -592,6 +648,7 @@ export interface MuseStoreFile {
   accounts: MuseAccountRecord[];
   lastActiveAccountId: string | null;
   groupChats: GroupChatRecord[];
+  networkProjects?: NetworkProject[];
   externalAgents: ExternalAgentRecord[];
   museCodeProviders?: MuseCodeProviderRecord[];
   activeMuseCodeProviderId?: string | null;
@@ -615,6 +672,7 @@ export interface ManagerSnapshot {
   syncingAccountIds?: string[];
   groupChats: GroupChatRecord[];
   activeGroupId: string | null;
+  networkProjects?: NetworkProject[];
   externalAgents: ExternalAgentRecord[];
   museCodeProviders?: MuseCodeProviderRecord[];
   museCodeStatus?: MuseCodeStatus;

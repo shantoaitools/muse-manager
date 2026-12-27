@@ -82,8 +82,8 @@ test("video cooldown lifecycle, pruning (including NaN/array guard), and formatt
   assert.equal(isVideoCooldownActive("a3", map, now), false);
   const pruned = pruneExpiredVideoCooldowns(map, now);
   assert.deepEqual(Object.keys(pruned), ["a1"]);
-  assert.equal(formatVideoCooldownRemaining(now + 3 * 24 * 3600 * 1000 + 2 * 3600 * 1000, "zh-CN", now), "3天2h");
-  assert.equal(formatVideoCooldownRemaining(now + 5 * 3600 * 1000, "en-US", now), "5h");
+  assert.equal(formatVideoCooldownRemaining(now + 3 * 24 * 3600 * 1000 + 2 * 3600 * 1000, now), "3d 2h");
+  assert.equal(formatVideoCooldownRemaining(now + 5 * 3600 * 1000, now), "5h");
 });
 
 test("selectNextPipelineAccount skips busy, tried, logged-out, depleted, cooldown, and respects empty Set vs null", () => {
@@ -189,22 +189,22 @@ test("selectNextPipelineAccount round_robin stays fair without starving accounts
 test("filterAccountsForSidebar handles trimmed tags, aligned quota threshold, and cooldowns", () => {
   const now = 1_700_000_000_000;
   const accounts = [
-    makeAcc("a1", "视频主力1", 20, { tags: [" 视频号 "] }),
-    makeAcc("a2", "视频主力2", 30, { tags: ["视频号"] }),
-    makeAcc("a3", "写稿号", 99, { tags: ["文案"] }), // 1% left -> excluded from available
+    makeAcc("a1", "Video Main 1", 20, { tags: [" video "] }),
+    makeAcc("a2", "Video Main 2", 30, { tags: ["video"] }),
+    makeAcc("a3", "Writer", 99, { tags: ["copy"] }), // 1% left -> excluded from available
   ];
   const cooldowns = { a2: { untilMs: now + 86400_000, reason: "video", markedAtMs: now } };
 
-  assert.equal(filterAccountsForSidebar(accounts, "视频", "all", cooldowns, now).length, 2);
+  assert.equal(filterAccountsForSidebar(accounts, "Video", "all", cooldowns, now).length, 2);
   assert.equal(filterAccountsForSidebar(accounts, "", "available", cooldowns, now).map((a) => a.id).join(","), "a1");
   assert.equal(filterAccountsForSidebar(accounts, "", "video_cooldown", cooldowns, now).map((a) => a.id).join(","), "a2");
-  assert.equal(filterAccountsForSidebar(accounts, "", "tag:视频号", cooldowns, now).length, 2);
+  assert.equal(filterAccountsForSidebar(accounts, "", "tag:video", cooldowns, now).length, 2);
 });
 
 test("detectQuotaLimitText, computeStaggerDelayMs, and createPipelineTasks unique IDs/indices", () => {
   assert.equal(detectQuotaLimitText("You have reached your weekly video generation limit"), true);
-  assert.equal(detectQuotaLimitText("本周视频额度已用完，请7天后重试"), true);
-  assert.equal(detectQuotaLimitText("视频已生成完毕，点击下载"), false);
+  assert.equal(detectQuotaLimitText("This week's video quota is used up, please try again in 7 days"), true);
+  assert.equal(detectQuotaLimitText("Your video is ready, click to download"), false);
   assert.equal(computeStaggerDelayMs(3, 8, () => 0), 3000);
   assert.equal(computeStaggerDelayMs(3, 8, () => 1), 8000);
   const t1 = createPipelineTasks(["A", "B"], 1);
@@ -221,7 +221,7 @@ test("normalizeLatestAssistantMedia & collectPipelineGalleryItems filter unsafe 
   assert.equal(isSafePipelineMediaUrl("file:///etc/passwd"), false);
 
   const norm = normalizeLatestAssistantMedia({
-    text: "  视频已生成完毕  ",
+    text: "  Video generated  ",
     videos: [
       { url: "https://cdn.muse.ai/v1.mp4", poster: "data:image/jpeg;base64,P1", isBlob: false },
       { url: "https://cdn.muse.ai/v1.mp4", poster: "data:image/jpeg;base64,P1", isBlob: false },
@@ -233,20 +233,20 @@ test("normalizeLatestAssistantMedia & collectPipelineGalleryItems filter unsafe 
       "data:image/png;base64,IMG1",
     ],
   });
-  assert.equal(norm.replySnippet, "视频已生成完毕");
+  assert.equal(norm.replySnippet, "Video generated");
   assert.equal(norm.media.length, 2);
   assert.equal(norm.media[0].kind, "video");
   assert.equal(norm.media[1].kind, "image");
 
-  const tasks = createPipelineTasks(["赛博朋克夜景"], 1);
+  const tasks = createPipelineTasks(["Cyberpunk night scene"], 1);
   tasks[0].accountId = "acc-1";
-  tasks[0].accountAlias = "主力号";
+  tasks[0].accountAlias = "Main Account";
   tasks[0].status = "done";
   tasks[0].media = norm.media;
 
   const gallery = collectPipelineGalleryItems(tasks);
   assert.equal(gallery.length, 2);
-  assert.equal(gallery[0].accountAlias, "主力号");
+  assert.equal(gallery[0].accountAlias, "Main Account");
   assert.equal(gallery[0].taskIndex, 1);
 });
 
@@ -268,14 +268,14 @@ test("computeNextAdaptiveCooldown escalates 1h -> 6h -> 24h and resets after 24h
   assert.equal(s3.untilMs - (afterExpiry + 7 * 3600_000), 24 * 3600_000);
   const reset = computeNextAdaptiveCooldown(s3, "auto_quota_limit", afterExpiry + 40 * 3600_000);
   assert.equal(reset.strikes, 1);
-  assert.equal(detectQuotaLimitText("额度恢复后自动生成"), true);
+  assert.equal(detectQuotaLimitText("Auto-generate when quota resets"), true);
   assert.equal(detectWeeklyVideoLimitText("You have reached your weekly video generation limit"), true);
-  assert.equal(detectWeeklyVideoLimitText("每週影片生成上限已達，請 7 天後重試"), true);
-  assert.equal(detectWeeklyVideoLimitText("주간 동영상 생성 한도에 도달했습니다"), true);
-  assert.equal(detectWeeklyVideoLimitText("本周额度已用完"), true);
-  assert.equal(detectQuotaLimitText("过去 7 天视频生成已达上限"), true);
+  assert.equal(detectWeeklyVideoLimitText("Weekly video generation limit reached, please try again in 7 days"), true);
+  assert.equal(detectWeeklyVideoLimitText("7-day video generation limit reached"), true);
+  assert.equal(detectWeeklyVideoLimitText("This week's quota is used up"), true);
+  assert.equal(detectQuotaLimitText("Past 7 days of video generation reached the limit"), true);
   assert.equal(detectWeeklyVideoLimitText("rate limit exceeded, try again in 5 minutes"), false);
-  const weekly = computeNextAdaptiveCooldown(undefined, "auto_quota_limit", t0, "本周视频生成额度已达上限");
+  const weekly = computeNextAdaptiveCooldown(undefined, "auto_quota_limit", t0, "This week's video generation quota limit reached");
   assert.equal(weekly.reason, "weekly_video_limit");
   assert.equal(weekly.untilMs - t0, DEFAULT_VIDEO_COOLDOWN_MS);
 });
@@ -354,13 +354,13 @@ test("shouldAcceptGallerySnapshot isolates threads on the same account and prese
 
   // Duplicate identical prompts in the same thread must be isolated by userTurnIndex
   const msgs = [
-    { role: "user", content: "生成一只橘猫视频" },
+    { role: "user", content: "Generate an orange cat video" },
     { role: "assistant", content: "batch-1-output" },
-    { role: "user", content: "生成一只橘猫视频" },
+    { role: "user", content: "Generate an orange cat video" },
     { role: "assistant", content: "batch-2-output" },
   ];
-  const turn0 = selectTurnSliceFromMessages(msgs, { matchPrompt: "生成一只橘猫视频", userTurnIndex: 0 });
-  const turn1 = selectTurnSliceFromMessages(msgs, { matchPrompt: "生成一只橘猫视频", userTurnIndex: 1 });
+  const turn0 = selectTurnSliceFromMessages(msgs, { matchPrompt: "Generate an orange cat video", userTurnIndex: 0 });
+  const turn1 = selectTurnSliceFromMessages(msgs, { matchPrompt: "Generate an orange cat video", userTurnIndex: 1 });
   assert.equal(turn0.matched, true);
   assert.equal(turn0.items[0].content, "batch-1-output");
   assert.equal(turn1.matched, true);
@@ -368,14 +368,14 @@ test("shouldAcceptGallerySnapshot isolates threads on the same account and prese
 
   // Rolled 80-message window: userOrdinal starts at 40 (earlier turns dropped by slice(-80))
   const rolledWindow = [
-    { role: "user", content: "生成一只橘猫视频", userOrdinal: 40 },
+    { role: "user", content: "Generate an orange cat video", userOrdinal: 40 },
     { role: "assistant", content: "rolled-turn-40-output" },
-    { role: "user", content: "生成一只橘猫视频", userOrdinal: 41 },
+    { role: "user", content: "Generate an orange cat video", userOrdinal: 41 },
     { role: "assistant", content: "rolled-turn-41-output" },
   ];
-  const rolled40 = selectTurnSliceFromMessages(rolledWindow, { matchPrompt: "生成一只橘猫视频", userTurnIndex: 40 });
+  const rolled40 = selectTurnSliceFromMessages(rolledWindow, { matchPrompt: "Generate an orange cat video", userTurnIndex: 40 });
   assert.equal(rolled40.matched, true);
   assert.equal(rolled40.items[0].content, "rolled-turn-40-output");
-  const rolledDropped = selectTurnSliceFromMessages(rolledWindow, { matchPrompt: "生成一只橘猫视频", userTurnIndex: 10 });
+  const rolledDropped = selectTurnSliceFromMessages(rolledWindow, { matchPrompt: "Generate an orange cat video", userTurnIndex: 10 });
   assert.equal(rolledDropped.matched, false);
 });

@@ -3245,14 +3245,6 @@ code {
 .top-icon-btn.has-online-dot {
   position: relative;
 }
-.top-lang-btn {
-  width: auto;
-  min-width: 28px;
-  padding: 0 6px;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-}
 .top-icon-btn.has-online-dot::after {
   content: "";
   position: absolute;
@@ -5305,5 +5297,81 @@ code {
   .ui-acc-chev,
   .ui-acc-body {
     transition: none !important;
+  }
+}
+
+/* Muse Network project board */
+.badge.active { background: var(--primary-soft, var(--panel-subtle)); color: var(--primary); }
+.net-stage { display: flex; flex-direction: column; gap: 18px; max-width: 1080px; margin: 0 auto; width: 100%; }
+.net-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.net-name { font-size: 17px; font-weight: 750; min-width: 240px; flex: 0 1 420px; }
+.net-limit-note { line-height: 1.55; }
+.net-warnings { display: flex; flex-direction: column; gap: 6px; }
+.net-warning { background: var(--warn-soft); color: var(--warn); border-radius: 9px; padding: 8px 11px; font-size: 12.5px; }
+.net-task-error { background: var(--danger-soft); color: var(--danger); border-radius: 9px; padding: 8px 11px; font-size: 12.5px; line-height: 1.5; }
+.net-section-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+.net-section-head h3 { font-size: 15px; font-weight: 720; margin: 0; }
+.net-member-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+.net-member-toggle { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+.net-skill-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.net-skill-chip { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; padding: 3px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel-subtle); cursor: pointer; }
+.net-task-list { display: flex; flex-direction: column; gap: 12px; }
+.net-result summary { cursor: pointer; font-size: 12.5px; font-weight: 650; color: var(--text-sub); }
+.net-result pre, .net-final pre { white-space: pre-wrap; word-break: break-word; font: inherit; font-size: 12.5px; line-height: 1.6; background: var(--panel-subtle); border: 1px solid var(--border); border-radius: 9px; padding: 11px 13px; margin: 8px 0 0; max-height: 420px; overflow-y: auto; }
+.net-activity { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; line-height: 1.5; }
+.net-activity-row { display: flex; gap: 10px; }
+.net-activity-row .hint-text { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+
+/* ---- Presentation polish: entry + hover motion (Change #8) ----
+   Entry animations are opt-in via one-shot classes (.animate-in on modals,
+   .toast-in on toasts, .stage-enter on section change) so snapshot
+   re-renders never replay them. All motion is transform/opacity only. */
+.notice-bar.toast-in {
+  animation: toastIn 220ms var(--ease-out);
+}
+.modal-box.animate-in {
+  animation: museModalPop 220ms var(--ease-out);
+}
+.member-check-item {
+  transition: background-color 140ms var(--ease-out), transform 140ms var(--ease-out);
+}
+@media (hover: hover) {
+  .btn:hover:not(:disabled) {
+    transform: translateY(-0.5px);
+  }
+  .btn:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+  .acc-card:hover,
+  .panel-card:hover,
+  .card:hover,
+  .grp-tpl-card:hover {
+    transform: translateY(-1px);
+    box-shadow: var(--card-shadow-hover);
+  }
+  .member-check-item:hover {
+    transform: translateX(2px);
+  }
+  .nav-pill:hover,
+  .seg-btn:hover,
+  .top-icon-btn:hover {
+    transform: translateY(-0.5px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .notice-bar.toast-in,
+  .modal-box.animate-in {
+    animation: none !important;
+  }
+  .btn:hover:not(:disabled),
+  .acc-card:hover,
+  .panel-card:hover,
+  .card:hover,
+  .grp-tpl-card:hover,
+  .member-check-item:hover,
+  .nav-pill:hover,
+  .seg-btn:hover,
+  .top-icon-btn:hover {
+    transform: none !important;
   }
 }

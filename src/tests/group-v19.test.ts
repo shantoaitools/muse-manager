@@ -29,55 +29,55 @@ import type { GroupChatAttachment, GroupChatRecord } from "../shared/types";
 
 test("Commander workflow builds dispatch, execute, and synthesize instructions", () => {
   const peers = [
-    { alias: "Claude", role: "安全审计" },
-    { alias: "GPT", role: "性能优化" },
+    { alias: "Claude", role: "Security Audit" },
+    { alias: "GPT", role: "Performance Optimization" },
   ];
   const dispatch = buildCommanderStageInstruction("dispatch", "MuseLead", peers);
-  assert.match(dispatch, /总指挥官（MuseLead）/);
-  assert.match(dispatch, /@Claude（角色：安全审计）/);
-  assert.match(dispatch, /@GPT（角色：性能优化）/);
+  assert.match(dispatch, /Commander \("MuseLead"\)/);
+  assert.match(dispatch, /@Claude \(role: Security Audit\)/);
+  assert.match(dispatch, /@GPT \(role: Performance Optimization\)/);
 
   const execute = buildCommanderStageInstruction(
     "execute",
     "MuseLead",
     peers,
-    "1. @Claude 查 XSS\n2. @GPT 查复杂度",
+    "1. @Claude check XSS\n2. @GPT check complexity",
     "Claude",
-    "安全审计"
+    "Security Audit"
   );
-  assert.match(execute, /1\. @Claude 查 XSS/);
-  assert.match(execute, /角色：安全审计/);
+  assert.match(execute, /1\. @Claude check XSS/);
+  assert.match(execute, /role: Security Audit/);
 
   const synth = buildCommanderStageInstruction(
     "synthesize",
     "MuseLead",
     peers,
-    "分工方案",
+    "Assignment plan",
     "",
     "",
     [
-      { author: "Claude", content: "无高危 XSS" },
-      { author: "GPT", content: "缓存命中率提升 40%" },
+      { author: "Claude", content: "No high-severity XSS" },
+      { author: "GPT", content: "Cache hit rate up 40%" },
     ]
   );
-  assert.match(synth, /汇总拍板/);
-  assert.match(synth, /无高危 XSS/);
-  assert.match(synth, /缓存命中率提升 40%/);
+  assert.match(synth, /Synthesis & Decision/);
+  assert.match(synth, /No high-severity XSS/);
+  assert.match(synth, /Cache hit rate up 40%/);
 });
 
 test("Multi-round discussion prompt formats intermediate and final rounds", () => {
   const prev = [
-    { author: "Muse A", content: "建议优先做 MVP" },
-    { author: "Muse B", content: "需要补安全门禁" },
+    { author: "Muse A", content: "Prioritize the MVP" },
+    { author: "Muse B", content: "Add a security gate" },
   ];
   const r2 = buildDiscussionRoundInstruction(2, 4, "Muse A", prev);
-  assert.match(r2, /第 2\/4 轮/);
-  assert.match(r2, /建议优先做 MVP/);
-  assert.doesNotMatch(r2, /这是最后一轮/);
+  assert.match(r2, /round 2\/4/);
+  assert.match(r2, /Prioritize the MVP/);
+  assert.doesNotMatch(r2, /final round/);
 
   const r4 = buildDiscussionRoundInstruction(4, 4, "Muse A", prev);
-  assert.match(r4, /第 4\/4 轮/);
-  assert.match(r4, /这是最后一轮/);
+  assert.match(r4, /round 4\/4/);
+  assert.match(r4, /final round/);
 });
 
 test("4 scenario templates assign roles cleanly to arbitrary member counts", () => {
@@ -94,14 +94,14 @@ test("4 scenario templates assign roles cleanly to arbitrary member counts", () 
     { kind: "cli", id: "c1" },
   ]);
   assert.equal(roles.length, 4);
-  assert.match(roles[0].role, /总架构师/);
-  assert.match(roles[1].role, /安全审计/);
-  assert.match(roles[3].role, /性能与可靠性/);
+  assert.match(roles[0].role, /Lead Architect/);
+  assert.match(roles[1].role, /Security Auditor/);
+  assert.match(roles[3].role, /Performance & Reliability/);
 });
 
 test("redactSensitiveText masks emails, API keys, and Bearer tokens", () => {
   const input =
-    "联系 alice.smith@gmail.com，使用 sk-proj-1234567890abcdef1234、github_pat_11ABCDEF1234567890、AKIAIOSFODNN7EXAMPLE 与 Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+    "Contact alice.smith@gmail.com, using sk-proj-1234567890abcdef1234 , github_pat_11ABCDEF1234567890 , AKIAIOSFODNN7EXAMPLE and Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
   const redacted = redactSensitiveText(input);
   assert.ok(!redacted.includes("alice.smith@gmail.com"));
   assert.ok(redacted.includes("a***@gmail.com"));
@@ -151,11 +151,11 @@ test("renderMermaidToSvg renders flowchart, sequence, state, pie safely with zer
 
 test("renderGroupRichMarkdown escapes XSS, blocks javascript: links, protects URLs with **, and handles lone surrogates", () => {
   const md = [
-    "# 结论 <img src=x onerror=alert(1)>",
-    "访问 [恶意](javascript:alert(1)) 与 [官网](https://museswitcher.org/a**b**c) 和 **加粗**",
+    "# Conclusion <img src=x onerror=alert(1)>",
+    "Visit [malicious](javascript:alert(1)) and [official site](https://example.org/a**b**c) and **bold**",
     "```mermaid",
     "flowchart TD",
-    "  A[需求] --> B[上线]",
+    "  A[Requirements] --> B[Launch]",
     "```",
     "```ts",
     "const x = '<script>boom()</script>\uD800';",
@@ -165,8 +165,8 @@ test("renderGroupRichMarkdown escapes XSS, blocks javascript: links, protects UR
   assert.ok(!html.includes("<img"));
   assert.ok(html.includes("&lt;img src=x onerror=alert(1)&gt;"));
   assert.ok(!html.includes('href="javascript:'));
-  assert.ok(html.includes('data-open-ext-url="https://museswitcher.org/a**b**c"'));
-  assert.ok(html.includes("<strong>加粗</strong>"));
+  assert.ok(html.includes('data-open-ext-url="https://example.org/a**b**c"'));
+  assert.ok(html.includes("<strong>bold</strong>"));
   assert.ok(html.includes("gm-mermaid-card"));
   assert.ok(!html.includes("<script>boom()"));
   assert.ok(html.includes("&lt;script&gt;boom()"));
@@ -185,9 +185,9 @@ test("selectShareMessages scopes to latest round or all messages cleanly", () =>
     maxRelayHops: 2,
     threadBindings: [],
     messages: [
-      { id: "u1", role: "user", sender: null, senderName: "我", content: "Q1", createdAtMs: 1, status: "done", targets: [], error: null },
+      { id: "u1", role: "user", sender: null, senderName: "Me", content: "Q1", createdAtMs: 1, status: "done", targets: [], error: null },
       { id: "a1", role: "assistant", sender: { kind: "muse", id: "1" }, senderName: "M1", content: "A1", createdAtMs: 2, status: "done", targets: [], error: null },
-      { id: "u2", role: "user", sender: null, senderName: "我", content: "Q2", createdAtMs: 3, status: "done", targets: [], error: null },
+      { id: "u2", role: "user", sender: null, senderName: "Me", content: "Q2", createdAtMs: 3, status: "done", targets: [], error: null },
       { id: "a2", role: "assistant", sender: { kind: "muse", id: "1" }, senderName: "M1", content: "A2", createdAtMs: 4, status: "done", targets: [], error: null },
     ],
   };
@@ -206,7 +206,7 @@ test("selectShareMessagesWithMeta and computeShareCardFit report >24 message and
     id: `m${i + 1}`,
     role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
     sender: i % 2 === 0 ? null : { kind: "muse" as const, id: "1" },
-    senderName: i % 2 === 0 ? "我" : "M1",
+    senderName: i % 2 === 0 ? "Me" : "M1",
     content: `Message #${i + 1}`,
     createdAtMs: i + 1,
     status: "done" as const,

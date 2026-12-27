@@ -34,7 +34,7 @@ function isAsciiAlnum(ch: string | undefined): boolean {
 }
 
 /**
- * Parses @all / @全体 / @member mentions from message text.
+ * Parses @all / @everyone / @member mentions from message text.
  */
 export function parseAtMentions(
   content: string,
@@ -64,12 +64,10 @@ export function parseAtMentions(
       continue;
     }
     const after = content.slice(idx + 1);
-    if (
-      after.startsWith("全体成员") ||
-      after.startsWith("全体") ||
-      after.startsWith("所有人") ||
-      (startsWithIgnoreCase(after, "all") !== null && !isAsciiAlnum(after[3]))
-    ) {
+    const allAliasLen = ["all members", "everyone", "all"]
+      .map((alias) => startsWithIgnoreCase(after, alias))
+      .find((len) => len !== null && !isAsciiAlnum(after[len]));
+    if (allAliasLen !== undefined) {
       mentionAll = true;
       idx += 1;
       continue;
@@ -114,7 +112,7 @@ export function stripRoutingMentions(
   content: string,
   eligibleMembers: EligibleMember[]
 ): string {
-  const aliases = [...eligibleMembers.map((m) => m.alias), "全体成员", "全体", "所有人", "all", "muse", "api", "cli"].sort(
+  const aliases = [...eligibleMembers.map((m) => m.alias), "all members", "everyone", "all", "muse", "api", "cli"].sort(
     (a, b) => b.length - a.length
   );
 
@@ -172,13 +170,13 @@ export function selectAutoChannelAccount(
   excluded: MemberKey[]
 ): EligibleMember {
   const now = ctx.nowMs ?? Date.now();
-  const channelLabel = channel === "muse" ? "Muse" : channel === "api" ? "OpenAI API" : "本地 CLI";
+  const channelLabel = channel === "muse" ? "Muse" : channel === "api" ? "OpenAI API" : "Local CLI";
   const candidatesRaw = eligibleMembers.filter(
     (m) => m.key.kind === channel && !excluded.some((ex) => memberKeysEqual(ex, m.key))
   );
 
   if (candidatesRaw.length === 0) {
-    throw new Error(`渠道「${channelLabel}」下暂无可用成员`);
+    throw new Error(`No available members in channel "${channelLabel}"`);
   }
 
   const usable: Array<{
@@ -230,7 +228,7 @@ export function selectAutoChannelAccount(
   }
 
   if (usable.length === 0) {
-    throw new Error(`渠道「${channelLabel}」下所有账号额度已耗尽或待授权`);
+    throw new Error(`All accounts in channel "${channelLabel}" are out of quota or awaiting approval`);
   }
 
   const stickyKey = ctx.stickyChannelAccount.get(`${ctx.group.id}:${channel}`);
@@ -284,14 +282,14 @@ export function buildGroupMemberPrompt(params: {
   const sysSections: string[] = [];
   if (includeKnowledge) {
     if (myRole) {
-      sysSections.push(`你的群聊角色：${myRole}（请侧重从该视角回答）。`);
+      sysSections.push(`Your group role: ${myRole} (answer primarily from this perspective).`);
     }
     if (group.sharedContext.trim()) {
-      sysSections.push(`[共享上下文]\n${group.sharedContext.trim().slice(0, 3200)}`);
+      sysSections.push(`[Shared context]\n${group.sharedContext.trim().slice(0, 3200)}`);
     }
     if (allSkills.length > 0) {
-      const lines = allSkills.map((sk) => `- 《${sk.name.trim()}》：${sk.content.trim()}`);
-      sysSections.push(`[已启用技能]\n${lines.join("\n").slice(0, 4200)}`);
+      const lines = allSkills.map((sk) => `- "${sk.name.trim()}": ${sk.content.trim()}`);
+      sysSections.push(`[Enabled skills]\n${lines.join("\n").slice(0, 4200)}`);
     }
   }
 
@@ -301,14 +299,14 @@ export function buildGroupMemberPrompt(params: {
       .map((m) => `@${m.alias}`);
     if (peers.length > 0 && hopDepth < group.maxRelayHops) {
       sysSections.push(
-        `[A2A 接力规则] 你是「${memberAlias}」。若需要其他成员继续补充或验证，可在回复末尾用 ${peers.join(" / ")} 点名接力（剩余可接力 ${group.maxRelayHops - hopDepth} 跳）；若结论已完整则无需点名。`
+        `[A2A Relay Rules] You are "${memberAlias}". If another member should continue or verify, mention ${peers.join(" / ")} at the end of your reply to hand off (${group.maxRelayHops - hopDepth} relay hop(s) remaining); if your conclusion is complete, do not mention anyone.`
       );
     }
   }
 
   const stageClean = (stageInstruction || "").trim();
   if (stageClean) {
-    sysSections.push(`[阶段要求]\n${stageClean}`);
+    sysSections.push(`[Stage requirements]\n${stageClean}`);
   }
 
   const systemPrompt = sysSections.join("\n\n");
@@ -320,8 +318,8 @@ export function buildGroupMemberPrompt(params: {
 
   const combinedWebPrompt = [
     systemPrompt,
-    `[当前问题]\n${userPrompt}`,
-    "（请直接回答「当前问题」，不要复述上方方括号标题）",
+    `[Current question]\n${userPrompt}`,
+    "(Answer the \"Current question\" directly; do not repeat the bracketed headings above)",
   ].join("\n\n");
 
   return { systemPrompt, userPrompt, combinedWebPrompt };
@@ -334,28 +332,28 @@ export function buildReviewStageInstruction(
   critiques: Array<{ author: string; content: string }> = []
 ): string {
   if (stage === "draft") {
-    return "你负责「方案初稿」阶段：请先给出一份结构清晰、可落地的首版方案或核心解答，供后续成员交叉评审。";
+    return "You own the Draft stage: produce a clear, actionable first version of the plan or core answer for other members to cross-review.";
   }
   if (stage === "critique") {
     return [
-      `你负责「交叉评审」阶段。以下是「${draftAuthor}」提交的方案初稿：`,
+      `You own the Cross-Review stage. Below is the draft submitted by "${draftAuthor}":`,
       "---",
       draftText.slice(0, 3500),
       "---",
-      "请重点指出该初稿的遗漏、边界风险、假设漏洞或可优化点，并提出具体改进建议。",
+      "Focus on gaps, edge-case risks, flawed assumptions, and improvements, with concrete suggestions.",
     ].join("\n");
   }
   const critiqueSummary = critiques
-    .map((c) => `【${c.author} 评审意见】\n${c.content.slice(0, 1800)}`)
+    .map((c) => `[Review by ${c.author}]\n${c.content.slice(0, 1800)}`)
     .join("\n\n");
   return [
-    `你负责「综合定稿」阶段。以下是「${draftAuthor}」的方案初稿与评审意见：`,
-    "--- 初稿 ---",
+    `You own the Synthesis stage. Below are the draft by "${draftAuthor}" and the review comments:`,
+    "--- Draft ---",
     draftText.slice(0, 2500),
-    "--- 评审意见 ---",
+    "--- Review Comments ---",
     critiqueSummary.slice(0, 4000),
     "---",
-    "请吸收合理建议、修正已发现问题，输出最终定稿结论。",
+    "Incorporate the valid suggestions, fix the issues found, and output the final conclusion.",
   ].join("\n");
 }
 
@@ -370,34 +368,34 @@ export function buildCommanderStageInstruction(
 ): string {
   if (stage === "dispatch") {
     const roster = peers
-      .map((p, idx) => `${idx + 1}. @${p.alias}${p.role ? `（角色：${p.role}）` : ""}`)
+      .map((p, idx) => `${idx + 1}. @${p.alias}${p.role ? ` (role: ${p.role})` : ""}`)
       .join("\n");
     return [
-      `你担任本轮「总指挥官（${commanderAlias}）」，负责拆解任务并派活给以下专家成员：`,
+      `You are the Commander ("${commanderAlias}") for this round, responsible for breaking down the task and assigning work to these expert members:`,
       roster,
-      "请输出清晰的任务拆解与分工方案，明确每位成员 @成员名 的子任务目标、关注边界与交付要求，篇幅精炼可执行。",
+      "Output a clear task breakdown and assignment plan, specifying each member's (@name) subtask goal, boundaries, and deliverables. Keep it concise and executable.",
     ].join("\n");
   }
   if (stage === "execute") {
     return [
-      `你正在执行总指挥官「${commanderAlias}」分配的专家子任务（你是「${workerAlias}」${workerRole ? `，角色：${workerRole}` : ""}）。`,
-      "--- 指挥官分工方案 ---",
+      `You are executing an expert subtask assigned by Commander "${commanderAlias}" (you are "${workerAlias}"${workerRole ? `, role: ${workerRole}` : ""}).`,
+      "--- Commander Assignment Plan ---",
       planText.slice(0, 3200),
       "---",
-      "请聚焦分配给你的子任务与专业视角，给出扎实、可验证的具体成果或分析，无需重复他人的部分。",
+      "Focus on your assigned subtask and professional perspective; give solid, verifiable results or analysis without repeating others' parts.",
     ].join("\n");
   }
   const resultsText = workerResults
-    .map((r) => `【${r.author} 交付成果】\n${r.content.slice(0, 2000)}`)
+    .map((r) => `[Deliverable by ${r.author}]\n${r.content.slice(0, 2000)}`)
     .join("\n\n");
   return [
-    `你是总指挥官「${commanderAlias}」，现进入「汇总拍板」阶段。`,
-    "--- 你之前的分工方案 ---",
+    `You are Commander "${commanderAlias}", now entering the Synthesis & Decision stage.`,
+    "--- Your Previous Assignment Plan ---",
     planText.slice(0, 1600),
-    "--- 各专家交付成果 ---",
+    "--- Expert Deliverables ---",
     resultsText.slice(0, 4800),
     "---",
-    "请整合所有专家交付内容，裁决分歧、补齐衔接，输出最终可执行的综合结论与行动清单。",
+    "Integrate all expert deliverables, resolve disagreements, fill gaps, and output the final executable conclusion and action list.",
   ].join("\n");
 }
 
@@ -408,17 +406,17 @@ export function buildDiscussionRoundInstruction(
   prevRoundReplies: Array<{ author: string; content: string }>
 ): string {
   const prevSummary = prevRoundReplies
-    .map((r) => `【${r.author}】\n${r.content.slice(0, 1500)}`)
+    .map((r) => `[${r.author}]\n${r.content.slice(0, 1500)}`)
     .join("\n\n");
   const isFinal = roundIndex >= totalRounds;
   return [
-    `当前进入多轮托管讨论第 ${roundIndex}/${totalRounds} 轮（你是「${memberAlias}」）。以下是上一轮各成员的观点：`,
+    `This is round ${roundIndex}/${totalRounds} of a multi-round hosted discussion (you are "${memberAlias}"). Below are the previous round's views:`,
     "---",
     prevSummary.slice(0, 4200),
     "---",
     isFinal
-      ? "这是最后一轮：请直接针对分歧点收敛共识，给出你修正后的最终核心立场与落地建议（不要重复客套）。"
-      : "请直接回应其他成员的观点：指出你认同/质疑的地方、补充关键遗漏，推动讨论向可执行结论收敛。",
+      ? "This is the final round: converge on the points of disagreement and give your revised final position and actionable recommendations (no pleasantries)."
+      : "Respond directly to other members' views: note what you agree with or question, fill key gaps, and move the discussion toward an executable conclusion.",
   ].join("\n");
 }
 
@@ -438,10 +436,10 @@ export function summarizeLatestRoundForContext(group: GroupChatRecord): string |
   if (replies.length === 0) return null;
 
   const topic = userMsg.content.replace(/\s+/g, " ").trim().slice(0, 42);
-  const lines = [`[本轮结论汇总 · ${topic}]`];
+  const lines = [`[Round Summary · ${topic}]`];
   for (const rep of replies) {
     const snippet = rep.content.replace(/\s+/g, " ").trim().slice(0, 320);
-    const stageTag = rep.stageLabel ? `（${rep.stageLabel}）` : "";
+    const stageTag = rep.stageLabel ? ` (${rep.stageLabel})` : "";
     lines.push(`- ${rep.senderName}${stageTag}: ${snippet}`);
   }
   return lines.join("\n");

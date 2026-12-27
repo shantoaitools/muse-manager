@@ -9,14 +9,13 @@ import {
 
 test("local-bridge builds system prompt, parses latest valid tool call, and rejects unknown tools", () => {
   const prompt = buildLocalBridgeSystemPrompt(
-    { enabled: true, allowedDirs: ["/Users/demo/work"], autoApproveReads: true, allowShell: false },
-    false
+    { enabled: true, allowedDirs: ["/Users/demo/work"], autoApproveReads: true, allowShell: false }
   );
   assert.ok(prompt.includes("/Users/demo/work"));
-  assert.ok(prompt.includes("当前未开启"));
+  assert.ok(prompt.includes("disabled by user"));
 
   const reply = [
-    "我先看看目录内容：",
+    "Let me look at the directory contents:",
     '<<<MUSE_LOCAL_TOOL {"tool":"fs_list_dir","args":{"path":"/Users/demo/work"}} >>>',
   ].join("\n");
   const parsed = parseLatestLocalToolCall(reply);

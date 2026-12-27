@@ -23,11 +23,11 @@ function makeAcc(id: string, alias: string, usedPct: number, authState: "authent
     proxyUrl: null,
     timezone: null,
     avatarUrl: null,
-    quotaText: `已使用 ${usedPct}%`,
+    quotaText: `${usedPct}% used`,
     quotaPercent: Math.max(0, 100 - usedPct),
     quotaDetail: {
       planLabel: "Plan",
-      planValue: `已使用 ${usedPct}%`,
+      planValue: `${usedPct}% used`,
       planSubtext: null,
       planUsedPercent: usedPct,
       extraLabel: null,
@@ -154,19 +154,19 @@ test("selectAutoChannelAccount and pickRerouteMuseAccount deprioritize video-coo
 
 test("extractPromptsFromGroupReply parses numbered lists, fenced blocks, and plain fallback", () => {
   const numbered = [
-    "以下是3条分镜脚本：",
-    "1. **镜头一**：赛博朋克雨夜街头，霓虹倒影",
-    "   镜头缓慢推进",
-    "2. **镜头二**：主角转身特写，浅景深",
-    "3. 无人机航拍城市天际线，日出金光",
+    "Here are 3 storyboard prompts:",
+    "1. **Shot One**: Cyberpunk rainy night street, neon reflections",
+    "   Slow camera push-in",
+    "2. **Shot Two**: Lead turns in close-up, shallow depth of field",
+    "3. Drone aerial of the city skyline at golden sunrise",
   ].join("\n");
   const listOut = extractPromptsFromGroupReply(numbered);
   assert.equal(listOut.length, 3);
-  assert.ok(listOut[0].includes("镜头一: 赛博朋克雨夜街头"));
-  assert.ok(listOut[0].includes("镜头缓慢推进"));
-  assert.equal(listOut[2], "无人机航拍城市天际线，日出金光");
+  assert.ok(listOut[0].includes("Shot One: Cyberpunk rainy night street"));
+  assert.ok(listOut[0].includes("Slow camera push-in"));
+  assert.equal(listOut[2], "Drone aerial of the city skyline at golden sunrise");
 
-  const fenced = "方案如下：\n```prompt\nShot A neon city\n```\n```text\nShot B ocean waves\n```";
+  const fenced = "Plan below:\n```prompt\nShot A neon city\n```\n```text\nShot B ocean waves\n```";
   const fencedOut = extractPromptsFromGroupReply(fenced);
   assert.deepEqual(fencedOut, ["Shot A neon city", "Shot B ocean waves"]);
 
@@ -175,38 +175,38 @@ test("extractPromptsFromGroupReply parses numbered lists, fenced blocks, and pla
 
   // Bold title with colon inside, full-bold item, headings stopping continuation, and lists inside code fences ignored
   const tricky = [
-    "1. **镜头一：** 雨夜街头",
-    "2. **霓虹倒影**",
-    "## 总结",
-    "以上是全部镜头",
+    "1. **Shot One:** Rainy night street",
+    "2. **Neon Reflections**",
+    "## Summary",
+    "That is all the shots",
   ].join("\n");
   const trickyOut = extractPromptsFromGroupReply(tricky);
-  assert.deepEqual(trickyOut, ["镜头一: 雨夜街头", "霓虹倒影"]);
+  assert.deepEqual(trickyOut, ["Shot One: Rainy night street", "Neon Reflections"]);
 
-  const codeFenceWithList = "说明：\n```json\n- item 1\n- item 2\n```";
+  const codeFenceWithList = "Notes:\n```json\n- item 1\n- item 2\n```";
   assert.equal(extractPromptsFromGroupReply(codeFenceWithList).length, 1);
 });
 
 test("filterGroupMessagesByQuery, exportGroupChatToMarkdown, and buildCompactHistorySummary work cleanly", () => {
   const msgs: GroupChatMessage[] = [
-    makeMsg("u1", "user", "我", "帮我设计视频分镜"),
-    makeMsg("a1", "assistant", "Muse-1", "1. 城市航拍\n联系 user@example.com", {
-      stageLabel: "初稿",
+    makeMsg("u1", "user", "Me", "Design a video storyboard for me"),
+    makeMsg("a1", "assistant", "Muse-1", "1. City aerial\nContact user@example.com", {
+      stageLabel: "Draft",
       createdAtMs: Number.NaN,
-      quote: { messageId: "u1", senderName: "我", snippet: "第一行引用\n第二行引用" },
+      quote: { messageId: "u1", senderName: "Me", snippet: "First quote line\nSecond quote line" },
     }),
-    makeMsg("a2", "assistant", "Muse-2", "建议增加逆光镜头", { stageLabel: "评审" }),
+    makeMsg("a2", "assistant", "Muse-2", "Add a backlit shot", { stageLabel: "Review" }),
   ];
-  assert.equal(filterGroupMessagesByQuery(msgs, "航拍").length, 1);
-  assert.equal(filterGroupMessagesByQuery(msgs, "评审").length, 1);
+  assert.equal(filterGroupMessagesByQuery(msgs, "aerial").length, 1);
+  assert.equal(filterGroupMessagesByQuery(msgs, "Review").length, 1);
   assert.equal(filterGroupMessagesByQuery(msgs, "").length, 3);
 
   const group: GroupChatRecord = {
     id: "g1",
-    name: "视频创作群",
+    name: "Video Creation Group",
     members: [{ kind: "muse", id: "a1" }],
     messages: msgs,
-    sharedContext: "目标风格：电影质感",
+    sharedContext: "Target style: cinematic",
     sharedSkills: [],
     memberRoles: [],
     workflowMode: "review",
@@ -215,15 +215,15 @@ test("filterGroupMessagesByQuery, exportGroupChatToMarkdown, and buildCompactHis
     createdAtMs: 1700000000000,
   };
   const mdRedacted = exportGroupChatToMarkdown(group, { redact: true });
-  assert.ok(mdRedacted.includes("# 视频创作群"));
+  assert.ok(mdRedacted.includes("# Video Creation Group"));
   assert.ok(mdRedacted.includes("## Shared Context"));
   assert.ok(mdRedacted.includes("(unknown time)"));
-  assert.ok(mdRedacted.includes("> 第二行引用"));
+  assert.ok(mdRedacted.includes("> Second quote line"));
   assert.ok(!mdRedacted.includes("user@example.com"));
 
   const summary = buildCompactHistorySummary(msgs, 500);
-  assert.ok(summary.includes("历史轮次压缩摘要"));
-  assert.ok(summary.includes("Q1: 帮我设计视频分镜"));
+  assert.ok(summary.includes("Compressed history summary"));
+  assert.ok(summary.includes("Q1: Design a video storyboard for me"));
   assert.ok(summary.includes("Muse-1"));
   assert.ok(summary.length <= 500);
 });

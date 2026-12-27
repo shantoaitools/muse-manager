@@ -81,45 +81,39 @@ test("buildQuotaHoverTooltip includes used/remaining percent and reset countdown
     cookieSessionOnly: false,
     lastSyncedAtMs: now - 10 * 60_000,
   };
-  const tip = buildQuotaHoverTooltip(acc, "en-US", now);
+  const tip = buildQuotaHoverTooltip(acc, now);
   assert.ok(tip.includes("40% used (60% left)"));
   assert.ok(tip.includes("3h 30m"));
   assert.ok(tip.includes("Top-up: 10% used (90% left)"));
   assert.ok(tip.includes("10m ago"));
 
-  const accRelEn = {
+  const accRel = {
     ...acc,
     quotaDetail: {
       ...acc.quotaDetail!,
       planSubtext: "Resets in 3h 20m",
     },
   };
-  const tipRelEn = buildQuotaHoverTooltip(accRelEn, "en-US", now);
-  assert.ok(tipRelEn.includes("3h 20m"));
+  const tipRel = buildQuotaHoverTooltip(accRel, now);
+  assert.ok(tipRel.includes("3h 20m"));
 
-  const tipKo = buildQuotaHoverTooltip({
+  // English relative-duration subtext still parses into a tooltip countdown.
+  const tipRelSubtext = buildQuotaHoverTooltip({
     ...acc,
     quotaDetail: {
       ...acc.quotaDetail!,
-      planLabel: "周限额",
-      planValue: "已使用 40%",
-      planSubtext: "3小时20分后重置",
-      extraLabel: "Top-up",
-      extraValue: "10% used",
+      planSubtext: "3 hours 20 minutes until reset",
     },
-  }, "ko-KR", now);
-  assert.ok(tipKo.includes("주간 한도: 40% 사용 (60% 남음)"));
-  assert.ok(tipKo.includes("초기화: 3시간 20분 후"));
-  assert.ok(tipKo.includes("추가 한도: 10% 사용 (90% 남음)"));
-  assert.ok(tipKo.includes("동기화: 10분 전"));
-  assert.doesNotMatch(tipKo, /[\u4e00-\u9fff]/);
+  }, now);
+  assert.ok(tipRelSubtext.includes("Reset:"));
+  assert.ok(tipRelSubtext.includes("(in 3h 20m)"));
+  assert.ok(tipRelSubtext.includes("Top-up: 10% used (90% left)"));
 });
 
 test("formatProxyCheckBadge marks stale after 4 hours", () => {
   const now = 1_700_000_000_000;
   const fresh = formatProxyCheckBadge(
     { proxyKey: "http://a:1", ok: true, exitIp: "1.2.3.4", exitCountry: "US", latencyMs: 120, checkedAtMs: now - 15 * 60_000 },
-    "en-US",
     now
   );
   assert.equal(fresh.stale, false);
@@ -127,7 +121,6 @@ test("formatProxyCheckBadge marks stale after 4 hours", () => {
 
   const stale = formatProxyCheckBadge(
     { proxyKey: "http://a:1", ok: true, exitIp: "1.2.3.4", exitCountry: "US", latencyMs: 120, checkedAtMs: now - PROXY_CHECK_STALE_MS - 60_000 },
-    "en-US",
     now
   );
   assert.equal(stale.stale, true);

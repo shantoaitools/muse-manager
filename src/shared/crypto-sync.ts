@@ -52,7 +52,7 @@ export function encryptBackupPayload(
 ): EncryptedBackupEnvelope {
   const cleanPass = passphrase.trim();
   if (cleanPass.length < 4) {
-    throw new Error("加密口令长度至少需要 4 位");
+    throw new Error("Encryption passphrase must be at least 4 characters");
   }
   const salt = crypto.randomBytes(16);
   const iv = crypto.randomBytes(12);
@@ -93,18 +93,18 @@ export function decryptBackupEnvelope(
   try {
     parsed = JSON.parse(rawJson.trim());
   } catch {
-    throw new Error("备份文件不是合法的 JSON 格式");
+    throw new Error("Backup file is not valid JSON");
   }
   if (!parsed || typeof parsed !== "object") {
-    throw new Error("备份文件内容格式无效");
+    throw new Error("Backup file content format is invalid");
   }
   const env = parsed as Partial<EncryptedBackupEnvelope>;
   if (env.format !== "muse-switcher-backup-v1") {
-    throw new Error("不支持的备份文件格式（需要 .musebackup 加密备份）");
+    throw new Error("Unsupported backup file format (an encrypted .musebackup file is required)");
   }
   const cleanPass = passphrase.trim();
   if (cleanPass.length < 4) {
-    throw new Error("请输入至少 4 位解密口令");
+    throw new Error("Enter a decryption passphrase of at least 4 characters");
   }
   try {
     const salt = Buffer.from(env.salt || "", "base64");
@@ -112,7 +112,7 @@ export function decryptBackupEnvelope(
     const tag = Buffer.from(env.tag || "", "base64");
     const ciphertext = Buffer.from(env.ciphertext || "", "base64");
     if (salt.length < 16 || iv.length !== 12 || tag.length !== 16) {
-      throw new Error("备份加密参数无效");
+      throw new Error("Backup encryption parameters are invalid");
     }
     const iterations =
       typeof env.iterations === "number" &&
@@ -127,12 +127,12 @@ export function decryptBackupEnvelope(
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
     const payload = JSON.parse(decrypted) as BackupPayload;
     if (!payload || !Array.isArray(payload.accounts)) {
-      throw new Error("备份数据结构损坏");
+      throw new Error("Backup data structure is corrupted");
     }
     return payload;
   } catch (err) {
-    if (err instanceof Error && err.message.includes("损坏")) throw err;
-    throw new Error("解密失败：口令不正确或备份文件已损坏");
+    if (err instanceof Error && err.message.includes("corrupted")) throw err;
+    throw new Error("Decryption failed: wrong passphrase or corrupted backup file");
   }
 }
 
@@ -146,14 +146,14 @@ export function parseLegacyChromeExtensionExport(rawJson: string): {
   try {
     parsed = JSON.parse(rawJson.trim());
   } catch {
-    throw new Error("旧版扩展导出文件不是合法 JSON");
+    throw new Error("Legacy extension export file is not valid JSON");
   }
   if (!parsed || typeof parsed !== "object" || !("profiles" in parsed)) {
-    throw new Error("未检测到旧版 Muse Switcher 扩展的 profiles 字段");
+    throw new Error("No profiles field found from the legacy extension");
   }
   const profiles = (parsed as { profiles: Record<string, unknown> }).profiles;
   if (!profiles || typeof profiles !== "object") {
-    throw new Error("profiles 格式无效");
+    throw new Error("profiles format is invalid");
   }
 
   const out: Array<{ alias: string; note: string; savedAt: number; cookies: CookieSpec[] }> = [];
@@ -183,26 +183,26 @@ export function parseLegacyChromeExtensionExport(rawJson: string): {
       });
     }
     out.push({
-      alias: typeof p.name === "string" && p.name.trim() ? p.name.trim() : "导入账号",
+      alias: typeof p.name === "string" && p.name.trim() ? p.name.trim() : "Imported Account",
       note: typeof p.note === "string" ? p.note.trim() : "",
       savedAt: typeof p.savedAt === "number" ? p.savedAt : Date.now(),
       cookies,
     });
   }
   if (out.length === 0) {
-    throw new Error("旧版扩展备份中没有任何可导入的账号");
+    throw new Error("No importable accounts in the legacy extension backup");
   }
   return { accounts: out };
 }
 
 function resolveWebDavFileUrl(cfg: WebDavConfig): string {
   const base = cfg.url.trim();
-  if (!base) throw new Error("请填写 WebDAV 地址");
+  if (!base) throw new Error("Enter a WebDAV URL");
   let parsed: URL;
   try {
     parsed = new URL(base);
   } catch {
-    throw new Error("WebDAV 地址格式无效");
+    throw new Error("Invalid WebDAV URL format");
   }
   const host = parsed.hostname.toLowerCase();
   const isLan =
@@ -213,7 +213,7 @@ function resolveWebDavFileUrl(cfg: WebDavConfig): string {
     /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
     host.endsWith(".local");
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLan)) {
-    throw new Error("公网 WebDAV 仅支持 HTTPS（局域网地址可使用 HTTP）");
+    throw new Error("Public WebDAV requires HTTPS (HTTP is allowed for LAN addresses)");
   }
   const filename = (cfg.filename || "muse-switcher-sync.musebackup").trim().replace(/^\/+/, "");
   const cleanBase = parsed.toString().replace(/\/+$/, "");
@@ -237,7 +237,7 @@ export async function testWebDavConnection(cfg: WebDavConfig): Promise<WebDavTes
         ok: true,
         remoteUrl,
         fileExists: true,
-        message: "连接成功，云端已存在同步文件",
+        message: "Connected; a sync file already exists in the cloud",
       };
     }
     if (res.status === 404) {
@@ -245,7 +245,7 @@ export async function testWebDavConnection(cfg: WebDavConfig): Promise<WebDavTes
         ok: true,
         remoteUrl,
         fileExists: false,
-        message: "连接成功，云端尚无备份文件（上传后自动创建）",
+        message: "Connected; no backup file in the cloud yet (created automatically on upload)",
       };
     }
     if (res.status === 401 || res.status === 403) {
@@ -253,21 +253,21 @@ export async function testWebDavConnection(cfg: WebDavConfig): Promise<WebDavTes
         ok: false,
         remoteUrl,
         fileExists: false,
-        message: `认证失败（HTTP ${res.status}），请检查用户名与应用密码`,
+        message: `Authentication failed (HTTP ${res.status}); check the username and app password`,
       };
     }
     return {
       ok: false,
       remoteUrl,
       fileExists: false,
-      message: `服务器返回 HTTP ${res.status}`,
+      message: `Server returned HTTP ${res.status}`,
     };
   } catch (err) {
     return {
       ok: false,
       remoteUrl,
       fileExists: false,
-      message: `无法连接 WebDAV：${err instanceof Error ? err.message : String(err)}`,
+      message: `Could not connect to WebDAV: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 }
@@ -289,7 +289,7 @@ export async function pushEncryptedWebDav(
     body,
   });
   if (!res.ok) {
-    throw new Error(`WebDAV 上传失败（HTTP ${res.status}）`);
+    throw new Error(`WebDAV upload failed (HTTP ${res.status})`);
   }
   return {
     remoteUrl,
@@ -309,10 +309,10 @@ export async function pullEncryptedWebDav(
     headers: buildWebDavAuthHeader(cfg),
   });
   if (res.status === 404) {
-    throw new Error("云端尚未找到备份文件，请先在另一端点击加密上传");
+    throw new Error("No backup file found in the cloud yet; upload an encrypted backup from another device first");
   }
   if (!res.ok) {
-    throw new Error(`WebDAV 拉取失败（HTTP ${res.status}）`);
+    throw new Error(`WebDAV download failed (HTTP ${res.status})`);
   }
   const raw = await res.text();
   return decryptBackupEnvelope(raw, passphrase);

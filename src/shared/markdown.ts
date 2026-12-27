@@ -55,7 +55,7 @@ interface ParsedTaggedBullet {
 }
 
 const TAGGED_BULLET_RE =
-  /^(?:\[\s*|\*\*\s*)?(新增|新功能|改进|优化|修复|New|Added|Feat|Improved|Perf|Fixed|Fix|신규|개선|수정)(?:\s*\]|\s*\*\*)?(?:\s*[:：\-—]\s*|\s+)(.+)$/i;
+  /^(?:\[\s*|\*\*\s*)?(New|Added|Feat|Feature|Improved|Improvement|Enhanced|Enhancement|Changed|Perf|Fixed|Fix|Bugfix)(?:\s*\]|\s*\*\*)?(?:\s*[:\-—]\s*|\s+)(.+)$/i;
 
 function parseTaggedBullet(rawItem: string): ParsedTaggedBullet | null {
   const m = rawItem.match(TAGGED_BULLET_RE);
@@ -65,9 +65,9 @@ function parseTaggedBullet(rawItem: string): ParsedTaggedBullet | null {
   if (!body) return null;
   const lower = rawLabel.toLowerCase();
   let kind: ReleaseTagKind;
-  if (lower === "新增" || lower === "新功能" || lower === "new" || lower === "added" || lower === "feat" || lower === "신규") {
+  if (lower === "new" || lower === "added" || lower === "feat" || lower === "feature") {
     kind = "new";
-  } else if (lower === "修复" || lower === "fixed" || lower === "fix" || lower === "수정") {
+  } else if (lower === "fixed" || lower === "fix" || lower === "bugfix") {
     kind = "fix";
   } else {
     kind = "improve";

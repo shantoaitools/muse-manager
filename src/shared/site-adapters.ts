@@ -1,27 +1,22 @@
 import type { SiteAdapterConfig } from "./types";
 
+// NOTE: Selectors/status strings below match muse.ai's English page labels
+// (composer placeholders, send/stop/new-chat buttons, transient status text).
+// Detection assumes an English muse.ai UI, matching the native clients.
+
 export function builtinSiteAdapters(): SiteAdapterConfig[] {
   return [
     {
       id: "muse",
       name: "Muse · Meta",
       hostPatterns: ["muse.ai", "*.muse.ai"],
-      composerSelectors: ['textarea[placeholder*="消息"]', 'textarea[placeholder*="訊息"]', 'textarea[placeholder*="Message" i]', "textarea"],
+      composerSelectors: ['textarea[placeholder*="Message" i]', "textarea"],
       sendButtonSelectors: [
-        'button[aria-label*="发送"]',
-        'button[title*="发送"]',
-        'button[aria-label*="傳送"]',
-        'button[title*="傳送"]',
-        'button[aria-label*="送出"]',
-        'button[title*="送出"]',
-        'button[aria-label*="發送"]',
-        'button[title*="發送"]',
         'button[aria-label*="Send" i]',
         'button[title*="Send" i]',
         'button[type="submit"]',
       ],
       stopButtonSelectors: [
-        'button[aria-label*="停止"]',
         'button[aria-label*="Stop" i]',
         'button[data-testid*="stop" i]',
       ],
@@ -31,74 +26,36 @@ export function builtinSiteAdapters(): SiteAdapterConfig[] {
         '[data-testid*="assistant" i]',
       ],
       newChatSelectors: [
-        'button[aria-label*="新对话"]',
-        'button[aria-label*="新對話"]',
-        'button[aria-label*="开始旁聊"]',
-        'button[aria-label*="開始旁聊"]',
-        'button[aria-label*="发起旁聊"]',
-        'button[aria-label*="發起旁聊"]',
-        'button[aria-label*="新建旁聊"]',
-        'button[aria-label*="建立旁聊"]',
-        'button[aria-label*="新增旁聊"]',
-        'button[aria-label*="開啟旁聊"]',
         'button[aria-label*="New side chat" i]',
         'button[aria-label*="New chat" i]',
-        'a[aria-label*="新對話"]',
         'a[aria-label*="New chat" i]',
-        'button[aria-label*="新副聊天室"]',
-        'button[aria-label*="新增副聊天室"]',
-        'button[aria-label*="建立副聊天室"]',
-        'button[aria-label*="開始副聊天室"]',
-        'button[aria-label*="開啟副聊天室"]',
-        'button[title*="新副聊天室"]',
-        'button[title*="建立副聊天室"]',
-        'a[aria-label*="新副聊天室"]',
-        'a[aria-label*="建立副聊天室"]',
       ],
       newChatUrl: "https://muse.ai/",
       threadUrlPatterns: ["/c/", "/chat/", "/thread/", "/s/"],
       transientStatusWords: [
-        "正在预热",
-        "预热中",
-        "空闲中",
-        "已连接",
-        "连接中",
-        "正在连接",
-        "仍在发送中",
-        "发送中",
-        "仍在傳送中",
-        "傳送中",
-        "送出中",
-        "正在傳送",
-        "正在送出",
-        "正在發送",
-        "仍在發送中",
-        "努力工作中",
-        "工作中",
-        "努力思考中",
-        "检索中",
-        "正在检索",
-        "正在回复",
-        "回复中",
-        "正在分析",
-        "分析中",
-        "正在查询",
-        "查询中",
-        "正在处理",
-        "处理中",
-        "正在生成",
-        "生成中",
-        "正在准备",
-        "准备中",
-        "搜索中",
-        "正在搜索",
-        "正在搜索网页",
-        "正在联网搜索",
+        "Warming up",
+        "Idle",
+        "Connected",
+        "Connecting",
+        "Reconnecting",
+        "Still sending",
+        "Sending",
+        "Working",
+        "Thinking",
+        "Retrieving",
+        "Replying",
+        "Analyzing",
+        "Querying",
+        "Processing",
+        "Generating",
+        "Preparing",
+        "Searching the web",
+        "Searching online",
         "Researching channels",
         "Researching",
         "Searching",
-        "加载中",
-        "待命中",
+        "Loading",
+        "Standby",
       ],
       chatApiPatterns: ["/api/", "/events", "/chat", "/view"],
       preferEnterSubmit: false,
@@ -106,21 +63,16 @@ export function builtinSiteAdapters(): SiteAdapterConfig[] {
     },
     {
       id: "generic",
-      name: "通用适配兜底",
+      name: "Generic Fallback Adapter",
       hostPatterns: ["*"],
       composerSelectors: ["textarea", '[contenteditable="true"]', '[role="textbox"]'],
       sendButtonSelectors: [
         'button[data-testid*="send" i]',
         'button[aria-label*="Send" i]',
-        'button[aria-label*="发送"]',
-        'button[aria-label*="傳送"]',
-        'button[aria-label*="送出"]',
-        'button[aria-label*="發送"]',
         'button[type="submit"]',
       ],
       stopButtonSelectors: [
         'button[aria-label*="Stop" i]',
-        'button[aria-label*="停止"]',
         'button[data-testid*="stop" i]',
         '[aria-busy="true"]',
       ],
@@ -136,8 +88,7 @@ export function builtinSiteAdapters(): SiteAdapterConfig[] {
       ],
       newChatSelectors: [
         'button[aria-label*="New chat" i]',
-        'button[aria-label*="新对话"]',
-        'button[aria-label*="新建"]',
+        'button[aria-label*="New side chat" i]',
       ],
       newChatUrl: null,
       threadUrlPatterns: ["/c/", "/chat/", "/app/", "/s/", "cid="],
@@ -168,7 +119,7 @@ export function parseSiteAdapterOverrides(rawJson: string): SiteAdapterConfig[] 
   try {
     parsed = JSON.parse(trimmed);
   } catch (err) {
-    throw new Error(`站点适配 JSON 语法错误: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(`Invalid site adapter JSON syntax: ${err instanceof Error ? err.message : String(err)}`);
   }
   const arr = Array.isArray(parsed)
     ? parsed
@@ -176,13 +127,13 @@ export function parseSiteAdapterOverrides(rawJson: string): SiteAdapterConfig[] 
       ? ((parsed as Record<string, unknown>).adapters as unknown[])
       : null;
   if (!arr) {
-    throw new Error("站点适配 JSON 必须是数组或包含 adapters 数组的对象");
+    throw new Error("Site adapter JSON must be an array or an object containing an adapters array");
   }
 
   const out: SiteAdapterConfig[] = [];
   for (const item of arr) {
     if (!item || typeof item !== "object") {
-      throw new Error("站点适配规则条目必须是对象");
+      throw new Error("Each site adapter rule entry must be an object");
     }
     const obj = item as Record<string, unknown>;
     const id = typeof obj.id === "string" ? obj.id.trim() : "";
@@ -191,10 +142,10 @@ export function parseSiteAdapterOverrides(rawJson: string): SiteAdapterConfig[] 
       ? obj.hostPatterns.map((s) => String(s).trim()).filter(Boolean)
       : [];
     if (!id || !name) {
-      throw new Error("每个站点适配规则都必须包含非空的 id 和 name");
+      throw new Error("Each site adapter rule must include a non-empty id and name");
     }
     if (hostPatterns.length === 0) {
-      throw new Error(`站点规则「${id}」至少需要一个 hostPatterns`);
+      throw new Error(`Site rule "${id}" needs at least one hostPatterns entry`);
     }
     const strList = (v: unknown) =>
       Array.isArray(v) ? v.map((s) => String(s).trim()).filter(Boolean) : [];

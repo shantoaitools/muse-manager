@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Muse Switcher Official Telegram Community Bot (@MuseSwitcherBot)
+ * Muse Manager Telegram Community Bot
  * Zero external dependencies (requires Node.js 20+).
  *
  * Features:
@@ -38,16 +38,18 @@ if (!TOKEN) {
   process.exit(1);
 }
 
-const REPO = "lucaisgrowing/muse-switcher";
+const REPO = "shantoaitoolsforsmartwork/muse-manager"; // our repo: release announcements track our releases, not upstream
 const REPO_URL = `https://github.com/${REPO}`;
-const SITE_URL = "https://museswitcher.org/zh.html";
-const DOCS_URL = "https://museswitcher.org/guide-zh.html";
-const SPONSOR_URL = "https://museswitcher.org/sponsor-zh.html";
-const SPONSOR_EN_URL = "https://museswitcher.org/sponsor.html";
+const SITE_URL = "https://shantoaitoolsforsmartwork.github.io/muse-manager/";
+const DOCS_URL = "https://shantoaitoolsforsmartwork.github.io/muse-manager/guide.html";
+const SPONSOR_URL = "https://shantoaitoolsforsmartwork.github.io/muse-manager/sponsor.html";
 const ADMIN_USERNAME = (process.env.TELEGRAM_ADMIN_USERNAME || "autumal").replace(/^@/, "");
 const ADMIN_CHAT_ID = (process.env.TELEGRAM_ADMIN_CHAT_ID || "").trim();
 const API_BASE = `https://api.telegram.org/bot${TOKEN}`;
 
+// Anti-spam matchers for incoming user messages: non-English alternatives are
+// kept because spam posted to the group is user content, not bot UI copy;
+// removing them would break detection of that spam.
 const SPAM_PATTERNS = [
   /(?:出售|出号|收号|代充|低价.{0,4}(?:账号|会员|独享|api|中转)|成品号|批发.{0,4}号|接码|代实名)/i,
   /(?:全网最低.{0,6}(?:中转|api|额度|代理)|无限额度.{0,6}(?:购买|联系|私聊))/i,
@@ -90,77 +92,75 @@ async function fetchLatestReleaseText() {
   }
   try {
     const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
-      headers: { Accept: "application/vnd.github+json", "User-Agent": "muse-switcher-tg-bot" },
+      headers: { Accept: "application/vnd.github+json", "User-Agent": "muse-manager-tg-bot" },
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const rel = await res.json();
     const tag = rel.tag_name || "latest";
-    const name = rel.name || `Muse Switcher ${tag}`;
+    const name = rel.name || `Muse Manager ${tag}`;
     const body = String(rel.body || "").trim().slice(0, 900);
     const text =
-      `📦 最新版本：${name}\n\n` +
+      `📦 Latest version: ${name}\n\n` +
       `${body}${String(rel.body || "").length > 900 ? "\n…" : ""}\n\n` +
-      `🔗 下载与完整说明：${rel.html_url || `${REPO_URL}/releases`}`;
+      `🔗 Download & full notes: ${rel.html_url || `${REPO_URL}/releases`}`;
     cachedRelease = { fetchedAt: Date.now(), text };
     return text;
   } catch (err) {
-    return `📦 最新版本请前往 GitHub Releases 查看：\n${REPO_URL}/releases\n（拉取失败：${err.message}）`;
+    return `📦 See GitHub Releases for the latest version:\n${REPO_URL}/releases\n(fetch failed: ${err.message})`;
   }
 }
 
 const RESPONSES = {
   download:
-    `📥 Muse Switcher 最新版下载（macOS & Windows）\n\n` +
-    `• GitHub Releases（推荐）：${REPO_URL}/releases/latest\n` +
-    `• 官网（含国内网盘镜像与安装避坑）：${SITE_URL}\n\n` +
-    `💡 macOS 首次打开如提示「已损坏」，在终端运行：\n` +
-    `xattr -cr "/Applications/Muse Switcher.app"`,
+    `📥 Download the latest Muse Manager (macOS & Windows)\n\n` +
+    `• GitHub Releases (recommended): ${REPO_URL}/releases/latest\n` +
+    `• Website (install tips & mirrors): ${SITE_URL}\n\n` +
+    `💡 If macOS says the app is "damaged" on first launch, run in Terminal:\n` +
+    `xattr -cr "/Applications/Muse Manager.app"`,
 
   faq:
-    `❓ 常见问题速查\n\n` +
-    `1. Windows 带账密 SOCKS5 代理连不上？\n` +
-    `   请升级到 v1.8.0+，已内置本地回环认证中继，直接填 socks5://user:pass@host:port 即可。\n\n` +
-    `2. Mac 与 Windows 之间如何迁移账号？\n` +
-    `   在右上角「云同步 / 备份」导出 AES-256-GCM 加密的 .musebackup 文件（或配 WebDAV），到另一台导入即可。\n\n` +
-    `3. 如何用自己的 Gemini / GPT / Claude / Magpie 额度跑 Muse Code？\n` +
-    `   点击顶栏「Muse Code」标签页，套用预设并开启本机回环代理，Key 不落盘且自动统计精确 Token。\n\n` +
-    `4. 有安卓/iOS 版吗？\n` +
-    `   暂不单独出 APK，请用右上角「手机互联（Muse Relay）」扫码并「添加到主屏幕」，端到端加密同步。`,
+    `❓ Frequently Asked Questions\n\n` +
+    `1. Windows authenticated SOCKS5 proxy won't connect?\n` +
+    `   Upgrade to v1.8.0+; the built-in loopback auth relay lets you enter socks5://user:pass@host:port directly.\n\n` +
+    `2. How do I migrate accounts between Mac and Windows?\n` +
+    `   Export an AES-256-GCM encrypted .musebackup file from Cloud Sync / Backup (top right), or configure WebDAV, then import it on the other machine.\n\n` +
+    `3. How do I run Muse Code with my own Gemini / GPT / Claude / Magpie quota?\n` +
+    `   Open the Muse Code tab in the top bar, apply a preset, and enable the local loopback proxy. Keys never touch disk and exact token usage is tracked automatically.\n\n` +
+    `4. Is there an Android/iOS version?\n` +
+    `   Use Mobile Companion (Muse Relay) at the top right: scan the QR code and Add to Home Screen for end-to-end encrypted sync.`,
 
   relay:
-    `📱 手机互联（Muse Relay）配对教程\n\n` +
-    `1. 点击桌面端右上角的「手机图标」开启 Muse Relay；\n` +
-    `2. 同一 Wi-Fi 下直接扫「局域网二维码」，出门在外可切到「远程中继（E2EE）」或 Tailscale；\n` +
-    `3. 手机浏览器打开后点「添加到主屏幕」，即可像原生 App 一样切号、对话、看 Spaces 和审批。`,
+    `📱 Mobile Companion (Muse Relay) Pairing Guide\n\n` +
+    `1. Click the phone icon at the top right of the desktop app to enable Muse Relay;\n` +
+    `2. On the same Wi-Fi, scan the LAN QR code; away from home, switch to the remote E2EE relay or Tailscale;\n` +
+    `3. After opening it in your phone browser, tap Add to Home Screen to switch accounts, chat, view Spaces, and approve tools like a native app.`,
 
   issue:
-    `🐛 反馈 Bug 或提功能建议\n\n` +
-    `欢迎直接提交 GitHub Issue（请尽量附带系统版本、App 版本号和报错截图）：\n` +
+    `🐛 Report a Bug or Suggest a Feature\n\n` +
+    `Please open a GitHub Issue (include your OS version, app version, and a screenshot of any error):\n` +
     `${REPO_URL}/issues/new`,
 
   docs:
-    `📚 Muse Switcher 官方使用文档\n\n` +
-    `• 中文文档（安装避坑 / 独立代理 / 跨端同步 / Muse Relay / Muse Code）：\n  ${DOCS_URL}\n` +
-    `• English Docs：\n  https://museswitcher.org/guide.html`,
+    `📚 Muse Manager Official Documentation\n\n` +
+    `• Docs (install tips / per-account proxies / cross-device sync / Muse Relay / Muse Code):\n  ${DOCS_URL}`,
 
   sponsor:
-    `🤝 Muse Switcher 开放生态与商务合作（Media Kit）\n\n` +
-    `我们坚持核心开源免费，欢迎合规稳定的住宅代理、AI API 聚合网关与云基础设施伙伴共建生态：\n` +
-    `• 客户端 Muse Code 内置合作预设位（高转化推荐）\n` +
-    `• 官网「推荐生态」与中英 README 联盟合作（CPS/CPA）\n` +
-    `• 联合实战演示与 Release 版本鸣谢\n\n` +
-    `📊 实时项目数据与合作方案：\n` +
-    `• 中文：${SPONSOR_URL}\n` +
-    `• English：${SPONSOR_EN_URL}\n\n` +
-    `💬 洽谈合作请直接私聊群主 @${ADMIN_USERNAME}，或私聊本机器人发送 /partner 留下您的产品名称与合作方式。`,
+    `🤝 Muse Manager Ecosystem & Business Partnerships (Media Kit)\n\n` +
+    `The core app stays open-source and free. We welcome compliant, stable residential proxy, AI API gateway, and cloud infrastructure partners:\n` +
+    `• Built-in partner preset slots in Muse Code (high-conversion placement)\n` +
+    `• Ecosystem recommendations on the website and README affiliate partnerships (CPS/CPA)\n` +
+    `• Joint demos and Release acknowledgements\n\n` +
+    `📊 Live project data & partnership options:\n` +
+    `• ${SPONSOR_URL}\n\n` +
+    `💬 To discuss a partnership, message the group owner @${ADMIN_USERNAME} directly, or DM this bot with /partner plus your product name and proposed collaboration.`,
 
   rules:
-    `📌 Muse Switcher 社区群规\n\n` +
-    `1. 禁止发任何账号买卖、号商推广、中转站/机场硬广与无关引流链接（违者自动删帖或移出）。\n` +
-    `2. 提问请尽量附上系统（Mac/Win）、版本号与复现步骤，方便大家快速定位。\n` +
-    `3. 严禁分享他人 Cookie、API Key 或隐私备份文件。\n` +
-    `4. 友善交流，欢迎分享好用的 Skill、群聊玩法与 Muse Code 实践！\n` +
-    `5. 正规生态合作/赞助请走 /sponsor 官方通道，切勿在群内直接刷广告。`,
+    `📌 Muse Manager Community Rules\n\n` +
+    `1. No account buying/selling, account-seller promotion, relay-service / proxy hard ads, or unrelated referral links (auto-deleted or removed).\n` +
+    `2. Include your system (Mac/Win), version number, and reproduction steps when asking questions.\n` +
+    `3. Never share anyone's Cookie, API Key, or private backup files.\n` +
+    `4. Be friendly; sharing useful Skills, group-chat ideas, and Muse Code practices is welcome!\n` +
+    `5. Legitimate ecosystem partnerships/sponsorships go through the official /sponsor channel; do not spam ads in the group.`,
 };
 
 async function handleMessage(msg) {
@@ -172,13 +172,13 @@ async function handleMessage(msg) {
   if (Array.isArray(msg.new_chat_members) && msg.new_chat_members.length > 0) {
     const humans = msg.new_chat_members.filter((u) => !u.is_bot);
     if (humans.length > 0) {
-      const names = humans.map((u) => u.first_name || u.username || "新朋友").join("、");
+      const names = humans.map((u) => u.first_name || u.username || "new friend").join(", ");
       const welcomeText =
-        `欢迎 ${names} 加入 Muse Switcher 交流群！\n\n` +
-        `• 最新版下载：/download\n` +
-        `• 常见问题速查：/faq\n` +
-        `• 手机互联教程：/relay\n` +
-        `• 本群群规（禁号商/中转广告）：/rules`;
+        `Welcome ${names} to the Muse Manager community!\n\n` +
+        `• Latest download: /download\n` +
+        `• FAQ: /faq\n` +
+        `• Mobile Companion guide: /relay\n` +
+        `• Group rules (no account-selling / relay ads): /rules`;
       const sent = await tgCall("sendMessage", {
         chat_id: chatId,
         text: welcomeText,
@@ -204,7 +204,7 @@ async function handleMessage(msg) {
       await tgCall("deleteMessage", { chat_id: chatId, message_id: msg.message_id });
       const warn = await tgCall("sendMessage", {
         chat_id: chatId,
-        text: `⚠️ 已自动移除疑似广告/交易信息。本群禁止买卖账号、中转站与无关推广，请遵守 /rules。`,
+        text: `⚠️ Suspected ad/trading message removed automatically. Account trading, relay-service ads, and unrelated promotion are prohibited here; please follow /rules.`,
       });
       if (warn.ok && warn.result?.message_id) {
         setTimeout(() => {
@@ -225,16 +225,16 @@ async function handleMessage(msg) {
   let replyText = "";
   if (cmd === "start" || cmd === "help") {
     replyText =
-      `👋 你好！我是 Muse Switcher 官方助手。\n\n` +
-      `可用指令：\n` +
-      `• /download — 下载 macOS / Windows 最新版\n` +
-      `• /release — 查看最新 GitHub Release 更新日志\n` +
-      `• /docs — 官方使用文档与排障手册\n` +
-      `• /faq — 常见问题速查\n` +
-      `• /relay — 手机互联配对教程\n` +
-      `• /sponsor — 开放生态、赞助与商务合作（Media Kit）\n` +
-      `• /issue — 反馈 Bug 或提建议\n` +
-      `• /rules — 查看本群群规`;
+      `👋 Hi! I'm the official Muse Manager assistant.\n\n` +
+      `Available commands:\n` +
+      `• /download — Download the latest macOS / Windows version\n` +
+      `• /release — View the latest GitHub Release notes\n` +
+      `• /docs — Official documentation & troubleshooting\n` +
+      `• /faq — Frequently asked questions\n` +
+      `• /relay — Mobile Companion pairing guide\n` +
+      `• /sponsor — Ecosystem, sponsorship & partnerships (Media Kit)\n` +
+      `• /issue — Report a bug or suggest a feature\n` +
+      `• /rules — View the group rules`;
   } else if (cmd === "release") {
     replyText = await fetchLatestReleaseText();
   } else if (cmd === "partner") {
@@ -243,14 +243,14 @@ async function handleMessage(msg) {
       replyText = RESPONSES.sponsor;
     } else {
       if (ADMIN_CHAT_ID) {
-        const fromUser = msg.from?.username ? `@${msg.from.username}` : `${msg.from?.first_name || "用户"} (id:${msg.from?.id})`;
+        const fromUser = msg.from?.username ? `@${msg.from.username}` : `${msg.from?.first_name || "user"} (id:${msg.from?.id})`;
         await tgCall("sendMessage", {
           chat_id: ADMIN_CHAT_ID,
-          text: `📩 收到新的生态合作意向\n来自：${fromUser}\n内容：${detail}`,
+          text: `📩 New ecosystem partnership inquiry\nFrom: ${fromUser}\nMessage: ${detail}`,
           disable_web_page_preview: true,
         });
       }
-      replyText = `✅ 已收到您的合作意向！您也可以直接私聊群主 @${ADMIN_USERNAME} 加快对接。\n\n实时 Media Kit：${SPONSOR_URL}`;
+      replyText = `✅ Partnership inquiry received! You can also message the group owner @${ADMIN_USERNAME} directly to speed things up.\n\nLive Media Kit: ${SPONSOR_URL}`;
     }
   } else if (RESPONSES[cmd]) {
     replyText = RESPONSES[cmd];
@@ -269,26 +269,26 @@ async function handleMessage(msg) {
 async function registerCommands() {
   await tgCall("setMyCommands", {
     commands: [
-      { command: "download", description: "下载 macOS / Windows 最新版" },
-      { command: "release", description: "查看最新 Release 更新日志" },
-      { command: "docs", description: "官方使用文档与排障手册" },
-      { command: "faq", description: "常见问题速查" },
-      { command: "relay", description: "手机互联配对教程" },
-      { command: "sponsor", description: "开放生态与商务合作 (Media Kit)" },
-      { command: "issue", description: "反馈 Bug 或提建议" },
-      { command: "rules", description: "查看本群群规" },
+      { command: "download", description: "Download the latest macOS / Windows version" },
+      { command: "release", description: "View the latest Release notes" },
+      { command: "docs", description: "Official documentation & troubleshooting" },
+      { command: "faq", description: "Frequently asked questions" },
+      { command: "relay", description: "Mobile Companion pairing guide" },
+      { command: "sponsor", description: "Ecosystem & partnerships (Media Kit)" },
+      { command: "issue", description: "Report a bug or suggest a feature" },
+      { command: "rules", description: "View the group rules" },
     ],
   });
 }
 
 async function pinEcosystemNotice(chatId) {
   const text =
-    `📌 <b>Muse Switcher 官方导航 &amp; 开放生态合作</b>\n\n` +
-    `• 官网与下载：<a href="${SITE_URL}">项目官网</a> ｜ <a href="${DOCS_URL}">使用文档</a> ｜ <a href="${REPO_URL}/releases/latest">GitHub Releases</a>\n` +
-    `• 快捷指令：发送 <code>/download</code>、<code>/docs</code>、<code>/faq</code>、<code>/sponsor</code>\n\n` +
-    `🤝 <b>开放生态与商务合作（早期红利窗口期）</b>\n` +
-    `欢迎合规稳定的 <b>住宅代理 / AI API 聚合网关 / 云基础设施</b> 伙伴共建生态，支持客户端 <code>Muse Code</code> 内置合作预设位、官网生态推荐与联盟合作（CPS/CPA）。\n\n` +
-    `如需洽谈赞助或生态合作，请查看实时 Media Kit，或直接私聊管理员 @${ADMIN_USERNAME} / 私聊本机器人发送 <code>/partner</code>。`;
+    `📌 <b>Muse Manager Official Links &amp; Ecosystem Partnerships</b>\n\n` +
+    `• Website & downloads: <a href="${SITE_URL}">Project website</a> | <a href="${DOCS_URL}">Documentation</a> | <a href="${REPO_URL}/releases/latest">GitHub Releases</a>\n` +
+    `• Quick commands: send <code>/download</code>, <code>/docs</code>, <code>/faq</code>, <code>/sponsor</code>\n\n` +
+    `🤝 <b>Ecosystem & Business Partnerships (early window)</b>\n` +
+    `We welcome compliant, stable <b>residential proxy / AI API gateway / cloud infrastructure</b> partners, with built-in <code>Muse Code</code> partner preset slots, website ecosystem recommendations, and affiliate partnerships (CPS/CPA).\n\n` +
+    `To discuss sponsorship or ecosystem partnerships, see the live Media Kit, message admin @${ADMIN_USERNAME} directly, or DM this bot with <code>/partner</code>.`;
 
   const sent = await tgCall("sendMessage", {
     chat_id: chatId,
@@ -298,11 +298,11 @@ async function pinEcosystemNotice(chatId) {
     reply_markup: {
       inline_keyboard: [
         [
-          { text: "📊 开放生态 & Media Kit", url: SPONSOR_URL },
-          { text: "📚 使用文档", url: DOCS_URL },
+          { text: "📊 Ecosystem & Media Kit", url: SPONSOR_URL },
+          { text: "📚 Documentation", url: DOCS_URL },
         ],
         [
-          { text: `💬 联系管理员 @${ADMIN_USERNAME} 洽谈合作`, url: `https://t.me/${ADMIN_USERNAME}` },
+          { text: `💬 Contact admin @${ADMIN_USERNAME} about partnerships`, url: `https://t.me/${ADMIN_USERNAME}` },
         ],
       ],
     },
