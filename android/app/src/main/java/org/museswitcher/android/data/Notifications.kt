@@ -13,7 +13,6 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import org.museswitcher.android.MainActivity
 import org.museswitcher.android.R
-import org.museswitcher.android.ui.AppLang
 import org.museswitcher.android.ui.UiLocale
 
 /**
@@ -27,13 +26,8 @@ object MuseNotificationHelper {
     fun ensureChannel(context: Context, locale: UiLocale) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        val name = AppLang.tr(locale, "Muse 回复完成与权限提醒", "Muse Task & Approval Alerts", "Muse 응답 및 권한 승인 알림")
-        val desc = AppLang.tr(
-            locale,
-            "后台 Muse 账号回答完成或需要批准工具权限时发送提醒",
-            "Notifies when a Muse account finishes responding or needs tool approval.",
-            "Muse 계정의 응답이 완료되거나 도구 권한 승인이 필요할 때 알립니다.",
-        )
+        val name = "Muse Task & Approval Alerts"
+        val desc = "Notifies when a Muse account finishes responding or needs tool approval."
         val ch = NotificationChannel(CHANNEL_ID, name, NotificationManager.IMPORTANCE_DEFAULT).apply {
             description = desc
         }
@@ -58,14 +52,14 @@ object MuseNotificationHelper {
         if (!hasNotificationPermission(context)) return
         ensureChannel(context, locale)
         val title = if (isApproval) {
-            AppLang.tr(locale, "「$alias」等待批准工具权限", "$alias needs permission approval", "「$alias」 권한 승인 필요")
+            "$alias needs permission approval"
         } else {
-            AppLang.tr(locale, "「$alias」已回复完成", "$alias finished replying", "「$alias」 응답 완료")
+            "$alias finished replying"
         }
         val body = if (isApproval) {
-            AppLang.tr(locale, "点击直达该账号查看并确认授权", "Tap to open Muse Switcher and review the request.", "눌러서 Muse Switcher를 열고 권한 요청을 확인하세요.")
+            "Tap to open Muse Manager and review the request."
         } else {
-            AppLang.tr(locale, "点击直接切回该账号查看最新回复", "Tap to return to this account's conversation.", "눌러서 해당 계정의 대화로 돌아가 최신 응답을 확인하세요.")
+            "Tap to return to this account's conversation."
         }
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP

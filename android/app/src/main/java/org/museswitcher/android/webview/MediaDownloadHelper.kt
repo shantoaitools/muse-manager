@@ -13,7 +13,6 @@ import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import org.museswitcher.android.net.AccountProxyManager
-import org.museswitcher.android.ui.AppLang
 import org.museswitcher.android.ui.UiLocale
 import java.io.BufferedOutputStream
 import java.io.File
@@ -52,7 +51,7 @@ data class SavedMediaResult(
  * - Supports `https://` via fail-closed proxied OkHttp with safe redirect handling (no cross-origin cookie leak, no HTTPS downgrade, no loopback/private redirect)
  * - Supports `blob:` and `data:` downloads via chunked JS-to-native streaming (lazy background disk I/O, 60s inactivity reaper)
  * - Sniffs real media magic bytes and saves videos/images directly into Android MediaStore
- *   (`Movies/MuseSwitcher` / `Pictures/MuseSwitcher`) so they immediately appear in the phone Gallery.
+ *   (`Movies/MuseManager` / `Pictures/MuseManager`) so they immediately appear in the phone Gallery.
  */
 class MediaDownloadHelper(
     private val context: Context,
@@ -69,6 +68,13 @@ class MediaDownloadHelper(
         var bytesWritten: Long = 0L,
         var failureReason: String? = null,
         @Volatile var lastActivityMs: Long = System.currentTimeMillis(),
+        // Transfer capture: when captureDir is set the finished file is moved
+        // into app storage and reported via callbacks instead of being saved
+        // to public Downloads/Gallery with a toast.
+        val captureDir: File? = null,
+        val maxBytes: Long = MAX_DOWNLOAD_BYTES,
+        val onCaptured: ((File, String) -> Unit)? = null,
+        val onCaptureFailed: ((String) -> Unit)? = null,
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -107,15 +113,14 @@ class MediaDownloadHelper(
                 for (t in expired) {
                     if (activeBlobTransfers.remove(t.id) != null) {
                         closeAndDelete(t)
-                        postToastSafe(
-                            t.onToast,
-                            AppLang.tr(
-                                t.locale,
-                                "保存超时，请重试",
+                        if (t.captureDir != null) {
+                            postCaptureFailed(t, "Save timed out, please retry")
+                        } else {
+                            postToastSafe(
+                                t.onToast,
                                 "Save timed out, please retry",
-                                "저장 시간이 초과되었습니다. 다시 시도해 주세요",
-                            ),
-                        )
+                            )
+                        }
                     }
                 }
             }
@@ -132,6 +137,29 @@ class MediaDownloadHelper(
         }
     }
 
+    private fun postCaptureFailed(t: BlobTransfer, reason: String) {
+        val cb = t.onCaptureFailed ?: return
+        mainHandler.post { cb(reason) }
+    }
+
+    /**
+     * Moves a finished capture temp file into [captureDir] under a sanitized,
+     * extension-complete, collision-free name. Returns the destination file.
+     */
+    private fun moveCaptureToDir(tempFile: File, captureDir: File, rawName: String?, mime: String?): File {
+        captureDir.mkdirs()
+        val sniffedExt = sniffMediaType(ByteArray(0), mime, rawName).extension
+        val finalName = ensureFileNameExtension(rawName, sniffedExt)
+        val dest = uniqueTargetFile(captureDir, finalName)
+        if (!tempFile.renameTo(dest)) {
+            FileInputStream(tempFile).use { src ->
+                FileOutputStream(dest).use { out -> src.copyTo(out, bufferSize = 32 * 1024) }
+            }
+            tempFile.delete()
+        }
+        return dest
+    }
+
     fun downloadHttpsUrl(
         url: String,
         proxyUrl: String?,
@@ -141,18 +169,24 @@ class MediaDownloadHelper(
         declaredMime: String?,
         locale: UiLocale,
         onToast: (String) -> Unit,
+        captureDir: File? = null,
+        maxBytes: Long = MAX_DOWNLOAD_BYTES,
+        onCaptured: ((File, String) -> Unit)? = null,
+        onCaptureFailed: ((String) -> Unit)? = null,
     ) {
-        if (destroyed.get()) return
+        if (destroyed.get()) {
+            if (captureDir != null) {
+                mainHandler.post { onCaptureFailed?.invoke("Download helper is unavailable") }
+            }
+            return
+        }
         val initialName = pickBestFileName(contentDisposition, null, url)
-        postToastSafe(
-            onToast,
-            AppLang.tr(
-                locale,
-                "开始下载：$initialName",
+        if (captureDir == null) {
+            postToastSafe(
+                onToast,
                 "Download started: $initialName",
-                "다운로드 시작: $initialName",
-            ),
-        )
+            )
+        }
 
         httpExecutor.execute {
             if (destroyed.get()) return@execute
@@ -223,8 +257,18 @@ class MediaDownloadHelper(
                                             val n = input.read(buf)
                                             if (n <= 0) break
                                             total += n
-                                            if (total > MAX_DOWNLOAD_BYTES) {
-                                                throw IllegalStateException("File exceeds 300 MB limit")
+                                            // The capture cap only applies to Transfer
+                                            // captures; ordinary downloads keep the
+                                            // 300 MB ceiling.
+                                            val effectiveMax = if (captureDir != null) maxBytes else MAX_DOWNLOAD_BYTES
+                                            if (total > effectiveMax) {
+                                                throw IllegalStateException(
+                                                    if (captureDir != null) {
+                                                        "File exceeds the ${maxBytes / (1024 * 1024)} MB limit"
+                                                    } else {
+                                                        "File exceeds 300 MB limit"
+                                                    }
+                                                )
                                             }
                                             out.write(buf, 0, n)
                                         }
@@ -236,8 +280,13 @@ class MediaDownloadHelper(
                                     throw IllegalStateException("Downloaded file is empty")
                                 }
 
-                                val saved = saveTempFileToPublicStorage(tempFile, bestName, bestMime)
-                                postToastSafe(onToast, formatSavedToast(saved, locale))
+                                if (captureDir != null) {
+                                    val dest = moveCaptureToDir(tempFile, captureDir, bestName, bestMime)
+                                    mainHandler.post { onCaptured?.invoke(dest, bestMime ?: "") }
+                                } else {
+                                    val saved = saveTempFileToPublicStorage(tempFile, bestName, bestMime)
+                                    postToastSafe(onToast, formatSavedToast(saved, locale))
+                                }
                                 return@execute
                             }
                         } finally {
@@ -247,15 +296,13 @@ class MediaDownloadHelper(
                 }
             } catch (e: Exception) {
                 runCatching { tempFile.delete() }
-                if (!destroyed.get()) {
+                if (captureDir != null) {
+                    val reason = e.message ?: "network error"
+                    mainHandler.post { onCaptureFailed?.invoke(reason) }
+                } else if (!destroyed.get()) {
                     postToastSafe(
                         onToast,
-                        AppLang.tr(
-                            locale,
-                            "下载失败：${e.message ?: "网络错误"}",
-                            "Download failed: ${e.message ?: "network error"}",
-                            "다운로드 실패: ${e.message ?: "네트워크 오류"}",
-                        ),
+                        "Download failed: ${e.message ?: "network error"}",
                     )
                 }
             }
@@ -271,6 +318,10 @@ class MediaDownloadHelper(
         declaredMime: String?,
         locale: UiLocale,
         onToast: (String) -> Unit,
+        captureDir: File? = null,
+        maxBytes: Long = MAX_DOWNLOAD_BYTES,
+        onCaptured: ((File, String) -> Unit)? = null,
+        onCaptureFailed: ((String) -> Unit)? = null,
     ): String {
         val transferId = UUID.randomUUID().toString()
         activeBlobTransfers[transferId] = BlobTransfer(
@@ -279,17 +330,18 @@ class MediaDownloadHelper(
             declaredMime = declaredMime,
             locale = locale,
             onToast = onToast,
+            captureDir = captureDir,
+            maxBytes = if (captureDir != null) maxBytes else MAX_DOWNLOAD_BYTES,
+            onCaptured = onCaptured,
+            onCaptureFailed = onCaptureFailed,
         )
-        val display = suggestedFileName?.takeIf { it.isNotBlank() } ?: "media"
-        postToastSafe(
-            onToast,
-            AppLang.tr(
-                locale,
-                "开始保存：$display",
+        if (captureDir == null) {
+            val display = suggestedFileName?.takeIf { it.isNotBlank() } ?: "media"
+            postToastSafe(
+                onToast,
                 "Saving: $display",
-                "저장 시작: $display",
-            ),
-        )
+            )
+        }
         return transferId
     }
 
@@ -302,8 +354,12 @@ class MediaDownloadHelper(
             try {
                 val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
                 t.bytesWritten += bytes.size
-                if (t.bytesWritten > MAX_DOWNLOAD_BYTES) {
-                    t.failureReason = "File exceeds 300 MB limit"
+                if (t.bytesWritten > t.maxBytes) {
+                    t.failureReason = if (t.captureDir != null) {
+                        "File exceeds the ${t.maxBytes / (1024 * 1024)} MB limit"
+                    } else {
+                        "File exceeds 300 MB limit"
+                    }
                     closeAndDelete(t)
                     return@execute
                 }
@@ -334,15 +390,14 @@ class MediaDownloadHelper(
                 val priorErr = t.failureReason
                 if (priorErr != null) {
                     closeAndDelete(t)
-                    postToastSafe(
-                        onToast,
-                        AppLang.tr(
-                            locale,
-                            "保存失败：$priorErr",
+                    if (t.captureDir != null) {
+                        postCaptureFailed(t, priorErr)
+                    } else {
+                        postToastSafe(
+                            onToast,
                             "Save failed: $priorErr",
-                            "저장 실패: $priorErr",
-                        ),
-                    )
+                        )
+                    }
                     return@execute
                 }
 
@@ -354,33 +409,38 @@ class MediaDownloadHelper(
                 val tempFile = t.tempFile
                 if (tempFile == null || t.bytesWritten <= 0L) {
                     runCatching { tempFile?.delete() }
-                    postToastSafe(
-                        onToast,
-                        AppLang.tr(
-                            locale,
-                            "保存失败：文件内容为空",
+                    if (t.captureDir != null) {
+                        postCaptureFailed(t, "empty file")
+                    } else {
+                        postToastSafe(
+                            onToast,
                             "Save failed: empty file",
-                            "저장 실패: 빈 파일",
-                        ),
-                    )
+                        )
+                    }
                     return@execute
                 }
 
                 val rawName = reportedFileName?.takeIf { it.isNotBlank() } ?: t.suggestedFileName
                 val rawMime = reportedMime?.takeIf { it.isNotBlank() } ?: t.declaredMime
-                val saved = saveTempFileToPublicStorage(tempFile, rawName, rawMime)
-                postToastSafe(onToast, formatSavedToast(saved, locale))
+                if (t.captureDir != null) {
+                    val dest = moveCaptureToDir(tempFile, t.captureDir, rawName, rawMime)
+                    t.tempFile = null
+                    val cb = t.onCaptured
+                    mainHandler.post { cb?.invoke(dest, rawMime ?: "") }
+                } else {
+                    val saved = saveTempFileToPublicStorage(tempFile, rawName, rawMime)
+                    postToastSafe(onToast, formatSavedToast(saved, locale))
+                }
             } catch (e: Exception) {
                 closeAndDelete(t)
-                postToastSafe(
-                    onToast,
-                    AppLang.tr(
-                        locale,
-                        "保存失败：${e.message ?: "写入出错"}",
+                if (t.captureDir != null) {
+                    postCaptureFailed(t, e.message ?: "write error")
+                } else {
+                    postToastSafe(
+                        onToast,
                         "Save failed: ${e.message ?: "write error"}",
-                        "저장 실패: ${e.message ?: "쓰기 오류"}",
-                    ),
-                )
+                    )
+                }
             }
         }
     }
@@ -397,15 +457,14 @@ class MediaDownloadHelper(
             val t = activeBlobTransfers.remove(transferId) ?: return@execute
             t.failureReason = reason ?: "failed"
             closeAndDelete(t)
-            postToastSafe(
-                onToast,
-                AppLang.tr(
-                    locale,
-                    "保存失败：${reason?.takeIf { it.isNotBlank() } ?: "读取文件失败"}",
+            if (t.captureDir != null) {
+                postCaptureFailed(t, reason?.takeIf { it.isNotBlank() } ?: "failed to read media")
+            } else {
+                postToastSafe(
+                    onToast,
                     "Save failed: ${reason?.takeIf { it.isNotBlank() } ?: "failed to read media"}",
-                    "저장 실패: ${reason?.takeIf { it.isNotBlank() } ?: "파일 읽기 실패"}",
-                ),
-            )
+                )
+            }
         }
     }
 
@@ -551,7 +610,7 @@ class MediaDownloadHelper(
     }
 
     companion object {
-        private const val SUBFOLDER_NAME = "MuseSwitcher"
+        private const val SUBFOLDER_NAME = "MuseManager"
         private const val MAX_DOWNLOAD_BYTES = 300L * 1024 * 1024
         private const val MAX_REDIRECT_HOPS = 5
         private const val BLOB_IDLE_TIMEOUT_MS = 60_000L
@@ -572,18 +631,8 @@ class MediaDownloadHelper(
         }
 
         fun formatSavedToast(saved: SavedMediaResult, locale: UiLocale): String = when (saved.category) {
-            MediaCategory.VIDEO, MediaCategory.IMAGE -> AppLang.tr(
-                locale,
-                "已保存到相册：${saved.displayLocation}",
-                "Saved to Gallery: ${saved.displayLocation}",
-                "갤러리에 저장됨: ${saved.displayLocation}",
-            )
-            MediaCategory.DOWNLOAD -> AppLang.tr(
-                locale,
-                "已保存到：${saved.displayLocation}",
-                "Saved to: ${saved.displayLocation}",
-                "저장됨: ${saved.displayLocation}",
-            )
+            MediaCategory.VIDEO, MediaCategory.IMAGE -> "Saved to Gallery: ${saved.displayLocation}"
+            MediaCategory.DOWNLOAD -> "Saved to: ${saved.displayLocation}"
         }
 
         fun categoryForMime(mimeType: String): MediaCategory {

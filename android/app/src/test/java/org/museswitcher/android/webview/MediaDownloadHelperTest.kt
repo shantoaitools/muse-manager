@@ -36,9 +36,9 @@ class MediaDownloadHelperTest {
     }
 
     @Test
-    fun parseContentDispositionSupportsRfc5987Chinese() {
-        val cd = "attachment; filename=\"fallback.mp4\"; filename*=UTF-8''%E6%B5%8B%E8%AF%95%E8%A7%86%E9%A2%91.mp4"
-        assertEquals("测试视频.mp4", MediaDownloadHelper.parseFilenameFromContentDisposition(cd))
+    fun parseContentDispositionSupportsRfc5987Utf8() {
+        val cd = "attachment; filename=\"fallback.mp4\"; filename*=UTF-8''caf%C3%A9-video.mp4"
+        assertEquals("café-video.mp4", MediaDownloadHelper.parseFilenameFromContentDisposition(cd))
     }
 
     @Test

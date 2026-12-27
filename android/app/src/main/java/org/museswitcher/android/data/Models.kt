@@ -61,49 +61,34 @@ data class QuickPromptRecord(
 val DEFAULT_QUICK_PROMPTS = listOf(
     QuickPromptRecord(
         id = "qp-summary",
-        label = "总结要点 / Summarize",
-        content = "请把以上内容提炼成 3-5 条核心结论和下一步行动项。",
+        label = "Summarize",
+        content = "Distill the above into 3-5 key conclusions and next action items.",
     ),
     QuickPromptRecord(
         id = "qp-polish",
-        label = "润色表达 / Polish",
-        content = "请帮我把下面这段文字改写得更清晰、自然、简洁：",
+        label = "Polish",
+        content = "Rewrite the following text to be clearer, more natural, and more concise:",
     ),
     QuickPromptRecord(
         id = "qp-translate",
-        label = "中英互译 / Translate",
-        content = "请将以下内容自然地道地翻译成英文（若为英文则译为简体中文）：",
+        label = "Translate",
+        content = "Translate the following into natural, idiomatic English:",
     ),
     QuickPromptRecord(
         id = "qp-review",
-        label = "代码审查 / Code Review",
-        content = "请以资深工程师视角审查以下方案或代码，只列出高优先级风险和最小改动建议：",
+        label = "Code Review",
+        content = "Review the following plan or code as a senior engineer; list only high-priority risks and minimal-change suggestions:",
     ),
 )
 
-// Translate only the unchanged built-in prompts for Korean UI. User-created or
-// imported customized prompts remain exactly as stored, and backups stay portable.
+// English-only UI: user-created prompts are used exactly as stored and
+// backups stay portable. Unmodified built-in prompts persisted by older
+// versions (bilingual labels ending in " / <English label>") are migrated
+// to the current English defaults.
+@Suppress("UNUSED_PARAMETER")
 fun QuickPromptRecord.localizedFor(locale: UiLocale): QuickPromptRecord {
-    if (locale != UiLocale.KOREAN || this !in DEFAULT_QUICK_PROMPTS) return this
-    return when (id) {
-        "qp-summary" -> copy(
-            label = "핵심 요약",
-            content = "위 내용을 3~5개의 핵심 결론과 다음 단계의 실행 항목으로 정리해 주세요.",
-        )
-        "qp-polish" -> copy(
-            label = "문장 다듬기",
-            content = "아래 글을 더 명확하고 자연스럽고 간결하게 다듬어 주세요.",
-        )
-        "qp-translate" -> copy(
-            label = "한영 번역",
-            content = "다음 내용을 자연스러운 영어로 번역해 주세요. 영어로 작성된 내용은 한국어로 번역해 주세요.",
-        )
-        "qp-review" -> copy(
-            label = "코드 검토",
-            content = "숙련된 엔지니어의 관점으로 아래 설계 또는 코드를 검토하고, 우선순위가 높은 위험과 최소한의 수정 사항만 알려 주세요.",
-        )
-        else -> this
-    }
+    val englishDefault = DEFAULT_QUICK_PROMPTS.firstOrNull { it.id == id } ?: return this
+    return if (label.endsWith(" / ${englishDefault.label}")) englishDefault else this
 }
 
 @Serializable
@@ -194,7 +179,7 @@ data class AppSettings(
     val maxWarmWebViews: Int = 4,
     val desktopUserAgent: Boolean = false,
     val darkMode: String = "system", // "system" | "light" | "dark"
-    val language: String = "system", // "system" | "zh-CN" | "en-US" | "ko-KR"
+    val language: String = "en-US", // legacy persisted value; UI is English-only, any stored value decodes and normalizes to English
     val notificationsEnabled: Boolean = true,
     val autoCheckUpdates: Boolean = true,
     val quickPrompts: List<QuickPromptRecord> = DEFAULT_QUICK_PROMPTS,
@@ -217,13 +202,19 @@ data class PersistedAppState(
     val accounts: List<AccountRecord> = emptyList(),
     val settings: AppSettings = AppSettings(),
     val desktopCollections: DesktopBackupCollections = DesktopBackupCollections(),
+    // On-device Skill Library, shared across account profiles. Mirrored into
+    // desktopCollections.skills (raw JSON) on every change so .musebackup /
+    // WebDAV sync keeps round-tripping with desktop.
+    val skills: List<SkillRecord> = emptyList(),
+    // Muse Network projects (account teams + task boards), persisted
+    // on-device across restarts. Not part of the .musebackup payload yet.
+    val networkProjects: List<NetworkProject> = emptyList(),
 )
 
 data class ReleaseUpdateInfo(
     val tagName: String,
     val version: String,
-    val releaseNotesZh: String,
-    val releaseNotesEn: String,
+    val releaseNotes: String,
     val htmlUrl: String,
     val apkDownloadUrl: String?,
     val apkSha256: String?,
@@ -231,8 +222,7 @@ data class ReleaseUpdateInfo(
     val apkSizeBytes: Long = 0L,
     val hasUpdate: Boolean,
 ) {
-    fun notesFor(isEn: Boolean): String =
-        if (isEn) releaseNotesEn.ifBlank { releaseNotesZh } else releaseNotesZh.ifBlank { releaseNotesEn }
+    fun notes(): String = releaseNotes
 }
 
 @Serializable

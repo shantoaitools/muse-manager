@@ -1,16 +1,19 @@
 (function () {
   if (!/^(?:.+\.)?muse\.ai$/i.test(location.hostname)) return;
 
-  const ACCOUNT_SAFETY_RE = /(?:退出登录|注销账号|注销|删除账号|永久删除|取消订阅|支付|付款|购买|充值|转账|更改邮箱|停用|封禁|绑定银行卡|log\s*out|sign\s*out|delete\s*account|deactivate|cancel\s*subscription|payment|purchase|billing|checkout|subscribe|charge|transfer|credit\s*card)/i;
-  const BASE_DANGER_RE = /(?:删除|移除|清空|覆盖|格式化|重置|断开|撤销|密码|凭证|密钥|delete|remove|drop|wipe|format|reset|disconnect|revoke|password|credential|secret|token|sudo|rm\s+-rf)/i;
-  const MODAL_DESTRUCTIVE_RE = /(?:删除|移除|清空|清除|重置|断开|撤销|销毁|格式化|delete|remove|clear\s+(?:all|chat|history|data)|reset|disconnect|revoke|destroy|erase|wipe)/i;
-  const PROMPT_RE = /(?:允许\s*muse|直接连接|始终允许|总是允许|全部允许|允许一次|请求权限|需要您的批准|需要你的批准|是否允许|授权访问|确认执行|运行命令|执行命令|调用工具|允许.{0,24}(?:打开|连接|访问|执行|运行|读取|写入|调用|发送|创建|修改|使用)|allow\s*muse|direct\s*connection|always\s*allow|allow\s*once|permission\s*request|approval\s*required|needs\s*your\s*approval|confirm\s+(?:tool|command|action|execution|permission|access)|run\s+(?:command|tool|script)|execute\s+(?:command|tool))/i;
-  const ALWAYS_BTN_RE = /^(?:总是允许此站点|总是允许|始终允许|一律允许|全部允许|always\s*allow(?:\s*this\s*site)?|allow\s*(?:always|all))$/i;
-  const ONCE_BTN_RE = /^(?:允许一次|本次允许|仅允许一次|允许|允许运行|允许执行|批准|同意|确认授权|确认允许|allow\s*once|allow|approve|authorize|grant)$/i;
-  const WEAK_BTN_RE = /^(?:确认|运行|执行|接受|confirm|run|accept)$/i;
-  const STRONG_REJECT_RE = /^(?:(?:拒绝|不允许|不批准)[^，。！？]{0,12}|(?:deny|decline|reject|don't allow|do not allow))$/i;
-  const REJECT_BTN_RE = /^(?:(?:拒绝|不允许|不批准|跳过)[^，。！？]{0,12}|取消|暂不|以后再说|(?:deny|decline|reject|don't allow|do not allow|skip|dismiss|block)|cancel|never)$/i;
-  const LOGIN_WALL_RE = /(?:continue\s*with\s*meta|log\s*in\s*with\s*meta|log\s*in\s*or\s*create\s*an\s*account|log\s*in\s*or\s*sign\s*up|continue\s*with\s*email|登录或创建账户|使用\s*meta\s*账号登录)/i;
+  // English-only matchers: these detect muse.ai labels and safety prompts in
+  // English only. On a non-English muse.ai UI they simply will not match, so
+  // auto-approve will not click (fails safe).
+  const ACCOUNT_SAFETY_RE = /(?:log\s*out|sign\s*out|delete\s*account|cancel\s*account|close\s*account|permanently\s*delete|permanent\s*deletion|deactivate|disable|cancel\s*subscription|payment|purchase|billing|checkout|subscribe|charge|transfer|top\s*up|recharge|add\s*funds|change\s*e-?mail|\bban(?:ned|ning)?\b|(?:link|bind|add)\s*(?:a\s*)?(?:bank|debit|credit)\s*card|credit\s*card)/i;
+  const BASE_DANGER_RE = /(?:delete|remove|clear|empty|overwrite|drop|wipe|format|reset|disconnect|revoke|undo|password|credential|secret|token|api\s*key|sudo|rm\s+-rf)/i;
+  const MODAL_DESTRUCTIVE_RE = /(?:delete|remove|clear\s+(?:all|chat|history|data)|clear|empty|format|reset|disconnect|revoke|undo|destroy|erase|wipe)/i;
+  const PROMPT_RE = /(?:allow\s*muse|direct\s*connection|always\s*allow|allow\s*all|allow\s*once|permission\s*request|request(?:ing)?\s*permission|approval\s*required|needs\s*your\s*approval|do\s+you\s+(?:want|wish)\s+to\s+allow|would\s+you\s+like\s+to\s+allow|(?:authorize|grant)\s*access|confirm\s+(?:tool|command|action|execution|permission|access)|run\s+(?:command|tool|script)|execute\s+(?:command|tool)|(?:call|invoke)\s+(?:a\s+)?tool|allow.{0,24}(?:open|connect|access|execute|run|read|write|call|send|create|modify|use))/i;
+  const ALWAYS_BTN_RE = /^(?:always\s*allow(?:\s*this\s*site)?|allow\s*(?:always|all))$/i;
+  const ONCE_BTN_RE = /^(?:allow\s*once|allow\s*this\s*time|only\s*allow\s*once|allow|allow\s*(?:to\s+)?(?:run|execute)|approve|agree|consent|confirm\s*(?:authorization|allow)|authorize|grant)$/i;
+  const WEAK_BTN_RE = /^(?:confirm|run|execute|accept)$/i;
+  const STRONG_REJECT_RE = /^(?:deny|decline|reject|don't allow|do not allow|don't approve|do not approve)[^，。！？]{0,12}$/i;
+  const REJECT_BTN_RE = /^(?:(?:deny|decline|reject|don't allow|do not allow|don't approve|do not approve|skip)[^，。！？]{0,12}|dismiss|block|cancel|never|not\s*now|(?:maybe\s*)?later)$/i;
+  const LOGIN_WALL_RE = /(?:continue\s*with\s*meta|log\s*in\s*with\s*meta|log\s*in\s*or\s*create\s*an\s*account|log\s*in\s*or\s*sign\s*up|continue\s*with\s*email)/i;
 
   if (window.__museAndroidBridgeInit) return;
   window.__museAndroidBridgeInit = true;
@@ -111,7 +114,7 @@
     const tail = btns.slice(-80);
     const preferAlways = window.__museAutoApprovePreferAlways === true;
     const allowAll = window.__museAutoApproveAllTools === true;
-    const DESTRUCTIVE_CMD_RE = /\brm\s+-[a-z]*r[a-z]*f|\bdrop\s+(?:table|database)\b|\btruncate\s+table\b|\bmkfs\b|清空全部|永久删除|删除所有|重置密码|修改密码/i;
+    const DESTRUCTIVE_CMD_RE = /\brm\s+-[a-z]*r[a-z]*f|\bdrop\s+(?:table|database)\b|\btruncate\s+table\b|\bmkfs\b|clear\s+all|permanently\s+delete|delete\s+all|reset\s+password|change\s+password/i;
 
     for (let i = tail.length - 1; i >= 0; i--) {
       const btn = tail[i];
@@ -242,7 +245,7 @@
         return el.getBoundingClientRect().width > 100 || document.hidden;
       });
       const hasAppChrome = !!document.querySelector(
-        '[data-hatch-avatar-host], [data-hatch-media-owner="avatar-layer"], nav a[href*="/settings"], a[href*="/spaces"], button[aria-label*="New chat" i], button[aria-label*="新对话"]'
+        '[data-hatch-avatar-host], [data-hatch-media-owner="avatar-layer"], nav a[href*="/settings"], a[href*="/spaces"], button[aria-label*="New chat" i]'
       );
       const hasLoginForm = !!document.querySelector(
         'input[type="email"], input[name="email"], input[autocomplete="email"], input[autocomplete="username"], input[autocomplete="one-time-code"]'
@@ -270,7 +273,7 @@
       }
 
       const stopBtn = document.querySelector(
-        'button[aria-label*="Stop" i], button[aria-label*="停止"], [data-testid*="stop" i]'
+        'button[aria-label*="Stop" i], [data-testid*="stop" i]'
       );
       const botState = approval && window.__museAutoApproveEnabled !== true
         ? "needs_auth"
@@ -280,8 +283,8 @@
       }
 
       // Lightweight quota text scrape when settings / usage banner is visible
-      const pctMatch = bodyText.match(/(?:已使用|used)[^\d%]{0,16}(\d{1,3})\s*%/i);
-      const remMatch = bodyText.match(/(?:剩余|remaining)[^\d%]{0,16}(\d{1,3})\s*%/i);
+      const pctMatch = bodyText.match(/used[^\d%]{0,16}(\d{1,3})\s*%/i);
+      const remMatch = bodyText.match(/remaining[^\d%]{0,16}(\d{1,3})\s*%/i);
       if (pctMatch || remMatch) {
         const clampedPct = pctMatch ? Math.min(100, Math.max(0, Number(pctMatch[1]))) : null;
         const clampedRem = remMatch ? Math.min(100, Math.max(0, Number(remMatch[1]))) : null;
@@ -517,7 +520,7 @@
     try {
       const dark = Boolean(enabled);
       document.documentElement.style.colorScheme = dark ? "dark" : "light";
-      let styleEl = document.getElementById("muse-switcher-dark-css");
+      let styleEl = document.getElementById("muse-manager-dark-css");
       if (!dark) {
         document.documentElement.removeAttribute("data-muse-dark");
         if (styleEl) styleEl.remove();
@@ -534,7 +537,7 @@
       }
       if (!styleEl) {
         styleEl = document.createElement("style");
-        styleEl.id = "muse-switcher-dark-css";
+        styleEl.id = "muse-manager-dark-css";
         styleEl.textContent = [
           'html[data-muse-dark="1"] { filter: invert(0.91) hue-rotate(180deg); background: #141518 !important; }',
           'html[data-muse-dark="1"] img, html[data-muse-dark="1"] video, html[data-muse-dark="1"] picture, html[data-muse-dark="1"] canvas, html[data-muse-dark="1"] iframe, html[data-muse-dark="1"] [data-hatch-avatar-host] { filter: invert(1) hue-rotate(180deg); }',

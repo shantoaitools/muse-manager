@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "MuseSwitcherAndroid"
+rootProject.name = "MuseManagerAndroid"
 include(":app")

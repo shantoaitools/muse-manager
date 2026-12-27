@@ -49,7 +49,7 @@ object WebDavSync {
                 } else {
                     "${(maxBytes / 1024).coerceAtLeast(1)}KB"
                 }
-                AppLang.tr(locale, "文件过大（超过 $limitLabel 安全上限）", "File too large (exceeds the $limitLabel safety limit)", "파일 크기가 안전 한도($limitLabel)를 초과했습니다")
+                "File too large (exceeds the $limitLabel safety limit)"
             }
             out.write(buf, 0, n)
         }
@@ -58,10 +58,10 @@ object WebDavSync {
 
     fun resolveRemoteUrl(cfg: WebDavConfig, locale: UiLocale = AppLang.resolve("system")): HttpUrl {
         val base = cfg.url.trim().trimEnd('/')
-        require(base.isNotEmpty()) { AppLang.tr(locale, "请先填写 WebDAV 服务器地址", "Enter the WebDAV server URL first", "먼저 WebDAV 서버 URL을 입력하세요") }
-        val parsed = base.toHttpUrlOrNull() ?: throw IllegalArgumentException(AppLang.tr(locale, "WebDAV 地址格式无效", "Invalid WebDAV URL", "WebDAV URL 형식이 올바르지 않습니다"))
+        require(base.isNotEmpty()) { "Enter the WebDAV server URL first" }
+        val parsed = base.toHttpUrlOrNull() ?: throw IllegalArgumentException("Invalid WebDAV URL")
         require(parsed.scheme == "https" || (parsed.scheme == "http" && isLocalOrLanHost(parsed.host))) {
-            AppLang.tr(locale, "仅支持 HTTPS WebDAV（或本机/局域网 HTTP）", "Only HTTPS WebDAV (or local/LAN HTTP) is supported", "HTTPS WebDAV(또는 로컬/내부 네트워크 HTTP)만 지원합니다")
+            "Only HTTPS WebDAV (or local/LAN HTTP) is supported"
         }
         val rawName = cfg.filename.trim().ifEmpty { "muse-switcher-sync.musebackup" }
         require(
@@ -72,7 +72,7 @@ object WebDavSync {
                 !rawName.contains('?') &&
                 !rawName.contains('#')
         ) {
-            AppLang.tr(locale, "同步文件名非法", "Invalid sync filename", "동기화 파일 이름이 올바르지 않습니다")
+            "Invalid sync filename"
         }
         return parsed.newBuilder()
             .query(null)
@@ -100,9 +100,9 @@ object WebDavSync {
 
     suspend fun testConnection(cfg: WebDavConfig, locale: UiLocale = AppLang.resolve("system")): String = withContext(Dispatchers.IO) {
         val rawBase = cfg.url.trim()
-        val initial = rawBase.toHttpUrlOrNull() ?: throw IllegalArgumentException(AppLang.tr(locale, "WebDAV 地址格式无效", "Invalid WebDAV URL", "WebDAV URL 형식이 올바르지 않습니다"))
+        val initial = rawBase.toHttpUrlOrNull() ?: throw IllegalArgumentException("Invalid WebDAV URL")
         require(initial.scheme == "https" || (initial.scheme == "http" && isLocalOrLanHost(initial.host))) {
-            AppLang.tr(locale, "仅支持 HTTPS WebDAV（或本机/局域网 HTTP）", "Only HTTPS WebDAV (or local/LAN HTTP) is supported", "HTTPS WebDAV(또는 로컬/내부 네트워크 HTTP)만 지원합니다")
+            "Only HTTPS WebDAV (or local/LAN HTTP) is supported"
         }
         val builder = initial.newBuilder().query(null).fragment(null)
         if (initial.pathSegments.lastOrNull()?.isNotEmpty() == true) {
@@ -112,16 +112,16 @@ object WebDavSync {
         val reqBuilder = Request.Builder()
             .url(parsed)
             .method("OPTIONS", null)
-            .header("User-Agent", "MuseSwitcherAndroid/1.0")
+            .header("User-Agent", "MuseManagerAndroid/1.0")
         authHeader(cfg)?.let { reqBuilder.header("Authorization", it) }
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (resp.code in 200..299 || resp.code == 207) {
-                AppLang.tr(locale, "WebDAV 连接正常（HTTP ${resp.code}）", "WebDAV connection successful (HTTP ${resp.code})", "WebDAV 연결 성공(HTTP ${resp.code})")
+                "WebDAV connection successful (HTTP ${resp.code})"
             } else if (resp.code == 401 || resp.code == 403) {
-                throw IllegalStateException(AppLang.tr(locale, "鉴权失败（HTTP ${resp.code}），请检查用户名与应用密码", "Authentication failed (HTTP ${resp.code}); check the username and app password", "인증 실패(HTTP ${resp.code}). 사용자 이름과 앱 암호를 확인하세요"))
+                throw IllegalStateException("Authentication failed (HTTP ${resp.code}); check the username and app password")
             } else {
-                throw IllegalStateException(AppLang.tr(locale, "服务器返回 HTTP ${resp.code}", "Server returned HTTP ${resp.code}", "서버 응답: HTTP ${resp.code}"))
+                throw IllegalStateException("Server returned HTTP ${resp.code}")
             }
         }
     }
@@ -131,14 +131,14 @@ object WebDavSync {
         val reqBuilder = Request.Builder()
             .url(url)
             .put(envelopeJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .header("User-Agent", "MuseSwitcherAndroid/1.0")
+            .header("User-Agent", "MuseManagerAndroid/1.0")
         authHeader(cfg)?.let { reqBuilder.header("Authorization", it) }
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (resp.code in 200..299) {
-                AppLang.tr(locale, "已加密上传到 WebDAV（${cfg.filename.ifBlank { "muse-switcher-sync.musebackup" }}）", "Encrypted backup uploaded to WebDAV (${cfg.filename.ifBlank { "muse-switcher-sync.musebackup" }})", "WebDAV에 암호화된 백업을 업로드했습니다(${cfg.filename.ifBlank { "muse-switcher-sync.musebackup" }})")
+                "Encrypted backup uploaded to WebDAV (${cfg.filename.ifBlank { "muse-switcher-sync.musebackup" }})"
             } else {
-                throw IllegalStateException(AppLang.tr(locale, "上传失败（HTTP ${resp.code}）", "Upload failed (HTTP ${resp.code})", "업로드 실패(HTTP ${resp.code})"))
+                throw IllegalStateException("Upload failed (HTTP ${resp.code})")
             }
         }
     }
@@ -148,40 +148,42 @@ object WebDavSync {
         val reqBuilder = Request.Builder()
             .url(url)
             .get()
-            .header("User-Agent", "MuseSwitcherAndroid/1.0")
+            .header("User-Agent", "MuseManagerAndroid/1.0")
         authHeader(cfg)?.let { reqBuilder.header("Authorization", it) }
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (resp.code == 404) {
-                throw IllegalStateException(AppLang.tr(locale, "云端尚未找到备份文件，请先在电脑端或本机上传", "No backup file found on server; upload from desktop or this device first", "서버에서 백업 파일을 찾지 못했습니다. 먼저 데스크톱 또는 이 기기에서 업로드하세요"))
+                throw IllegalStateException("No backup file found on server; upload from desktop or this device first")
             }
             if (resp.code !in 200..299) {
-                throw IllegalStateException(AppLang.tr(locale, "拉取失败（HTTP ${resp.code}）", "Download failed (HTTP ${resp.code})", "다운로드 실패(HTTP ${resp.code})"))
+                throw IllegalStateException("Download failed (HTTP ${resp.code})")
             }
             val contentLen = resp.body?.contentLength() ?: -1L
-            require(contentLen <= MAX_BACKUP_BYTES) { AppLang.tr(locale, "备份文件过大（超过 32MB 安全上限）", "Backup file exceeds the 32MB safety limit", "백업 파일 크기가 안전 한도(32MB)를 초과했습니다") }
-            val stream = resp.body?.byteStream() ?: throw IllegalStateException(AppLang.tr(locale, "云端返回内容为空", "Empty server response", "서버 응답이 비어 있습니다"))
+            require(contentLen <= MAX_BACKUP_BYTES) { "Backup file exceeds the 32MB safety limit" }
+            val stream = resp.body?.byteStream() ?: throw IllegalStateException("Empty server response")
             stream.use { readBoundedBytes(it, MAX_BACKUP_BYTES, locale) }
         }
     }
 
     suspend fun fetchLatestRelease(currentVersion: String, locale: UiLocale = AppLang.resolve("system")): ReleaseUpdateInfo = withContext(Dispatchers.IO) {
         val req = Request.Builder()
-            .url("https://api.github.com/repos/lucaisgrowing/muse-switcher/releases/latest")
+            .url("https://api.github.com/repos/shantoaitoolsforsmartwork/muse-manager/releases/latest")
             .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "MuseSwitcherAndroid/$currentVersion")
+            .header("User-Agent", "MuseManagerAndroid/$currentVersion")
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
-                throw IllegalStateException(AppLang.tr(locale, "检查更新失败 / Update check failed (HTTP ${resp.code})", "Update check failed (HTTP ${resp.code})", "업데이트 확인 실패(HTTP ${resp.code})"))
+                throw IllegalStateException("Update check failed (HTTP ${resp.code})")
             }
             val text = resp.body?.string().orEmpty()
             val dto = MuseJson.decodeFromString(GitHubReleaseDto.serializer(), text)
             val remoteVer = dto.tagName.trimStart('v', 'V')
-            val apkAsset = dto.assets.firstOrNull {
-                it.name.endsWith(".apk", ignoreCase = true) && isTrustedReleaseDownloadUrl(it.browserDownloadUrl)
-            }
+            val apkAsset = dto.assets
+                .filter {
+                    it.name.endsWith(".apk", ignoreCase = true) && isTrustedReleaseDownloadUrl(it.browserDownloadUrl)
+                }
+                .minByOrNull { updateAssetRank(it.name) }
             val exactShaName = apkAsset?.name?.let { "$it.sha256" }
             val shaAsset = dto.assets.firstOrNull {
                 exactShaName != null &&
@@ -193,13 +195,12 @@ object WebDavSync {
             val safeHtmlUrl = if (isTrustedUrl(dto.htmlUrl)) {
                 dto.htmlUrl
             } else {
-                "https://github.com/lucaisgrowing/muse-switcher/releases"
+                "https://github.com/shantoaitoolsforsmartwork/muse-manager/releases"
             }
             ReleaseUpdateInfo(
                 tagName = dto.tagName,
                 version = remoteVer,
-                releaseNotesZh = extractSectionNotes(dto.body, "中文"),
-                releaseNotesEn = extractSectionNotes(dto.body, "English"),
+                releaseNotes = extractSectionNotes(dto.body, "English"),
                 htmlUrl = safeHtmlUrl,
                 apkDownloadUrl = apkAsset?.browserDownloadUrl,
                 apkSha256 = parseGithubSha256Digest(apkAsset?.digest),
@@ -223,8 +224,8 @@ object WebDavSync {
         if (!TRUSTED_RELEASE_HOSTS.contains(host)) return false
         val p = u.encodedPath
         return when (host) {
-            "github.com" -> p == "/lucaisgrowing/muse-switcher" || p.startsWith("/lucaisgrowing/muse-switcher/")
-            "api.github.com" -> p.startsWith("/repos/lucaisgrowing/muse-switcher/")
+            "github.com" -> p == "/shantoaitoolsforsmartwork/muse-manager" || p.startsWith("/shantoaitoolsforsmartwork/muse-manager/")
+            "api.github.com" -> p.startsWith("/repos/shantoaitoolsforsmartwork/muse-manager/")
             else -> true
         }
     }
@@ -234,21 +235,49 @@ object WebDavSync {
         if (u.scheme != "https") return false
         val host = u.host.lowercase()
         return when (host) {
-            "github.com" -> u.encodedPath.startsWith("/lucaisgrowing/muse-switcher/releases/download/")
+            "github.com" -> u.encodedPath.startsWith("/shantoaitoolsforsmartwork/muse-manager/releases/download/")
             "objects.githubusercontent.com", "release-assets.githubusercontent.com" -> true
             else -> false
         }
     }
 
+    // Version scheme (see UPDATING.md): "<upstream core>-custom.<n>", e.g. 1.9.9-custom.1.
+    // The custom revision is a post-release revision of that core, so it sorts AFTER the
+    // plain core (1.9.9 < 1.9.9-custom.1 < 1.9.9-custom.2 < 1.9.10). Plain = revision 0.
+    // Mirrored in macOS Updater.swift, Windows updater.rs and src/shared/version.ts.
+    fun parseVersionParts(raw: String): Pair<List<Int>, Int> {
+        val cleaned = raw.trim().trimStart('v', 'V')
+        val noBuild = cleaned.substringBefore('+')
+        val core = noBuild.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+        val suffix = noBuild.substringAfter('-', "").lowercase()
+        val revision = if (suffix.startsWith("custom.")) {
+            maxOf(0, suffix.removePrefix("custom.").toIntOrNull() ?: 0)
+        } else {
+            0
+        }
+        return core to revision
+    }
+
     fun compareSemver(a: String, b: String): Int {
-        val pa = a.split('-', '+')[0].split('.').map { it.toIntOrNull() ?: 0 }
-        val pb = b.split('-', '+')[0].split('.').map { it.toIntOrNull() ?: 0 }
+        val (pa, ra) = parseVersionParts(a)
+        val (pb, rb) = parseVersionParts(b)
         for (i in 0 until maxOf(pa.size, pb.size)) {
             val va = pa.getOrElse(i) { 0 }
             val vb = pb.getOrElse(i) { 0 }
             if (va != vb) return va.compareTo(vb)
         }
-        return 0
+        return ra.compareTo(rb)
+    }
+
+    // Accept both pre-rename (Muse-Switcher-*) and post-rename (Muse-Manager-*) asset
+    // names so the app rename (Change #7) cannot break in-app updates; prefer Manager.
+    fun updateAssetRank(name: String): Int {
+        val n = name.lowercase()
+        return when {
+            n.startsWith("muse-manager-") -> 0
+            n.startsWith("muse-switcher-") -> 1
+            else -> 2
+        }
     }
 
     private fun extractSectionNotes(body: String, heading: String): String {

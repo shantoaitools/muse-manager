@@ -23,7 +23,7 @@ class BackupCryptoAndCookieTest {
             accounts = listOf(
                 BackupAccountDto(
                     id = "acc-1",
-                    alias = "主力号",
+                    alias = "Main Account",
                     email = "alice@example.org",
                     note = "Plus",
                     pinned = true,
@@ -51,7 +51,7 @@ class BackupCryptoAndCookieTest {
         val decoded = BackupCrypto.decryptEnvelopeBytes(withBom, "my-strong-pass")
 
         assertEquals(1, decoded.accounts.size)
-        assertEquals("主力号", decoded.accounts[0].alias)
+        assertEquals("Main Account", decoded.accounts[0].alias)
         assertEquals("America/Los_Angeles", decoded.accounts[0].timezone)
         val ck = decoded.accountCookies["acc-1"]?.firstOrNull()
         assertNotNull(ck)
@@ -136,7 +136,7 @@ class BackupCryptoAndCookieTest {
         assertTrue(WebDavSync.compareSemver("1.1.0", "1.0.0") > 0)
         assertTrue(WebDavSync.compareSemver("1.0.0", "1.0.0") == 0)
         assertTrue(WebDavSync.compareSemver("1.9.0", "1.10.0") < 0)
-        assertTrue(WebDavSync.isTrustedUrl("https://github.com/lucaisgrowing/muse-switcher/releases"))
+        assertTrue(WebDavSync.isTrustedUrl("https://github.com/shantoaitoolsforsmartwork/muse-manager/releases"))
         assertFalse(WebDavSync.isTrustedUrl("https://evil.example.com/muse.apk"))
     }
 }

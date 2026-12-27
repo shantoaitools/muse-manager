@@ -59,23 +59,7 @@ import org.museswitcher.android.data.localizedFor
 import org.museswitcher.android.ui.theme.AtelierDanger
 import java.util.UUID
 
-private val COMMON_TIMEZONES_ZH = listOf(
-    "" to "跟随系统时区（默认）",
-    "America/Los_Angeles" to "美国西部 · 洛杉矶",
-    "America/New_York" to "美国东部 · 纽约",
-    "Europe/London" to "英国 · 伦敦",
-    "Europe/Berlin" to "德国 · 柏林",
-    "Asia/Singapore" to "新加坡",
-    "Asia/Seoul" to "韩国 · 首尔",
-    "Asia/Tokyo" to "日本 · 东京",
-    "Asia/Hong_Kong" to "中国香港",
-    "Asia/Taipei" to "中国台北",
-    "Asia/Shanghai" to "中国上海",
-    "Asia/Ho_Chi_Minh" to "越南 · 胡志明市",
-    "UTC" to "UTC",
-)
-
-private val COMMON_TIMEZONES_EN = listOf(
+private val COMMON_TIMEZONES = listOf(
     "" to "Follow System Timezone (Default)",
     "America/Los_Angeles" to "US West · Los Angeles",
     "America/New_York" to "US East · New York",
@@ -88,22 +72,6 @@ private val COMMON_TIMEZONES_EN = listOf(
     "Asia/Taipei" to "Taipei",
     "Asia/Shanghai" to "Shanghai",
     "Asia/Ho_Chi_Minh" to "Vietnam · Ho Chi Minh",
-    "UTC" to "UTC",
-)
-
-private val COMMON_TIMEZONES_KO = listOf(
-    "" to "시스템 시간대 따르기(기본값)",
-    "America/Los_Angeles" to "미국 서부 · 로스앤젤레스",
-    "America/New_York" to "미국 동부 · 뉴욕",
-    "Europe/London" to "영국 · 런던",
-    "Europe/Berlin" to "독일 · 베를린",
-    "Asia/Singapore" to "싱가포르",
-    "Asia/Seoul" to "대한민국 · 서울",
-    "Asia/Tokyo" to "일본 · 도쿄",
-    "Asia/Hong_Kong" to "홍콩",
-    "Asia/Taipei" to "타이베이",
-    "Asia/Shanghai" to "중국 · 상하이",
-    "Asia/Ho_Chi_Minh" to "베트남 · 호찌민",
     "UTC" to "UTC",
 )
 
@@ -123,11 +91,7 @@ fun AccountEditorSheet(
     var cookieText by remember(editing) { mutableStateOf("") }
     var tzExpanded by remember { mutableStateOf(false) }
 
-    val tzList = when (locale) {
-        UiLocale.CHINESE -> COMMON_TIMEZONES_ZH
-        UiLocale.ENGLISH -> COMMON_TIMEZONES_EN
-        UiLocale.KOREAN -> COMMON_TIMEZONES_KO
-    }
+    val tzList = COMMON_TIMEZONES
     val selectedTzLabel = tzList.firstOrNull { it.first == timezone }?.second
         ?: timezone.ifBlank { tzList.first().second }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -148,9 +112,9 @@ fun AccountEditorSheet(
         ) {
             Text(
                 text = if (editing == null) {
-                    AppLang.tr(locale, "新增 Muse 账号", "Add Muse Account", "Muse 계정 추가")
+                    "Add Muse Account"
                 } else {
-                    AppLang.tr(locale, "编辑账号信息", "Edit Account", "계정 편집")
+                    "Edit Account"
                 },
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
@@ -158,7 +122,7 @@ fun AccountEditorSheet(
             OutlinedTextField(
                 value = alias,
                 onValueChange = { alias = it },
-                label = { Text(AppLang.tr(locale, "账号别名", "Account Alias", "계정 별칭")) },
+                label = { Text("Account Alias") },
                 placeholder = { Text(defaultAlias) },
                 singleLine = true,
                 shape = RoundedCornerShape(12.dp),
@@ -167,8 +131,8 @@ fun AccountEditorSheet(
             OutlinedTextField(
                 value = note,
                 onValueChange = { note = it },
-                label = { Text(AppLang.tr(locale, "备注（选填）", "Note (optional)", "메모(선택 사항)")) },
-                placeholder = { Text(AppLang.tr(locale, "如：Plus 主力 / 备用号", "e.g. Main / Backup", "예: 주 계정 / 예비 계정")) },
+                label = { Text("Note (optional)") },
+                placeholder = { Text("e.g. Main / Backup") },
                 singleLine = true,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth(),
@@ -181,7 +145,7 @@ fun AccountEditorSheet(
                     value = selectedTzLabel,
                     onValueChange = {},
                     readOnly = true,
-                    label = { Text(AppLang.tr(locale, "锁定时区（选填）", "Lock Timezone (optional)", "시간대 고정(선택 사항)")) },
+                    label = { Text("Lock Timezone (optional)") },
                     trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = tzExpanded) },
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
@@ -206,16 +170,11 @@ fun AccountEditorSheet(
             OutlinedTextField(
                 value = proxyUrl,
                 onValueChange = { proxyUrl = it },
-                label = { Text(AppLang.tr(locale, "单账号代理（选填）", "Account Proxy (optional)", "계정별 프록시(선택 사항)")) },
-                placeholder = { Text(AppLang.tr(locale, "http://127.0.0.1:7890 或 socks5://user:pass@host:port", "http://127.0.0.1:7890 or socks5://user:pass@host:port", "http://127.0.0.1:7890 또는 socks5://user:pass@host:port")) },
+                label = { Text("Account Proxy (optional)") },
+                placeholder = { Text("http://127.0.0.1:7890 or socks5://user:pass@host:port") },
                 supportingText = {
                     Text(
-                        AppLang.tr(
-                            locale,
-                            "支持 HTTP / HTTPS / SOCKS5（含账号密码），切换账号时自动切换代理；留空跟随系统网络。",
-                            "Supports HTTP/HTTPS/SOCKS5 (with auth). Switches automatically when changing accounts; leave blank for system network.",
-                            "HTTP/HTTPS/SOCKS5(인증 포함)를 지원합니다. 계정 전환 시 프록시도 자동으로 전환됩니다. 비워 두면 시스템 네트워크를 사용합니다.",
-                        )
+                        "Supports HTTP/HTTPS/SOCKS5 (with auth). Switches automatically when changing accounts; leave blank for system network."
                     )
                 },
                 singleLine = true,
@@ -227,7 +186,7 @@ fun AccountEditorSheet(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 listOf(
-                    AppLang.tr(locale, "跟随系统", "Direct", "시스템 네트워크") to "",
+                    "Direct" to "",
                     "Clash 7890" to "http://127.0.0.1:7890",
                     "v2ray 10808" to "socks5://127.0.0.1:10808",
                 ).forEach { (lbl, preset) ->
@@ -241,8 +200,8 @@ fun AccountEditorSheet(
             OutlinedTextField(
                 value = cookieText,
                 onValueChange = { cookieText = it },
-                label = { Text(AppLang.tr(locale, "粘贴导入 Cookie（可选）", "Paste Cookies (optional)", "쿠키 붙여넣기(선택 사항)")) },
-                placeholder = { Text(AppLang.tr(locale, "支持 JSON / Netscape cookies.txt / Cookie Header", "JSON / Netscape cookies.txt / Cookie Header", "JSON / Netscape cookies.txt / Cookie Header")) },
+                label = { Text("Paste Cookies (optional)") },
+                placeholder = { Text("JSON / Netscape cookies.txt / Cookie Header") },
                 minLines = 3,
                 maxLines = 5,
                 shape = RoundedCornerShape(12.dp),
@@ -256,7 +215,7 @@ fun AccountEditorSheet(
                     onClick = onDismiss,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f),
-                ) { Text(AppLang.tr(locale, "取消", "Cancel", "취소")) }
+                ) { Text("Cancel") }
                 Button(
                     onClick = {
                         val cleanAlias = alias.trim().ifEmpty { defaultAlias }
@@ -273,9 +232,9 @@ fun AccountEditorSheet(
                 ) {
                     Text(
                         if (editing == null) {
-                            AppLang.tr(locale, "创建并打开", "Create & Open", "만들고 열기")
+                            "Create & Open"
                         } else {
-                            AppLang.tr(locale, "保存修改", "Save Changes", "변경 사항 저장")
+                            "Save Changes"
                         }
                     )
                 }
@@ -320,12 +279,12 @@ fun QuickPromptsSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = AppLang.tr(locale, "快捷指令（点击填入输入框）", "Quick Prompts (tap to insert)", "바로가기 프롬프트(눌러서 입력)"),
+                        text = "Quick Prompts (tap to insert)",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = AppLang.tr(locale, "通过 .musebackup / WebDAV 与桌面端同步互通", "Synced with Desktop via .musebackup / WebDAV", ".musebackup / WebDAV를 통해 데스크톱과 동기화됩니다"),
+                        text = "Synced with Desktop via .musebackup / WebDAV",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -336,7 +295,7 @@ fun QuickPromptsSheet(
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(if (adding) AppLang.tr(locale, "收起", "Close", "접기") else AppLang.tr(locale, "新增", "New", "추가"))
+                    Text(if (adding) "Close" else "New")
                 }
             }
 
@@ -352,7 +311,7 @@ fun QuickPromptsSheet(
                     OutlinedTextField(
                         value = newLabel,
                         onValueChange = { newLabel = it },
-                        label = { Text(AppLang.tr(locale, "指令名称", "Prompt Name", "프롬프트 이름")) },
+                        label = { Text("Prompt Name") },
                         singleLine = true,
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth(),
@@ -360,7 +319,7 @@ fun QuickPromptsSheet(
                     OutlinedTextField(
                         value = newText,
                         onValueChange = { newText = it },
-                        label = { Text(AppLang.tr(locale, "填入内容", "Prompt Text", "프롬프트 내용")) },
+                        label = { Text("Prompt Text") },
                         minLines = 2,
                         maxLines = 4,
                         shape = RoundedCornerShape(10.dp),
@@ -382,14 +341,14 @@ fun QuickPromptsSheet(
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(AppLang.tr(locale, "保存快捷指令", "Save Prompt", "프롬프트 저장"))
+                        Text("Save Prompt")
                     }
                 }
             }
 
             if (prompts.isEmpty()) {
                 Text(
-                    text = AppLang.tr(locale, "暂无快捷指令，点击右上角「新增」创建常用提示词。", "No quick prompts yet. Tap New to add one.", "바로가기 프롬프트가 없습니다. 상단의 「추가」를 눌러 만드세요."),
+                    text = "No quick prompts yet. Tap New to add one.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 12.dp),
@@ -430,7 +389,7 @@ fun QuickPromptsSheet(
                         ) {
                             Icon(
                                 Icons.Default.Delete,
-                                contentDescription = AppLang.tr(locale, "删除", "Delete", "삭제"),
+                                contentDescription = "Delete",
                                 tint = AtelierDanger,
                                 modifier = Modifier.size(16.dp),
                             )
@@ -467,13 +426,13 @@ fun UpdateAvailableDialog(
         },
         title = {
             Text(
-                text = AppLang.tr(locale, "发现新版本 ${info.tagName}", "Update Available: ${info.tagName}", "새 버전 사용 가능: ${info.tagName}"),
+                text = "Update Available: ${info.tagName}",
                 fontWeight = FontWeight.Bold,
             )
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val notes = info.notesFor(locale != UiLocale.CHINESE)
+                val notes = info.notes()
                 if (notes.isNotBlank()) {
                     Column(
                         modifier = Modifier
@@ -492,12 +451,7 @@ fun UpdateAvailableDialog(
                     HorizontalDivider(thickness = 0.5.dp)
                     val pct = (downloadProgress * 100f).toInt().coerceIn(0, 100)
                     Text(
-                        text = AppLang.tr(
-                            locale,
-                            "正在下载并校验 SHA-256（$pct%）…",
-                            "Downloading & verifying SHA-256 ($pct%)…",
-                            "다운로드 및 SHA-256 검증 중($pct%)…",
-                        ),
+                        text = "Downloading & verifying SHA-256 ($pct%)…",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -518,9 +472,9 @@ fun UpdateAvailableDialog(
             ) {
                 Text(
                     if (info.apkDownloadUrl != null) {
-                        AppLang.tr(locale, "立即更新", "Update Now", "지금 업데이트")
+                        "Update Now"
                     } else {
-                        AppLang.tr(locale, "前往下载", "Open Release", "릴리스 페이지 열기")
+                        "Open Release"
                     }
                 )
             }
@@ -530,7 +484,7 @@ fun UpdateAvailableDialog(
                 enabled = !isDownloading,
                 onClick = onDismiss,
             ) {
-                Text(AppLang.tr(locale, "稍后", "Later", "나중에"))
+                Text("Later")
             }
         },
     )
@@ -561,7 +515,7 @@ fun PassphraseDialog(
                 OutlinedTextField(
                     value = pass,
                     onValueChange = { pass = it },
-                    label = { Text(AppLang.tr(locale, "备份加密口令（至少 4 位）", "Backup Passphrase (min 4 chars)", "백업 암호(최소 4자)")) },
+                    label = { Text("Backup Passphrase (min 4 chars)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
@@ -579,7 +533,7 @@ fun PassphraseDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(AppLang.tr(locale, "取消", "Cancel", "취소")) }
+            TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
 }

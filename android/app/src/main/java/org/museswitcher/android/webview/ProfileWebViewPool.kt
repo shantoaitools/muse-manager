@@ -5,6 +5,7 @@ import android.app.Dialog
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Handler
@@ -16,7 +17,9 @@ import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
@@ -33,6 +36,7 @@ import org.museswitcher.android.data.AccountRecord
 import org.museswitcher.android.data.AppSettings
 import org.museswitcher.android.data.CookieParser
 import org.museswitcher.android.data.CookieSpec
+import java.io.File
 import org.museswitcher.android.data.MuseJson
 import org.museswitcher.android.data.QuotaInfo
 import org.museswitcher.android.net.AccountProxyManager
@@ -57,11 +61,271 @@ class ProfileWebViewPool(
     private val onAutoApproved: (accountId: String, label: String) -> Unit,
     private val onPageProgress: (accountId: String, progress: Int) -> Unit,
     private val onToast: (String) -> Unit,
+    /** True while a Transfer or Skills attach is driving the active chat. */
+    private val isTransferOrSkillsBusy: () -> Boolean = { false },
+    /** False while the app is backgrounded; the watchdog stays idle then. */
+    private val isAppForeground: () -> Boolean = { true },
 ) {
     companion object {
         const val MUSE_HOME_URL = "https://muse.ai/"
         private const val DESKTOP_CHROME_UA =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+
+        // Bounded backoff for main-frame network failures: at most three
+        // automatic retries per failure episode, then the error page stays
+        // put until the user switches back or taps reload (no reload loop).
+        private val NETWORK_RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L)
+        private val RETRYABLE_NETWORK_ERRORS = setOf(
+            WebViewClient.ERROR_HOST_LOOKUP,
+            WebViewClient.ERROR_CONNECT,
+            WebViewClient.ERROR_IO,
+            WebViewClient.ERROR_TIMEOUT,
+            WebViewClient.ERROR_TOO_MANY_REQUESTS,
+            WebViewClient.ERROR_UNKNOWN,
+        )
+    }
+
+    /**
+     * Per-account page state that must survive LRU eviction of the WebView
+     * itself: where the account was (so a recreated view reopens the same
+     * chat instead of the home page) and whether its last main-frame load
+     * failed (so a stale error page is retried on switch-back instead of
+     * being shown forever).
+     */
+    private class PageRecoveryState {
+        var lastMuseUrl: String? = null
+        var failedUrl: String? = null
+        var errorInCurrentLoad: Boolean = false
+        var retryAttempt: Int = 0
+        var pendingRetry: Runnable? = null
+        var errorToastShown: Boolean = false
+
+        // Exact error-boundary page ("Something went wrong") episode state:
+        // bounded reload attempts, watchdog grace clock, exhausted cooldown.
+        var errorBoundaryAttempt: Int = 0
+        var errorBoundaryFirstSeenMs: Long? = null
+        var errorBoundaryExhaustedUntilMs: Long = 0L
+        var errorBoundaryToastShown: Boolean = false
+        var pendingErrorBoundaryRecheck: Runnable? = null
+    }
+
+    private val pageRecoveryByAccount = HashMap<String, PageRecoveryState>()
+
+    private fun recoveryState(accountId: String): PageRecoveryState =
+        pageRecoveryByAccount.getOrPut(accountId) { PageRecoveryState() }
+
+    private fun rememberMuseUrl(accountId: String, url: String?) {
+        // Only muse.ai pages are restorable; an external or auth-provider
+        // URL must not replace the account's last chat location.
+        if (isMuseOrigin(url)) {
+            recoveryState(accountId).lastMuseUrl = url
+        }
+    }
+
+    private fun cancelPendingRetry(state: PageRecoveryState) {
+        state.pendingRetry?.let { mainHandler.removeCallbacks(it) }
+        state.pendingRetry = null
+    }
+
+    private fun performRetryLoad(accountId: String, wv: WebView) {
+        val state = recoveryState(accountId)
+        state.errorInCurrentLoad = false
+        // Load the failed URL explicitly: reload() on a WebView error page
+        // can just re-show the error instead of retrying the navigation.
+        val targetUrl = state.failedUrl?.takeIf { it.startsWith("https://") }
+            ?: state.lastMuseUrl
+        if (targetUrl != null) {
+            wv.loadUrl(targetUrl)
+        } else {
+            wv.reload()
+        }
+    }
+
+    private fun scheduleNetworkRetry(accountId: String, wv: WebView) {
+        val state = recoveryState(accountId)
+        // Duplicate error callbacks for one load must not burn the budget.
+        if (state.pendingRetry != null) return
+        if (state.retryAttempt >= NETWORK_RETRY_DELAYS_MS.size) {
+            if (accountId == activeAccountId && !state.errorToastShown) {
+                state.errorToastShown = true
+                onToast("Network error. Check your connection, then tap reload to try again.")
+            }
+            return
+        }
+        val delayMs = NETWORK_RETRY_DELAYS_MS[state.retryAttempt]
+        state.retryAttempt += 1
+        val retry = Runnable {
+            state.pendingRetry = null
+            if (warmViews[accountId] !== wv) return@Runnable
+            // A background account stays on its error page until switch-back
+            // (mountAndShowAccountView retries it then); do not reload a
+            // paused page the user is not looking at.
+            if (accountId != activeAccountId) return@Runnable
+            performRetryLoad(accountId, wv)
+        }
+        state.pendingRetry = retry
+        mainHandler.postDelayed(retry, delayMs)
+    }
+
+    /** Switch-back recovery: retry a stale error page now, with a fresh budget. */
+    private fun retryFailedPageNow(accountId: String, wv: WebView) {
+        val state = recoveryState(accountId)
+        if (state.failedUrl == null) return
+        cancelPendingRetry(state)
+        state.retryAttempt = 0
+        state.errorToastShown = false
+        performRetryLoad(accountId, wv)
+    }
+
+    private fun cancelErrorBoundaryRecheck(state: PageRecoveryState) {
+        state.pendingErrorBoundaryRecheck?.let { mainHandler.removeCallbacks(it) }
+        state.pendingErrorBoundaryRecheck = null
+    }
+
+    /** Another flow is driving this account's page; never reload under it. */
+    private fun isBusyForErrorRecovery(accountId: String): Boolean {
+        if (accountId in networkPinnedAccountIds) return true
+        if (transferCapture?.accountId == accountId) return true
+        if (accountId == activeAccountId && isTransferOrSkillsBusy()) return true
+        val botState = getLatestAccount(accountId)?.botState
+        return botState == "working" || botState == "needs_auth"
+    }
+
+    private var errorWatchdogScheduled = false
+
+    private val errorWatchdogRunnable = Runnable {
+        errorWatchdogScheduled = false
+        val accountId = activeAccountId ?: return@Runnable
+        val wv = warmViews[accountId] ?: return@Runnable
+        if (isAppForeground()) {
+            probeErrorBoundary(accountId, wv, ErrorPageRecovery.Trigger.WATCHDOG)
+        }
+        scheduleErrorWatchdog()
+    }
+
+    private fun scheduleErrorWatchdog() {
+        if (errorWatchdogScheduled) return
+        errorWatchdogScheduled = true
+        mainHandler.postDelayed(errorWatchdogRunnable, ErrorPageRecovery.WATCHDOG_INTERVAL_MS)
+    }
+
+    /**
+     * App returned to the foreground: recover the exact error-boundary page
+     * on the shown account immediately, however long the app was away, and
+     * restart the foreground watchdog.
+     */
+    fun onAppForeground() {
+        scheduleErrorWatchdog()
+        val accountId = activeAccountId ?: return
+        val wv = warmViews[accountId] ?: return
+        mainHandler.postDelayed(
+            { probeErrorBoundary(accountId, wv, ErrorPageRecovery.Trigger.SWITCH_BACK) },
+            ErrorPageRecovery.SETTLE_MS,
+        )
+    }
+
+    private fun probeErrorBoundaryDelayed(
+        accountId: String,
+        wv: WebView,
+        trigger: ErrorPageRecovery.Trigger,
+    ) {
+        mainHandler.postDelayed(
+            { probeErrorBoundary(accountId, wv, trigger) },
+            ErrorPageRecovery.SETTLE_MS,
+        )
+    }
+
+    /**
+     * Probe the shown account for the exact error-boundary page and act on
+     * the pure decision in [ErrorPageRecovery]: switch-back/retry reloads
+     * immediately, the watchdog/page-loaded paths require the grace period,
+     * protected/busy pages are never reloaded, and a healthy page clears
+     * the episode (attempts, grace clock, cooldown, stale toast flag).
+     */
+    private fun probeErrorBoundary(
+        accountId: String,
+        wv: WebView,
+        trigger: ErrorPageRecovery.Trigger,
+    ) {
+        if (accountId != activeAccountId || warmViews[accountId] !== wv) return
+        if (!isMuseOrigin(wv.url)) return
+        wv.evaluateJavascript(ErrorPageRecovery.PROBE_JS) { raw ->
+            if (accountId != activeAccountId || warmViews[accountId] !== wv) return@evaluateJavascript
+            val probe = ErrorPageRecovery.parseProbe(raw) ?: return@evaluateJavascript
+            val state = recoveryState(accountId)
+            if (probe.isHealthy) {
+                state.errorBoundaryAttempt = 0
+                state.errorBoundaryFirstSeenMs = null
+                state.errorBoundaryExhaustedUntilMs = 0L
+                state.errorBoundaryToastShown = false
+                cancelErrorBoundaryRecheck(state)
+                return@evaluateJavascript
+            }
+            val now = System.currentTimeMillis()
+            val decision = ErrorPageRecovery.decide(
+                probe = probe,
+                isActive = true,
+                busy = isBusyForErrorRecovery(accountId),
+                firstSeenMs = state.errorBoundaryFirstSeenMs,
+                exhaustedUntilMs = state.errorBoundaryExhaustedUntilMs,
+                nowMs = now,
+                trigger = trigger,
+            )
+            when (decision) {
+                ErrorPageRecovery.Decision.WAIT -> {
+                    if (state.errorBoundaryFirstSeenMs == null) {
+                        state.errorBoundaryFirstSeenMs = now
+                    }
+                }
+                ErrorPageRecovery.Decision.IGNORE,
+                ErrorPageRecovery.Decision.PROTECTED,
+                ErrorPageRecovery.Decision.COOLDOWN -> {
+                    // Reset the grace clock so a later episode earns a
+                    // fresh grace period.
+                    state.errorBoundaryFirstSeenMs = null
+                }
+                ErrorPageRecovery.Decision.RELOAD -> {
+                    state.errorBoundaryFirstSeenMs = null
+                    reloadErrorBoundaryPage(accountId, wv)
+                }
+            }
+        }
+    }
+
+    /**
+     * One bounded recovery reload of the remembered chat URL, then a
+     * re-check after the backoff for this attempt. After the attempt budget
+     * is spent, surface a clear error once and cool down; the watchdog may
+     * start a fresh bounded sequence only after the cooldown.
+     */
+    private fun reloadErrorBoundaryPage(accountId: String, wv: WebView) {
+        val state = recoveryState(accountId)
+        if (state.errorBoundaryAttempt >= NETWORK_RETRY_DELAYS_MS.size) {
+            state.errorBoundaryAttempt = 0
+            state.errorBoundaryExhaustedUntilMs =
+                System.currentTimeMillis() + ErrorPageRecovery.EXHAUSTED_COOLDOWN_MS
+            if (accountId == activeAccountId && !state.errorBoundaryToastShown) {
+                state.errorBoundaryToastShown = true
+                onToast(
+                    "This account's page showed \"Something went wrong\" and could not " +
+                        "recover after several tries. Check your connection, then tap reload."
+                )
+            }
+            return
+        }
+        val delayMs = NETWORK_RETRY_DELAYS_MS[state.errorBoundaryAttempt]
+        state.errorBoundaryAttempt += 1
+        val target = state.lastMuseUrl
+            ?: wv.url?.takeIf { isMuseOrigin(it) }
+            ?: MUSE_HOME_URL
+        wv.loadUrl(target)
+        cancelErrorBoundaryRecheck(state)
+        val recheck = Runnable {
+            state.pendingErrorBoundaryRecheck = null
+            probeErrorBoundary(accountId, wv, ErrorPageRecovery.Trigger.RETRY)
+        }
+        state.pendingErrorBoundaryRecheck = recheck
+        mainHandler.postDelayed(recheck, delayMs + ErrorPageRecovery.SETTLE_MS)
     }
 
     val isMultiProfileSupported: Boolean =
@@ -74,7 +338,7 @@ class ProfileWebViewPool(
 
     val systemWebViewVersion: String
         get() = WebViewCompat.getCurrentWebViewPackage(context)?.versionName
-            ?: AppLang.tr(uiLocale(), "未知", "Unknown", "알 수 없음")
+            ?: "Unknown"
 
     // Fallback cookie vault when system WebView < 119 lacks native MULTI_PROFILE
     private val fallbackCookiesByAccount = HashMap<String, List<CookieSpec>>()
@@ -83,6 +347,59 @@ class ProfileWebViewPool(
     private var switchGeneration = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
     private var injectGeneration = 0L
+
+    /**
+     * Armed Transfer download capture: while set, the next eligible download
+     * started in [accountId]'s page (https via the profile's cookies/proxy,
+     * or blob/data via the chunked bridge) is saved into [dir] in app
+     * storage and reported through the callbacks instead of public storage.
+     * The caller disarms it when the Transfer download stage ends.
+     */
+    private class TransferCapture(
+        val accountId: String,
+        val dir: File,
+        val maxBytes: Long,
+        val onCaptured: (File, String) -> Unit,
+        val onFailed: (String) -> Unit,
+    )
+
+    private var transferCapture: TransferCapture? = null
+
+    fun armTransferCapture(
+        accountId: String,
+        dir: File,
+        maxBytes: Long,
+        onCaptured: (File, String) -> Unit,
+        onFailed: (String) -> Unit,
+    ) {
+        transferCapture = TransferCapture(accountId, dir, maxBytes, onCaptured, onFailed)
+    }
+
+    fun disarmTransferCapture() {
+        transferCapture = null
+    }
+
+    /**
+     * Accounts Muse Network is actively dispatching to. Pinned views are
+     * exempt from LRU eviction and from background pausing, and stay
+     * INVISIBLE (laid out, JS timers alive) instead of GONE while they work
+     * in the background. The engine bounds how many accounts it pins by the
+     * warm-view limit, so the pool only exceeds that limit by the active
+     * account plus pinned network members.
+     */
+    private var networkPinnedAccountIds: Set<String> = emptySet()
+
+    fun setNetworkPinnedAccountIds(ids: Set<String>) {
+        networkPinnedAccountIds = ids
+        for (id in ids) {
+            if (id == activeAccountId) continue
+            val wv = warmViews[id] ?: continue
+            wv.visibility = View.INVISIBLE
+            wv.onResume()
+        }
+    }
+
+    fun warmAccountIds(): Set<String> = warmViews.keys.toSet()
 
     private val hostContainer = FrameLayout(context).apply {
         layoutParams = FrameLayout.LayoutParams(
@@ -202,11 +519,39 @@ class ProfileWebViewPool(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 ),
             )
-            wv.loadUrl(MUSE_HOME_URL)
+            // A recreated (previously evicted) view reopens the account's
+            // last muse.ai page, not the home page, so returning to an
+            // idle account lands back in the same chat.
+            val state = recoveryState(account.id)
+            cancelPendingRetry(state)
+            cancelErrorBoundaryRecheck(state)
+            state.failedUrl = null
+            state.errorInCurrentLoad = false
+            state.retryAttempt = 0
+            state.errorToastShown = false
+            state.errorBoundaryAttempt = 0
+            state.errorBoundaryFirstSeenMs = null
+            state.errorBoundaryToastShown = false
+            wv.loadUrl(state.lastMuseUrl ?: MUSE_HOME_URL)
         }
         if (existed && reloadIfExisting) {
-            target.reload()
+            val state = recoveryState(account.id)
+            if (state.failedUrl != null) {
+                retryFailedPageNow(account.id, target)
+            } else {
+                target.reload()
+            }
+        } else if (existed) {
+            // Healthy warm pages (and any draft in them) are left untouched;
+            // only a page stuck on a network error is retried on switch-back,
+            // and the exact error-boundary page is recovered on switch-back
+            // regardless of how long the account was away.
+            retryFailedPageNow(account.id, target)
+            probeErrorBoundaryDelayed(
+                account.id, target, ErrorPageRecovery.Trigger.SWITCH_BACK,
+            )
         }
+        scheduleErrorWatchdog()
 
         for ((id, wv) in warmViews) {
             if (id == account.id) {
@@ -216,8 +561,11 @@ class ProfileWebViewPool(
                 val bgAcc = getLatestAccount(id)
                 // Keep JS timers and layout metrics alive for background accounts actively generating
                 // so completion/approval notifications fire; pause immediately once idle.
-                if (bgAcc?.botState == "working") {
+                // Muse Network pinned accounts stay alive the same way while
+                // their dispatched task runs, even between generations.
+                if (bgAcc?.botState == "working" || id in networkPinnedAccountIds) {
                     wv.visibility = View.INVISIBLE
+                    wv.onResume()
                 } else {
                     wv.visibility = View.GONE
                     wv.onPause()
@@ -230,6 +578,8 @@ class ProfileWebViewPool(
 
     fun pauseIfBackgroundIdle(accountId: String) {
         if (accountId == activeAccountId) return
+        // A Muse Network member mid-task must not be paused between polls.
+        if (accountId in networkPinnedAccountIds) return
         val wv = warmViews[accountId] ?: return
         wv.visibility = View.GONE
         wv.onPause()
@@ -314,6 +664,127 @@ class ProfileWebViewPool(
         mainHandler.postDelayed({ attempt(10) }, if (warmViews.containsKey(account.id)) 120L else 850L)
     }
 
+    /**
+     * Evaluates [js] in [accountId]'s warm WebView (strictly origin-locked
+     * to HTTPS muse.ai) and reports the decoded string result, or null when
+     * the view is missing, off-origin, or the script returned nothing.
+     * Scripts used with this helper return a JSON string.
+     */
+    fun evaluateJsForAccount(accountId: String, js: String, onResult: (String?) -> Unit) {
+        val wv = warmViews[accountId]
+        if (wv == null || !isMuseOrigin(wv.url)) {
+            onResult(null)
+            return
+        }
+        wv.evaluateJavascript(js) { raw ->
+            if (raw.isNullOrBlank() || raw == "null") {
+                onResult(null)
+            } else {
+                onResult(decodeJsStringResult(raw))
+            }
+        }
+    }
+
+    fun isAccountActive(accountId: String): Boolean = activeAccountId == accountId
+
+    fun hasWarmView(accountId: String): Boolean = warmViews.containsKey(accountId)
+
+    fun accountPageUrl(accountId: String): String? = warmViews[accountId]?.url
+
+    /**
+     * Opens a fresh chat in [account] by navigating its page to the Muse
+     * home URL (the new-chat composer), mirroring desktop Transfer. Returns
+     * false while the account's WebView has not been created yet (proxy /
+     * profile switch still in flight); callers poll and retry.
+     */
+    fun openNewChat(account: AccountRecord): Boolean {
+        if (activeAccountId != account.id) {
+            showAccount(account)
+        }
+        val wv = warmViews[account.id] ?: return false
+        val state = recoveryState(account.id)
+        cancelPendingRetry(state)
+        state.failedUrl = null
+        state.lastMuseUrl = MUSE_HOME_URL
+        wv.loadUrl(MUSE_HOME_URL)
+        return true
+    }
+
+    /**
+     * Makes sure [account] has a warm WebView without switching the active
+     * account, for Muse Network background dispatch. The view stays
+     * INVISIBLE but resumed, so JS evaluation, composer injection, and
+     * generation polling keep working while another account is on screen.
+     * Returns false when background accounts cannot exist: without native
+     * multi-profile support only the active account has a page (cookie
+     * snapshot isolation), so callers must dispatch in the foreground.
+     * Note the process-wide proxy override still reflects the active
+     * account; the engine only background-dispatches accounts whose proxy
+     * matches the active account's.
+     */
+    fun ensureBackgroundAccount(account: AccountRecord): Boolean {
+        if (account.id == activeAccountId) {
+            return warmViews.containsKey(account.id)
+        }
+        if (!isMultiProfileSupported) return false
+        val existing = warmViews[account.id]
+        if (existing != null) {
+            existing.visibility = View.INVISIBLE
+            existing.onResume()
+            // A page stuck on a network error is retried, like switch-back.
+            retryFailedPageNow(account.id, existing)
+            return true
+        }
+        val wv = createWebViewForAccount(account)
+        warmViews[account.id] = wv
+        hostContainer.addView(
+            wv,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        wv.visibility = View.INVISIBLE
+        wv.onResume()
+        val state = recoveryState(account.id)
+        cancelPendingRetry(state)
+        state.failedUrl = null
+        state.errorInCurrentLoad = false
+        state.retryAttempt = 0
+        state.errorToastShown = false
+        wv.loadUrl(state.lastMuseUrl ?: MUSE_HOME_URL)
+        evictExcessWarmViews()
+        pushAutoApproveFlags(wv)
+        return true
+    }
+
+    /**
+     * Navigates [account]'s page to its dedicated Muse Network chat:
+     * [chatUrl] when a previous dispatch recorded one (and it is still a
+     * muse.ai URL), otherwise a fresh chat at the Muse home URL. Works for
+     * the active account and for warm background accounts; returns false
+     * when the account has no page and cannot get one in the background.
+     * Navigating an already-open dedicated chat to itself is a no-op so a
+     * member's accumulated project context is never reloaded away.
+     */
+    fun openNetworkChat(account: AccountRecord, chatUrl: String?): Boolean {
+        if (account.id != activeAccountId && !ensureBackgroundAccount(account)) {
+            return false
+        }
+        val wv = warmViews[account.id] ?: return false
+        val target = chatUrl?.takeIf { isMuseOrigin(it) } ?: MUSE_HOME_URL
+        val current = wv.url.orEmpty()
+        val samePage = current.removeSuffix("/") == target.removeSuffix("/")
+        if (!samePage) {
+            val state = recoveryState(account.id)
+            cancelPendingRetry(state)
+            state.failedUrl = null
+            state.lastMuseUrl = target
+            wv.loadUrl(target)
+        }
+        return true
+    }
+
     private fun decodeJsStringResult(raw: String?): String {
         if (raw.isNullOrBlank() || raw == "null") return ""
         return try {
@@ -324,11 +795,35 @@ class ProfileWebViewPool(
     }
 
     fun reloadActive() {
-        activeWebView()?.reload()
+        val accountId = activeAccountId ?: return
+        val wv = activeWebView() ?: return
+        // A manual reload earns a fresh recovery budget and clears any
+        // exhausted cooldown/toast from the previous episode.
+        recoveryState(accountId).apply {
+            errorBoundaryAttempt = 0
+            errorBoundaryFirstSeenMs = null
+            errorBoundaryExhaustedUntilMs = 0L
+            errorBoundaryToastShown = false
+            cancelErrorBoundaryRecheck(this)
+        }
+        if (recoveryState(accountId).failedUrl != null) {
+            retryFailedPageNow(accountId, wv)
+        } else {
+            wv.reload()
+        }
     }
 
     fun goHomeActive() {
-        activeWebView()?.loadUrl(MUSE_HOME_URL)
+        val accountId = activeAccountId ?: return
+        val wv = activeWebView() ?: return
+        // Record home immediately so an eviction before the navigation
+        // finishes does not resurrect the previous chat on return, and drop
+        // any pending error retry aimed at the page being left.
+        val state = recoveryState(accountId)
+        cancelPendingRetry(state)
+        state.failedUrl = null
+        state.lastMuseUrl = MUSE_HOME_URL
+        wv.loadUrl(MUSE_HOME_URL)
     }
 
     fun canActiveGoBack(): Boolean = activeWebView()?.canGoBack() == true
@@ -388,9 +883,12 @@ class ProfileWebViewPool(
     }
 
     fun clearAccountSession(account: AccountRecord) {
+        // A cleared session must restart at home, not restore the old chat:
+        // cancel any pending retry now, forget the page state on destroy.
+        pageRecoveryByAccount[account.id]?.let { cancelPendingRetry(it) }
         if (!isMultiProfileSupported) {
             fallbackCookiesByAccount.remove(account.id)
-            destroyWebView(account.id)
+            destroyWebView(account.id, forgetPageState = true)
             if (activeAccountId == account.id) {
                 val cm = CookieManager.getInstance()
                 WebStorage.getInstance().deleteAllData()
@@ -408,7 +906,7 @@ class ProfileWebViewPool(
         val cm = profile.cookieManager
         cm.removeAllCookies {
             cm.flush()
-            destroyWebView(account.id)
+            destroyWebView(account.id, forgetPageState = true)
             if (activeAccountId == account.id) {
                 mountAndShowAccountView(account)
             }
@@ -416,7 +914,7 @@ class ProfileWebViewPool(
     }
 
     fun deleteAccountProfile(account: AccountRecord) {
-        destroyWebView(account.id)
+        destroyWebView(account.id, forgetPageState = true)
         val wasActive = activeAccountId == account.id
         if (wasActive) activeAccountId = null
         fallbackCookiesByAccount.remove(account.id)
@@ -435,6 +933,9 @@ class ProfileWebViewPool(
     }
 
     fun destroyAll() {
+        errorWatchdogScheduled = false
+        transferCapture = null
+        networkPinnedAccountIds = emptySet()
         injectGeneration += 1
         mainHandler.removeCallbacksAndMessages(null)
         downloadHelper.cancelAll()
@@ -448,6 +949,7 @@ class ProfileWebViewPool(
         activePopupDialogs.clear()
         val ids = warmViews.keys.toList()
         for (id in ids) destroyWebView(id)
+        pageRecoveryByAccount.clear()
         activeAccountId = null
     }
 
@@ -527,14 +1029,105 @@ class ProfileWebViewPool(
                 return true
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                val state = recoveryState(account.id)
+                state.errorInCurrentLoad = false
+                // A fresh navigation elsewhere (back, home, a link) supersedes
+                // a pending retry of the previously failed page.
+                if (url != null && url != state.failedUrl) {
+                    cancelPendingRetry(state)
+                }
+                rememberMuseUrl(account.id, url)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                // Catches in-page (SPA) chat navigation, which never fires
+                // onPageStarted, so eviction still restores the open chat.
+                rememberMuseUrl(account.id, url)
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?,
+            ) {
+                super.onReceivedError(view, request, error)
+                val target = view ?: return
+                val req = request ?: return
+                // Subresource failures (images, scripts, API calls) must
+                // never trigger a page reload.
+                if (!req.isForMainFrame) return
+                val state = recoveryState(account.id)
+                state.errorInCurrentLoad = true
+                val failingUrl = req.url?.toString()
+                if (!failingUrl.isNullOrBlank()) {
+                    state.failedUrl = failingUrl
+                    rememberMuseUrl(account.id, failingUrl)
+                }
+                val errorCode = error?.errorCode ?: WebViewClient.ERROR_UNKNOWN
+                if (errorCode in RETRYABLE_NETWORK_ERRORS) {
+                    scheduleNetworkRetry(account.id, target)
+                } else if (account.id == activeAccountId && !state.errorToastShown) {
+                    // Non-retryable main-frame failures (SSL, bad URL, ...)
+                    // are surfaced once instead of retrying into a loop.
+                    state.errorToastShown = true
+                    onToast("Could not load this account's page. Tap reload to try again.")
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?,
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                val target = view ?: return
+                val req = request ?: return
+                if (!req.isForMainFrame) return
+                // Only transient gateway/rate-limit statuses are retried;
+                // other HTTP errors (401/403/404, ...) are left as served.
+                val status = errorResponse?.statusCode ?: return
+                if (status != 429 && status != 502 && status != 503 && status != 504) return
+                val state = recoveryState(account.id)
+                state.errorInCurrentLoad = true
+                val failingUrl = req.url?.toString()
+                if (!failingUrl.isNullOrBlank()) {
+                    state.failedUrl = failingUrl
+                    rememberMuseUrl(account.id, failingUrl)
+                }
+                scheduleNetworkRetry(account.id, target)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 val target = view ?: return
+                val state = recoveryState(account.id)
+                if (!state.errorInCurrentLoad) {
+                    // A successful main-frame load clears any stale error
+                    // state and resets the retry budget for the next episode.
+                    cancelPendingRetry(state)
+                    state.failedUrl = null
+                    state.retryAttempt = 0
+                    state.errorToastShown = false
+                    rememberMuseUrl(account.id, url)
+                }
                 if (url != null && url.startsWith("https://")) {
                     val host = Uri.parse(url).host?.lowercase() ?: ""
                     if (host == "muse.ai" || host.endsWith(".muse.ai")) {
                         val fresh = getLatestAccount(account.id) ?: account
                         injectTimezoneAndBridge(target, fresh)
+                        // A load can "succeed" and still land on the
+                        // error-boundary page; probe after a settle delay
+                        // (grace-gated, so hydration is never raced).
+                        if (account.id == activeAccountId) {
+                            scheduleErrorWatchdog()
+                            probeErrorBoundaryDelayed(
+                                account.id, target,
+                                ErrorPageRecovery.Trigger.PAGE_LOADED,
+                            )
+                        }
                     }
                 }
             }
@@ -730,6 +1323,16 @@ class ProfileWebViewPool(
 
         val fresh = getLatestAccount(account.id) ?: account
         val locale = uiLocale()
+        // Transfer capture claims only downloads that could be the export
+        // file: a known file name must end in .zip/.md; an unknown name
+        // (preview download controls often carry none) is still captured.
+        val knownName = MediaDownloadHelper.parseFilenameFromContentDisposition(contentDisposition)
+        val capture = transferCapture?.takeIf { cap ->
+            cap.accountId == account.id &&
+                (knownName == null ||
+                    knownName.endsWith(".zip", ignoreCase = true) ||
+                    knownName.endsWith(".md", ignoreCase = true))
+        }
         when {
             url.startsWith("https://") -> {
                 val cm = cookieManagerFor(fresh)
@@ -742,24 +1345,36 @@ class ProfileWebViewPool(
                     declaredMime = mimetype,
                     locale = locale,
                     onToast = onToast,
+                    captureDir = capture?.dir,
+                    maxBytes = capture?.maxBytes ?: Long.MAX_VALUE,
+                    onCaptured = capture?.onCaptured,
+                    onCaptureFailed = capture?.onFailed,
                 )
             }
             url.startsWith("blob:") || url.startsWith("data:") -> {
                 val pageUri = runCatching { Uri.parse(wv.url ?: "") }.getOrNull()
                 val pageHost = pageUri?.host?.lowercase() ?: ""
                 if (pageUri?.scheme != "https" || (pageHost != "muse.ai" && !pageHost.endsWith(".muse.ai"))) {
-                    onToast(
-                        AppLang.tr(
-                            locale,
-                            "仅支持在 muse.ai 页面内保存媒体文件",
-                            "Blob downloads are only supported on muse.ai pages",
-                            "muse.ai 페이지에서만 미디어 저장이 지원됩니다",
+                    if (capture != null) {
+                        capture.onFailed("Blob downloads are only supported on muse.ai pages")
+                    } else {
+                        onToast(
+                            "Blob downloads are only supported on muse.ai pages"
                         )
-                    )
+                    }
                     return
                 }
                 val suggestedName = MediaDownloadHelper.parseFilenameFromContentDisposition(contentDisposition)
-                val transferId = downloadHelper.registerBlobTransfer(suggestedName, mimetype, locale, onToast)
+                val transferId = downloadHelper.registerBlobTransfer(
+                    suggestedName,
+                    mimetype,
+                    locale,
+                    onToast,
+                    captureDir = capture?.dir,
+                    maxBytes = capture?.maxBytes ?: Long.MAX_VALUE,
+                    onCaptured = capture?.onCaptured,
+                    onCaptureFailed = capture?.onFailed,
+                )
                 val argsJson = listOf(
                     JsonPrimitive(transferId).toString(),
                     JsonPrimitive(url).toString(),
@@ -780,14 +1395,13 @@ class ProfileWebViewPool(
                 wv.evaluateJavascript(js, null)
             }
             else -> {
-                onToast(
-                    AppLang.tr(
-                        locale,
-                        "不支持下载该链接类型",
-                        "Unsupported download link scheme",
-                        "지원되지 않는 다운로드 링크 형식입니다",
+                if (capture != null) {
+                    capture.onFailed("Unsupported download link scheme")
+                } else {
+                    onToast(
+                        "Unsupported download link scheme"
                     )
-                )
+                }
             }
         }
     }
@@ -795,13 +1409,36 @@ class ProfileWebViewPool(
     private fun evictExcessWarmViews() {
         val limit = currentSettings.maxWarmWebViews.coerceIn(1, 8)
         while (warmViews.size > limit) {
-            val victimId = warmViews.keys.firstOrNull { it != activeAccountId } ?: break
+            // Never evict the active account or a Muse Network member with
+            // a task in flight; if everything warm is protected the pool
+            // temporarily exceeds the limit (bounded by network concurrency).
+            val victimId = warmViews.keys.firstOrNull {
+                it != activeAccountId && it !in networkPinnedAccountIds
+            } ?: break
             destroyWebView(victimId)
         }
     }
 
-    private fun destroyWebView(accountId: String) {
-        val wv = warmViews.remove(accountId) ?: return
+    private fun destroyWebView(accountId: String, forgetPageState: Boolean = false) {
+        val wv = warmViews.remove(accountId)
+        if (forgetPageState) {
+            pageRecoveryByAccount.remove(accountId)?.let {
+                cancelPendingRetry(it)
+                cancelErrorBoundaryRecheck(it)
+            }
+        } else if (wv != null) {
+            // Eviction must not lose the account's place: remember the
+            // current muse.ai page (the open chat) for the recreated view,
+            // and drop any retry aimed at the view being destroyed. A
+            // recorded failedUrl survives, so switch-back still recovers.
+            rememberMuseUrl(accountId, wv.url)
+            pageRecoveryByAccount[accountId]?.let {
+                cancelPendingRetry(it)
+                cancelErrorBoundaryRecheck(it)
+                it.errorBoundaryFirstSeenMs = null
+            }
+        }
+        if (wv == null) return
         try {
             wv.onPause()
             wv.stopLoading()

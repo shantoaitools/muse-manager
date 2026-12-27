@@ -1,13 +1,12 @@
-# Muse Switcher
+# Muse Manager
 
-> Ultra-light native macOS 14+ (~3 MB) & Windows 10/11 (~3.8 MB) desktop client for Meta Muse (muse.ai) with OS-level multi-account container isolation, instant switching, quota tracking & cross-account handoff, multi-account group chat orchestration, SKILL.md & plugins, and encrypted WebDAV sync. Zero Electron, open-source (MIT).
+> Ultra-light native macOS 14+ (~3 MB) & Windows 10/11 (~3.8 MB) desktop client for Meta Muse (muse.ai) with OS-level multi-account container isolation, instant switching, quota tracking & cross-account handoff, full chat Transfer between accounts, SKILL.md attach & plugins, multi-account group chat and Muse Network project teams, idle-account auto-restore, and encrypted WebDAV sync. Zero Electron, open-source (MIT).
 
-- Homepage (English): https://museswitcher.org/
-- Homepage (中文): https://museswitcher.org/zh.html
-- GitHub Repository: https://github.com/lucaisgrowing/muse-switcher
-- Latest Release: https://github.com/lucaisgrowing/muse-switcher/releases/latest
+- Homepage: https://shantoaitoolsforsmartwork.github.io/muse-manager/
+- GitHub Repository: https://github.com/shantoaitoolsforsmartwork/muse-manager
+- Latest Release: https://github.com/shantoaitoolsforsmartwork/muse-manager/releases/latest
 - License: MIT
-- Platforms: macOS 14.0+ (Apple Silicon), Windows 10/11 (x64)
+- Platforms: macOS 14.0+ (Apple Silicon), Windows 10/11 (x64), Android, mobile PWA companion
 - Tech Stack: macOS (Swift 6, AppKit, WebKit `WKWebView` / `WKWebsiteDataStore`, CryptoKit) + Windows (Tauri v2, Rust, Edge WebView2) + shared Vite + TypeScript UI
 - Installer Size: ~3.4 MB macOS `.dmg`, ~4 MB Windows `.exe` (no Electron or bundled Chromium)
 
@@ -21,12 +20,16 @@
 6. **SKILL.md & Declarative Plugin Hub**: Import/export standard `SKILL.md` files, scan local skills directories, trigger in-page `/slash` completion, auto-approve safe single-use tool prompts (strictly blocking destructive actions), export conversations to Markdown, and install custom JSON plugins.
 7. **End-to-End Encrypted Backup & WebDAV Sync**: Local `.musebackup` export/import (PBKDF2-SHA256 + AES-256-GCM) and WebDAV cloud sync (Jianguoyun, Nextcloud, AList/OpenList, NAS), plus one-click migration from legacy Chrome extension backups and built-in GitHub Releases auto-updater.
 8. **Mobile Companion (Muse Relay)**: Built-in LAN/Tailscale HTTP server and optional self-hosted Cloudflare Worker E2EE (`AES-256-GCM`) WebSocket relay (`relay-worker/`) allowing iOS/Android users to scan an offline QR code and manage all desktop Muse accounts from a standalone mobile PWA — including real desktop `muse.ai` chat history sync (with images & load-earlier), native iOS-style bottom-sheet account switching, live quotas, cross-account handoffs, tool approvals, group chats, plus a desktop 3-step live relay self-check and paste-to-diagnose deployment troubleshooter.
+9. **Chat Transfer & Skills Attach**: Transfer exports only the current chat in full and imports it into a new chat in another account; Skills attach sends library SKILL.md files into the current chat with a training prompt (content fallback). Both work on desktop, mobile companion, and Android.
+10. **Muse Network Project Teams**: Several accounts work as an organized team — members with responsibilities/roles, a task board with dependencies dispatched in parallel into dedicated project chats, one integrator producing the final result, auto-plan with human review, and pause/resume/cancel/retry/reassign controls.
+11. **Reliable Idle-Account Restore**: Switching back to an idle account health-checks the page, explicitly detects the muse.ai "Something went wrong" error page, and auto-recovers to the last chat with bounded reload retries.
+
 
 ## Frequently Asked Questions
 
-- **How does Muse Switcher isolate multiple Meta Muse accounts?**
+- **How does Muse Manager isolate multiple Meta Muse accounts?**
   Each account is assigned an independent `WKWebsiteDataStore(forIdentifier: UUID)` provided natively by macOS 14+ WebKit, so cookies and site storage never leak across accounts.
-- **Why is Muse Switcher only ~2.7 MB?**
+- **Why is Muse Manager only ~2.7 MB?**
   It is compiled directly as a native macOS Swift 6 + AppKit binary using macOS's system WebKit engine instead of bundling Electron/Chromium.
 - **How do I avoid same-IP rate limits when switching multiple Muse accounts?**
   You can assign an independent HTTP or SOCKS5 proxy per account, or keep the default same-IP warm cap (2 accounts) with background quiet mode enabled.

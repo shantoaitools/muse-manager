@@ -30,17 +30,38 @@ class UpdateAndRoutingTest {
 
     @Test
     fun trustedReleaseUrlEnforcesRepoScopeAndHttps() {
-        assertTrue(WebDavSync.isTrustedUrl("https://github.com/lucaisgrowing/muse-switcher"))
-        assertTrue(WebDavSync.isTrustedUrl("https://github.com/lucaisgrowing/muse-switcher/releases/download/v1.9.2/Muse-Switcher-1.9.2-Android.apk"))
-        assertTrue(WebDavSync.isTrustedReleaseDownloadUrl("https://github.com/lucaisgrowing/muse-switcher/releases/download/v1.9.2/Muse-Switcher-1.9.2-Android.apk"))
+        assertTrue(WebDavSync.isTrustedUrl("https://github.com/shantoaitoolsforsmartwork/muse-manager"))
+        assertTrue(WebDavSync.isTrustedUrl("https://github.com/shantoaitoolsforsmartwork/muse-manager/releases/download/v1.9.2/Muse-Switcher-1.9.2-Android.apk"))
+        assertTrue(WebDavSync.isTrustedReleaseDownloadUrl("https://github.com/shantoaitoolsforsmartwork/muse-manager/releases/download/v1.9.2/Muse-Switcher-1.9.2-Android.apk"))
         assertTrue(WebDavSync.isTrustedReleaseDownloadUrl("https://objects.githubusercontent.com/github-production-release-asset-2e65be/test"))
         assertTrue(WebDavSync.isTrustedReleaseDownloadUrl("https://release-assets.githubusercontent.com/github-production-release-asset/test"))
-        assertFalse(WebDavSync.isTrustedUrl("http://github.com/lucaisgrowing/muse-switcher/releases/latest"))
-        assertFalse(WebDavSync.isTrustedUrl("https://github.com/lucaisgrowing/muse-switcher-evil/releases/download/v1/malware.apk"))
-        assertFalse(WebDavSync.isTrustedReleaseDownloadUrl("https://github.com/lucaisgrowing/muse-switcher-evil/releases/download/v1/malware.apk"))
-        assertFalse(WebDavSync.isTrustedReleaseDownloadUrl("https://github.com/lucaisgrowing/muse-switcher/blob/main/README.md"))
+        assertFalse(WebDavSync.isTrustedUrl("http://github.com/shantoaitoolsforsmartwork/muse-manager/releases/latest"))
+        assertFalse(WebDavSync.isTrustedUrl("https://github.com/shantoaitoolsforsmartwork/muse-manager-evil/releases/download/v1/malware.apk"))
+        assertFalse(WebDavSync.isTrustedReleaseDownloadUrl("https://github.com/shantoaitoolsforsmartwork/muse-manager-evil/releases/download/v1/malware.apk"))
+        assertFalse(WebDavSync.isTrustedReleaseDownloadUrl("https://github.com/shantoaitoolsforsmartwork/muse-manager/blob/main/README.md"))
         assertFalse(WebDavSync.isTrustedUrl("https://github.com/evil/other-repo/releases/download/v1/a.apk"))
-        assertFalse(WebDavSync.isTrustedUrl("https://evil.example.com/Muse-Switcher.apk"))
+        assertFalse(WebDavSync.isTrustedUrl("https://evil.example.com/Muse-Manager.apk"))
+        // Upstream is attribution/sync source only; its releases are no longer trusted for updates.
+        assertFalse(WebDavSync.isTrustedUrl("https://github.com/lucaisgrowing/muse-switcher/releases"))
+        assertFalse(WebDavSync.isTrustedReleaseDownloadUrl("https://github.com/lucaisgrowing/muse-switcher/releases/download/v1.9.9/Muse-Switcher-1.9.9-Android.apk"))
+    }
+
+    @Test
+    fun customRevisionSortsAfterPlainCoreAndAssetRankPrefersManager() {
+        assertTrue(WebDavSync.compareSemver("1.9.9-custom.1", "1.9.9") > 0)
+        assertTrue(WebDavSync.compareSemver("1.9.9", "1.9.9-custom.1") < 0)
+        assertTrue(WebDavSync.compareSemver("v1.9.9-custom.2", "1.9.9-custom.1") > 0)
+        assertTrue(WebDavSync.compareSemver("1.9.9-custom.1", "1.9.9-custom.1") == 0)
+        assertTrue(WebDavSync.compareSemver("1.9.10-custom.1", "1.9.9-custom.9") > 0)
+        assertTrue(WebDavSync.compareSemver("1.10.0", "1.9.9-custom.9") > 0)
+        assertTrue(
+            WebDavSync.updateAssetRank("Muse-Manager-1.9.9-custom.1-Android.apk") <
+                WebDavSync.updateAssetRank("Muse-Switcher-1.9.9-Android.apk")
+        )
+        assertTrue(
+            WebDavSync.updateAssetRank("Muse-Switcher-1.9.9-Android.apk") <
+                WebDavSync.updateAssetRank("other.apk")
+        )
     }
 
     @Test
@@ -75,21 +96,18 @@ class UpdateAndRoutingTest {
     @Test
     fun continueHandoffPromptBoundsLongTranscripts() {
         val huge = "A".repeat(8000)
-        val promptZh = AccountRouting.buildContinueHandoffPrompt(huge, "主力号", locale = UiLocale.CHINESE)
-        assertTrue(promptZh.contains("主力号"))
-        assertTrue(promptZh.length < 4000)
+        val promptLong = AccountRouting.buildContinueHandoffPrompt(huge, "Main Account", locale = UiLocale.ENGLISH)
+        assertTrue(promptLong.contains("Main Account"))
+        assertTrue(promptLong.length < 4000)
 
         val promptEn = AccountRouting.buildContinueHandoffPrompt("Hello world", "Main", locale = UiLocale.ENGLISH)
         assertTrue(promptEn.contains("[Continue Handoff from \"Main\"]"))
         assertTrue(promptEn.contains("Hello world"))
+        assertTrue(promptEn.contains("continue the next step directly"))
 
-        val promptKo = AccountRouting.buildContinueHandoffPrompt("최근 대화", "주 계정", locale = UiLocale.KOREAN)
-        assertTrue(promptKo.contains("[계정 간 대화 이어가기 · 「주 계정」]"))
-        assertTrue(promptKo.contains("최근 대화"))
-        assertTrue(promptKo.contains("바로 다음 단계"))
-        val emptyKo = AccountRouting.buildContinueHandoffPrompt("", "", locale = UiLocale.KOREAN)
-        assertTrue(emptyKo.contains("최근 대화 내용이 없습니다"))
-        assertTrue(emptyKo.contains("Muse"))
+        val empty = AccountRouting.buildContinueHandoffPrompt("", "", locale = UiLocale.ENGLISH)
+        assertTrue(empty.contains("No recent messages captured"))
+        assertTrue(empty.contains("Muse"))
     }
 
     @Test
