@@ -133,8 +133,8 @@ export function renderGroupRichMarkdown(raw: string, dark = false): string {
             <div class="gm-mermaid-head">
               <span class="gm-mermaid-tag">Mermaid · ${escHtml(res.kind)}</span>
               <div class="gm-mermaid-actions">
-                <button class="btn xs ghost" data-mermaid-toggle="1">源码</button>
-                <button class="btn xs ghost" data-mermaid-copy="${escHtml(b64Src)}">复制</button>
+                <button class="btn xs ghost" data-mermaid-toggle="1">Source</button>
+                <button class="btn xs ghost" data-mermaid-copy="${escHtml(b64Src)}">Copy</button>
               </div>
             </div>
             <div class="gm-mermaid-svg">${res.svg}</div>
@@ -146,7 +146,7 @@ export function renderGroupRichMarkdown(raw: string, dark = false): string {
           <div class="gm-code-wrap">
             <div class="gm-code-head">
               <span>mermaid${res.error ? ` · ${escHtml(res.error)}` : ""}</span>
-              <button class="btn xs ghost" data-copy-code="${escHtml(b64Src)}">复制</button>
+              <button class="btn xs ghost" data-copy-code="${escHtml(b64Src)}">Copy</button>
             </div>
             <pre class="gm-code"><code>${escHtml(code)}</code></pre>
           </div>
@@ -158,7 +158,7 @@ export function renderGroupRichMarkdown(raw: string, dark = false): string {
         <div class="gm-code-wrap">
           <div class="gm-code-head">
             <span>${escHtml(lang || "code")}</span>
-            <button class="btn xs ghost" data-copy-code="${escHtml(b64Code)}">复制</button>
+            <button class="btn xs ghost" data-copy-code="${escHtml(b64Code)}">Copy</button>
           </div>
           <pre class="gm-code"><code>${escHtml(code)}</code></pre>
         </div>

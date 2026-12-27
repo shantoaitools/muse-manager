@@ -1,5 +1,5 @@
 /**
- * Muse Switcher E2EE WebSocket Relay (Cloudflare Worker + Durable Objects)
+ * Muse Manager E2EE WebSocket Relay (Cloudflare Worker + Durable Objects)
  *
  * Security model:
  * - Zero plaintext visibility: desktop host and mobile clients encrypt all RPC payloads

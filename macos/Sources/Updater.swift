@@ -2,7 +2,7 @@ import AppKit
 import CryptoKit
 import Foundation
 
-private let GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/lucaisgrowing/muse-switcher/releases/latest"
+private let GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/shantoaitoolsforsmartwork/muse-manager/releases/latest"
 
 func cleanVersionString(_ raw: String) -> String {
   var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -10,18 +10,47 @@ func cleanVersionString(_ raw: String) -> String {
   return s
 }
 
+// Version scheme (see UPDATING.md): "<upstream core>-custom.<n>", e.g. 1.9.9-custom.1.
+// The custom revision is a post-release revision of that core, so it sorts AFTER the
+// plain core (1.9.9 < 1.9.9-custom.1 < 1.9.9-custom.2 < 1.9.10). Plain = revision 0.
+// Mirrored in windows updater.rs, Android WebDavSync.kt and src/shared/version.ts.
+func parseVersionParts(_ raw: String) -> (core: [Int], customRevision: Int) {
+  let cleaned = cleanVersionString(raw)
+  let noBuild = cleaned.split(separator: "+", maxSplits: 1).first.map(String.init) ?? cleaned
+  let halves = noBuild.split(separator: "-", maxSplits: 1).map(String.init)
+  let core = (halves.first ?? "0").split(separator: ".").map { Int($0) ?? 0 }
+  var revision = 0
+  if halves.count > 1 {
+    let suffix = halves[1].lowercased()
+    if suffix.hasPrefix("custom.") {
+      revision = max(0, Int(suffix.dropFirst("custom.".count)) ?? 0)
+    }
+  }
+  return (core, revision)
+}
+
 func compareSemver(_ a: String, _ b: String) -> Int {
-  let pa = cleanVersionString(a).split(separator: "-").first.map(String.init) ?? "0"
-  let pb = cleanVersionString(b).split(separator: "-").first.map(String.init) ?? "0"
-  let ca = pa.split(separator: ".").map { Int($0) ?? 0 }
-  let cb = pb.split(separator: ".").map { Int($0) ?? 0 }
-  let n = max(ca.count, cb.count)
+  let pa = parseVersionParts(a)
+  let pb = parseVersionParts(b)
+  let n = max(pa.core.count, pb.core.count)
   for i in 0..<n {
-    let va = i < ca.count ? ca[i] : 0
-    let vb = i < cb.count ? cb[i] : 0
+    let va = i < pa.core.count ? pa.core[i] : 0
+    let vb = i < pb.core.count ? pb.core[i] : 0
     if va != vb { return va < vb ? -1 : 1 }
   }
+  if pa.customRevision != pb.customRevision {
+    return pa.customRevision < pb.customRevision ? -1 : 1
+  }
   return 0
+}
+
+// Accept both pre-rename (Muse-Switcher-*) and post-rename (Muse-Manager-*) asset
+// names so the app rename (Change #7) cannot break in-app updates; prefer Manager.
+func updateAssetRank(_ name: String) -> Int {
+  let n = name.lowercased()
+  if n.hasPrefix("muse-manager-") { return 0 }
+  if n.hasPrefix("muse-switcher-") { return 1 }
+  return 2
 }
 
 private final class TrustedMacUpdaterRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -43,10 +72,10 @@ private final class TrustedMacUpdaterRedirectDelegate: NSObject, URLSessionTaskD
 private func isTrustedMacUpdaterHop(_ url: URL) -> Bool {
   guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
   if host == "api.github.com" {
-    return url.path.hasPrefix("/repos/lucaisgrowing/muse-switcher/")
+    return url.path.hasPrefix("/repos/shantoaitoolsforsmartwork/muse-manager/")
   }
   if host == "github.com" {
-    return url.path.hasPrefix("/lucaisgrowing/muse-switcher/releases/download/")
+    return url.path.hasPrefix("/shantoaitoolsforsmartwork/muse-manager/releases/download/")
   }
   return host == "objects.githubusercontent.com"
     || host == "release-assets.githubusercontent.com"
@@ -63,7 +92,7 @@ private func makeUpdaterSession(timeout: TimeInterval) -> URLSession {
 
 private func curlFetchData(url: String, headers: [String: String], timeoutSec: Int = 20) throws -> Data {
   guard let parsed = URL(string: url), isTrustedMacUpdaterHop(parsed) else {
-    throw AppError("更新请求地址不在受信任白名单内")
+    throw AppError("Update request address is not on the trusted allowlist")
   }
   let proc = Process()
   proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
@@ -85,7 +114,7 @@ private func curlFetchData(url: String, headers: [String: String], timeoutSec: I
   proc.waitUntilExit()
   guard proc.terminationStatus == 0 else {
     let errTxt = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    throw AppError(errTxt.isEmpty ? "curl 请求失败（退出码 \(proc.terminationStatus)）" : errTxt)
+    throw AppError(errTxt.isEmpty ? "curl request failed (exit code \(proc.terminationStatus))" : errTxt)
   }
   return data
 }
@@ -96,13 +125,13 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
 
   guard let url = URL(string: GITHUB_LATEST_RELEASE_URL) else {
     state.status = "error"
-    state.message = "更新地址无效"
+    state.message = "Invalid update address"
     return state
   }
 
   var req = URLRequest(url: url, timeoutInterval: 15)
   req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-  req.setValue("MuseSwitcher/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+  req.setValue("MuseManager/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
   var releaseData: Data?
   var lastErrMsg: String?
@@ -117,7 +146,7 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
         releaseData = data
         break
       }
-      lastErrMsg = code == 404 ? "仓库暂未发布任何 Release" : "检查更新失败（HTTP \(code)）"
+      lastErrMsg = code == 404 ? "The repository has not published any Release yet" : "Update check failed (HTTP \(code))"
       if code == 404 { break }
     } catch {
       lastErrMsg = error.localizedDescription
@@ -134,7 +163,7 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
           url: GITHUB_LATEST_RELEASE_URL,
           headers: [
             "Accept": "application/vnd.github+json",
-            "User-Agent": "MuseSwitcher/\(currentVersion)",
+            "User-Agent": "MuseManager/\(currentVersion)",
           ],
           timeoutSec: 15
         )
@@ -146,7 +175,7 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
 
   guard let data = releaseData else {
     state.status = "error"
-    state.message = "检查更新网络失败：\(lastErrMsg ?? "未知错误")"
+    state.message = "Update check network failure: \(lastErrMsg ?? "Unknown error")"
     return state
   }
 
@@ -154,14 +183,14 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
     guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let tagName = obj["tag_name"] as? String else {
       state.status = "error"
-      state.message = "无法解析 Release 数据"
+      state.message = "Could not parse Release data"
       return state
     }
 
     let latest = cleanVersionString(tagName)
     let releaseTitle = (obj["name"] as? String) ?? tagName
     let releaseNotes = (obj["body"] as? String) ?? ""
-    let releaseUrl = (obj["html_url"] as? String) ?? "https://github.com/lucaisgrowing/muse-switcher/releases"
+    let releaseUrl = (obj["html_url"] as? String) ?? "https://github.com/shantoaitoolsforsmartwork/muse-manager/releases"
     let publishedAt = obj["published_at"] as? String
 
     var downloadUrl: String? = nil
@@ -170,15 +199,21 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
     var assetSha256: String? = nil
 
     if let assets = obj["assets"] as? [[String: Any]] {
-      // Prefer macOS arm64 .zip for seamless in-place ditto auto-update
-      let zipAsset = assets.first(where: {
+      // Prefer macOS arm64 .zip for seamless in-place ditto auto-update.
+      // Within each tier prefer Muse-Manager-* over Muse-Switcher-* names.
+      func bestAsset(where matches: ([String: Any]) -> Bool) -> [String: Any]? {
+        assets.filter(matches).min(by: {
+          updateAssetRank(($0["name"] as? String) ?? "") < updateAssetRank(($1["name"] as? String) ?? "")
+        })
+      }
+      let zipAsset = bestAsset(where: {
         let n = (($0["name"] as? String) ?? "").lowercased()
         return n.hasSuffix(".zip") && (n.contains("arm64") || n.contains("macos"))
-      }) ?? assets.first(where: {
+      }) ?? bestAsset(where: {
         (($0["name"] as? String) ?? "").lowercased().hasSuffix(".zip")
       })
 
-      let chosen = zipAsset ?? assets.first(where: {
+      let chosen = zipAsset ?? bestAsset(where: {
         (($0["name"] as? String) ?? "").lowercased().hasSuffix(".dmg")
       })
 
@@ -203,11 +238,11 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
     state.assetSha256 = assetSha256
     state.publishedAt = publishedAt
     state.status = hasUpdate ? "available" : "up_to_date"
-    state.message = hasUpdate ? "发现新版本 v\(latest)" : "当前已是最新版本（v\(currentVersion)）"
+    state.message = hasUpdate ? "New version v\(latest) available" : "Already on the latest version (v\(currentVersion))"
     return state
   } catch {
     state.status = "error"
-    state.message = "解析更新信息失败：\(error.localizedDescription)"
+    state.message = "Failed to parse update info: \(error.localizedDescription)"
     return state
   }
 }
@@ -222,12 +257,12 @@ private func downloadViaURLSession(
   let session = makeUpdaterSession(timeout: 45)
   defer { session.invalidateAndCancel() }
   var req = URLRequest(url: url, timeoutInterval: 180)
-  req.setValue("MuseSwitcher/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+  req.setValue("MuseManager/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
   let (bytes, resp) = try await session.bytes(for: req)
   let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
   guard (200..<300).contains(code) else {
-    throw AppError("下载更新包失败（HTTP \(code)）")
+    throw AppError("Failed to download the update package (HTTP \(code))")
   }
 
   let totalBytes = max(expectedSize ?? 0, resp.expectedContentLength)
@@ -251,7 +286,7 @@ private func downloadViaURLSession(
           lastEmitMs = now
           let frac = totalBytes > 0 ? min(0.82, Double(received) / Double(totalBytes) * 0.82) : 0.4
           let mb = String(format: "%.1f MB", Double(received) / 1_048_576.0)
-          onProgress("downloading", frac, "正在下载更新包（\(mb)）…")
+          onProgress("downloading", frac, "Downloading update package (\(mb))…")
         }
       }
     }
@@ -275,7 +310,7 @@ private func downloadViaCurlFallback(
   onProgress: @escaping @Sendable (String, Double, String) -> Void
 ) async throws -> Int64 {
   guard let parsed = URL(string: downloadUrl), isTrustedMacReleaseUrl(parsed) else {
-    throw AppError("更新下载地址不在官方受信任白名单内")
+    throw AppError("Update download address is not on the official trusted allowlist")
   }
   try? FileManager.default.removeItem(at: zipFile)
   let totalBytes = expectedSize ?? 0
@@ -292,7 +327,7 @@ private func downloadViaCurlFallback(
       "--retry-delay", "1",
       "--connect-timeout", "20",
       "--max-time", "240",
-      "-A", "MuseSwitcher/\(currentVersion)",
+      "-A", "MuseManager/\(currentVersion)",
       "-o", zipFile.path,
       "--",
       downloadUrl,
@@ -308,7 +343,7 @@ private func downloadViaCurlFallback(
          let sz = (attrs[.size] as? NSNumber)?.int64Value, sz > 0 {
         let frac = totalBytes > 0 ? min(0.82, Double(sz) / Double(totalBytes) * 0.82) : 0.45
         let mb = String(format: "%.1f MB", Double(sz) / 1_048_576.0)
-        onProgress("downloading", frac, "正在通过兼容通道下载更新包（\(mb)）…")
+        onProgress("downloading", frac, "Downloading update package via the compatibility channel (\(mb))…")
       }
     }
     proc.waitUntilExit()
@@ -316,7 +351,7 @@ private func downloadViaCurlFallback(
     guard proc.terminationStatus == 0 else {
       let errTxt = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       let lastLine = errTxt.split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
-      throw AppError(lastLine.isEmpty ? "兼容通道下载失败（退出码 \(proc.terminationStatus)）" : "兼容通道下载失败：\(lastLine)")
+      throw AppError(lastLine.isEmpty ? "Compatibility-channel download failed (exit code \(proc.terminationStatus))" : "Compatibility-channel download failed: \(lastLine)")
     }
     let attrs = try FileManager.default.attributesOfItem(atPath: zipFile.path)
     return (attrs[.size] as? NSNumber)?.int64Value ?? 0
@@ -334,7 +369,7 @@ private func parseGithubSha256Digest(_ raw: String?) -> String? {
 private func isTrustedMacReleaseUrl(_ url: URL) -> Bool {
   guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
   if host == "github.com" {
-    return url.path.hasPrefix("/lucaisgrowing/muse-switcher/releases/download/")
+    return url.path.hasPrefix("/shantoaitoolsforsmartwork/muse-manager/releases/download/")
   }
   return host == "objects.githubusercontent.com"
     || host == "release-assets.githubusercontent.com"
@@ -342,23 +377,23 @@ private func isTrustedMacReleaseUrl(_ url: URL) -> Bool {
 
 private func fetchExpectedZipSha256(downloadUrl: String, currentVersion: String) async throws -> String {
   guard let shaUrl = URL(string: "\(downloadUrl).sha256"), isTrustedMacReleaseUrl(shaUrl) else {
-    throw AppError("SHA-256 校验文件地址无效")
+    throw AppError("Invalid SHA-256 checksum file address")
   }
   var req = URLRequest(url: shaUrl)
   req.timeoutInterval = 20
-  req.setValue("MuseSwitcher/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+  req.setValue("MuseManager/\(currentVersion)", forHTTPHeaderField: "User-Agent")
   let session = makeUpdaterSession(timeout: 20)
   defer { session.finishTasksAndInvalidate() }
   let (data, resp) = try await session.data(for: req)
   let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
   guard code == 200 else {
-    throw AppError("该版本缺少官方 .sha256 校验文件（HTTP \(code)），为保障安全已中止自动更新，请前往 GitHub 手动核对下载")
+    throw AppError("This version is missing the official .sha256 checksum file (HTTP \(code)). Automatic update aborted for safety; verify and download manually from GitHub.")
   }
   let text = String(data: data, encoding: .utf8) ?? ""
   let first = text.split(whereSeparator: { $0.isWhitespace }).first.map { String($0).lowercased() } ?? ""
   let hexSet = CharacterSet(charactersIn: "0123456789abcdef")
   guard first.count == 64 && first.unicodeScalars.allSatisfy({ hexSet.contains($0) }) else {
-    throw AppError("官方 .sha256 校验文件格式无效，已中止自动更新")
+    throw AppError("Invalid official .sha256 checksum file format; automatic update aborted")
   }
   return first
 }
@@ -371,28 +406,28 @@ func downloadAndPrepareAutoUpdate(
   onProgress: @escaping @Sendable (String, Double, String) -> Void
 ) async throws -> (scriptArgs: [String], targetAppPath: String) {
   guard let url = URL(string: downloadUrl), isTrustedMacReleaseUrl(url) else {
-    throw AppError("更新下载地址非受信任的 GitHub 官方域名，已拦截")
+    throw AppError("Update download address is not a trusted official GitHub domain; blocked")
   }
   guard downloadUrl.lowercased().hasSuffix(".zip") else {
-    throw AppError("当前 Release 仅提供非 ZIP 安装包，请点击「前往 GitHub 下载」手动安装")
+    throw AppError("This Release only provides a non-ZIP installer. Click “Download from GitHub” to install manually.")
   }
 
   let expectedSha256: String
   if let validHint = parseGithubSha256Digest(expectedSha256Hint) {
     expectedSha256 = validHint
   } else {
-    onProgress("downloading", 0.03, "正在获取官方 SHA-256 校验指纹…")
+    onProgress("downloading", 0.03, "Fetching the official SHA-256 checksum…")
     expectedSha256 = try await fetchExpectedZipSha256(downloadUrl: downloadUrl, currentVersion: currentVersion)
   }
 
   let workDir = FileManager.default.temporaryDirectory
-    .appendingPathComponent("muse-switcher-update-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    .appendingPathComponent("muse-manager-update-\(UUID().uuidString.prefix(8))", isDirectory: true)
   try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
   let zipFile = workDir.appendingPathComponent("update.zip")
   let extractDir = workDir.appendingPathComponent("extracted", isDirectory: true)
   try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
 
-  onProgress("downloading", 0.05, "正在连接 GitHub 下载更新包…")
+  onProgress("downloading", 0.05, "Connecting to GitHub to download the update package…")
 
   var downloadedBytes: Int64 = 0
   var lastDownloadErr: Error?
@@ -400,7 +435,7 @@ func downloadAndPrepareAutoUpdate(
   for attempt in 1...2 {
     do {
       if attempt > 1 {
-        onProgress("downloading", 0.08, "网络连接波动，正在第 \(attempt) 次重试下载…")
+        onProgress("downloading", 0.08, "Network connection unstable; retrying download (attempt \(attempt))…")
       }
       let sz = try await downloadViaURLSession(
         url: url,
@@ -413,7 +448,7 @@ func downloadAndPrepareAutoUpdate(
         downloadedBytes = sz
         break
       }
-      lastDownloadErr = AppError("下载文件不完整（仅 \(sz) 字节）")
+      lastDownloadErr = AppError("Downloaded file is incomplete (only \(sz) bytes)")
     } catch {
       lastDownloadErr = error
       try? await Task.sleep(nanoseconds: 700_000_000)
@@ -422,7 +457,7 @@ func downloadAndPrepareAutoUpdate(
 
   // Fallback to macOS /usr/bin/curl (--http1.1 + auto-retry) when URLSession hits proxy/TLS issues
   if downloadedBytes < 100_000 {
-    onProgress("downloading", 0.12, "TLS 直连波动，正在自动切换 HTTP/1.1 兼容通道重试…")
+    onProgress("downloading", 0.12, "Direct TLS connection unstable; switching to the HTTP/1.1 compatibility channel and retrying…")
     do {
       let sz = try await downloadViaCurlFallback(
         downloadUrl: downloadUrl,
@@ -434,25 +469,25 @@ func downloadAndPrepareAutoUpdate(
       if sz >= 100_000 {
         downloadedBytes = sz
       } else {
-        throw AppError("兼容通道下载不完整（仅 \(sz) 字节）")
+        throw AppError("Compatibility-channel download is incomplete (only \(sz) bytes)")
       }
     } catch {
       try? FileManager.default.removeItem(at: workDir)
       let firstMsg = lastDownloadErr?.localizedDescription ?? ""
-      let msg = firstMsg.isEmpty ? error.localizedDescription : "\(firstMsg)（兼容通道：\(error.localizedDescription)）"
+      let msg = firstMsg.isEmpty ? error.localizedDescription : "\(firstMsg) (compatibility channel: \(error.localizedDescription))"
       throw AppError(msg)
     }
   }
 
-  onProgress("installing", 0.84, "正在校验安装包 SHA-256 指纹…")
+  onProgress("installing", 0.84, "Verifying the installer SHA-256 checksum…")
   let zipData = try Data(contentsOf: zipFile, options: .mappedIfSafe)
   let actualSha256 = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
   guard actualSha256 == expectedSha256 else {
     try? FileManager.default.removeItem(at: workDir)
-    throw AppError("安装包 SHA-256 校验失败（期望 \(expectedSha256.prefix(12))…，实际 \(actualSha256.prefix(12))…），文件可能损坏或被篡改")
+    throw AppError("Installer SHA-256 verification failed (expected \(expectedSha256.prefix(12))…, got \(actualSha256.prefix(12))…); the file may be corrupted or tampered with")
   }
 
-  onProgress("installing", 0.86, "SHA-256 校验通过，正在解压更新包…")
+  onProgress("installing", 0.86, "SHA-256 verified; extracting the update package…")
   let ditto = Process()
   ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
   ditto.arguments = ["-xk", zipFile.path, extractDir.path]
@@ -460,19 +495,23 @@ func downloadAndPrepareAutoUpdate(
   ditto.waitUntilExit()
   guard ditto.terminationStatus == 0 else {
     try? FileManager.default.removeItem(at: workDir)
-    throw AppError("解压更新包失败（退出码 \(ditto.terminationStatus)）")
+    throw AppError("Failed to extract the update package (exit code \(ditto.terminationStatus))")
   }
 
   let items = (try? FileManager.default.contentsOfDirectory(at: extractDir, includingPropertiesForKeys: nil)) ?? []
   guard let newApp = items.first(where: { $0.pathExtension == "app" }) else {
     try? FileManager.default.removeItem(at: workDir)
-    throw AppError("更新包内未找到 .app 程序")
+    throw AppError("No .app found inside the update package")
   }
 
-  let binPath = newApp.appendingPathComponent("Contents/MacOS/MuseSwitcher").path
-  guard FileManager.default.isExecutableFile(atPath: binPath) else {
+  // Accept the renamed executable, and the pre-rename one in legacy fallback
+  // packages, so a fallback asset can never fail verification on name alone.
+  let binPaths = ["MuseManager", "MuseSwitcher"].map {
+    newApp.appendingPathComponent("Contents/MacOS/\($0)").path
+  }
+  guard binPaths.contains(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
     try? FileManager.default.removeItem(at: workDir)
-    throw AppError("更新包校验失败：缺少可执行文件")
+    throw AppError("Update package verification failed: executable missing")
   }
 
   let xattrProc = Process()
@@ -485,18 +524,28 @@ func downloadAndPrepareAutoUpdate(
   let currentPath = currentBundle.path
   let currentParent = currentBundle.deletingLastPathComponent().path
   let targetAppPath: String
+  // Rename migration: an install still living in the pre-rename bundle folder
+  // is moved to the Muse Manager bundle name on update, and the helper
+  // removes the old folder after a successful swap (oldAppPath arg).
+  var oldAppPath = ""
   if currentPath.hasSuffix(".app") && !currentPath.hasPrefix("/Volumes/") && FileManager.default.isWritableFile(atPath: currentParent) {
-    targetAppPath = currentPath
+    if currentBundle.lastPathComponent == "Muse Switcher.app" {
+      targetAppPath = currentBundle.deletingLastPathComponent()
+        .appendingPathComponent("Muse Manager.app").path
+      oldAppPath = currentPath
+    } else {
+      targetAppPath = currentPath
+    }
   } else if FileManager.default.isWritableFile(atPath: "/Applications") {
-    targetAppPath = "/Applications/Muse Switcher.app"
+    targetAppPath = "/Applications/Muse Manager.app"
   } else {
     try? FileManager.default.removeItem(at: workDir)
-    throw AppError("当前目录无写入权限，请点击「前往 GitHub 下载」手动覆盖安装")
+    throw AppError("No write permission for the current directory. Click “Download from GitHub” and overwrite manually.")
   }
 
-  onProgress("installing", 0.96, "更新校验完成，即将自动替换并重启…")
+  onProgress("installing", 0.96, "Update verified; replacing and restarting automatically…")
   let pid = "\(ProcessInfo.processInfo.processIdentifier)"
-  return (scriptArgs: [pid, newApp.path, targetAppPath, workDir.path], targetAppPath: targetAppPath)
+  return (scriptArgs: [pid, newApp.path, targetAppPath, workDir.path, oldAppPath], targetAppPath: targetAppPath)
 }
 
 func spawnSwapAndRelaunchHelper(scriptArgs: [String]) throws {
@@ -505,6 +554,7 @@ func spawnSwapAndRelaunchHelper(scriptArgs: [String]) throws {
   NEW_APP="$2"
   TARGET_APP="$3"
   WORK_DIR="$4"
+  OLD_APP="$5"
   echo "[updater] start pid=$PID target=$TARGET_APP"
   for _ in $(seq 1 120); do
     if ! kill -0 "$PID" 2>/dev/null; then break; fi
@@ -517,6 +567,7 @@ func spawnSwapAndRelaunchHelper(scriptArgs: [String]) throws {
   fi
   if mv "$NEW_APP" "$TARGET_APP"; then
     rm -rf "$BACKUP"
+    if [ -n "$OLD_APP" ] && [ "$OLD_APP" != "$TARGET_APP" ]; then rm -rf "$OLD_APP"; fi
   else
     echo "[updater] mv new->target failed, restoring"
     if [ -e "$BACKUP" ]; then mv "$BACKUP" "$TARGET_APP"; fi
@@ -549,7 +600,7 @@ func spawnSwapAndRelaunchHelper(scriptArgs: [String]) throws {
   launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
   launcher.arguments = [
     "-c",
-    "nohup /bin/sh \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" </dev/null >>\"$6\" 2>&1 &",
+    "nohup /bin/sh \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" </dev/null >>\"$7\" 2>&1 &",
     "muse-updater-launcher",
     helperScript.path,
   ] + scriptArgs + [logFile.path]

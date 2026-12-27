@@ -37,7 +37,11 @@ const tauriVer = String(tauriConf.version || "").trim();
 assert(Boolean(pkgVer), `package.json version present (${pkgVer})`);
 assert(plistVer === pkgVer, `macos/Info.plist version (${plistVer}) matches package.json (${pkgVer})`);
 assert(cargoVer === pkgVer, `windows/src-tauri/Cargo.toml version (${cargoVer}) matches package.json (${pkgVer})`);
-assert(tauriVer === pkgVer, `windows/src-tauri/tauri.conf.json version (${tauriVer}) matches package.json (${pkgVer})`);
+// tauri.conf.json stays at the numeric core (NSIS VIProductVersion is numeric-only);
+// the full "<core>-custom.<n>" version lives in package.json/Cargo.toml/Info.plist.
+// Windows update checks read CARGO_PKG_VERSION, so they still see the custom revision.
+const pkgCoreVer = pkgVer.split("-")[0];
+assert(tauriVer === pkgCoreVer, `windows/src-tauri/tauri.conf.json version (${tauriVer}) matches package.json core (${pkgCoreVer})`);
 
 if (process.env.GITHUB_REF_TYPE === "tag" && process.env.GITHUB_REF_NAME) {
   const tagVer = process.env.GITHUB_REF_NAME.replace(/^v/, "");
@@ -106,7 +110,11 @@ checkCssClassesPresent("src/mobile/styles.css", [
 
 // 4. Mobile PWA XSS & iframe bridge invariants
 const mobileMain = read("src/mobile/main.ts");
-assert(!mobileMain.includes('${transportStatus.hostOnline ? "电脑端在线" : transportStatus.error'), "src/mobile/main.ts: transportStatus.error escaped");
+assert(
+  mobileMain.includes("esc(transportStatus.hostOnline ?") &&
+    !mobileMain.includes("${transportStatus.hostOnline ?"),
+  "src/mobile/main.ts: transportStatus.error escaped"
+);
 assert(mobileMain.includes("function safeImageDataUrl("), "src/mobile/main.ts: safeImageDataUrl validator present");
 assert(mobileMain.includes("function sanitizeSpaceHtml("), "src/mobile/main.ts: sanitizeSpaceHtml sanitizer present");
 assert(mobileMain.includes("ev.source !== liveFrame.contentWindow"), "src/mobile/main.ts: postMessage ev.source verified");
@@ -150,7 +158,7 @@ const macRelay = read("macos/Sources/RelayService.swift");
 assert(macRelay.includes("Bearer \\(hostToken)") && macRelay.includes("probeRelayWorkerSupportsHeaderAuth"), "macOS RelayService: prefers Bearer header auth with explicit v1 Worker version probe");
 assert(macRelay.includes("seenE2eeReplayKeys") && macRelay.includes("maxRelayBodyBytes"), "macOS RelayService: E2EE replay guard & body cap present");
 const macUpdater = read("macos/Sources/Updater.swift");
-assert(macUpdater.includes("/lucaisgrowing/muse-switcher/releases/download/") && macUpdater.includes("--proto-redir"), "macOS Updater: repo path & curl https-only redirect guard present");
+assert(macUpdater.includes("/shantoaitoolsforsmartwork/muse-manager/releases/download/") && macUpdater.includes("--proto-redir"), "macOS Updater: repo path & curl https-only redirect guard present");
 
 // 8. Windows Rust security & reliability invariants
 const winLib = read("windows/src-tauri/src/lib.rs");
@@ -167,7 +175,7 @@ assert(winProxy.includes("is_allowed_loopback_host") && winProxy.includes("MAX_P
 const winProxyRelay = read("windows/src-tauri/src/proxy_relay.rs");
 assert(winProxyRelay.includes("is_http_connect_200") && winProxyRelay.includes("impl Drop for ProxyRelay"), "Windows proxy_relay.rs: strict CONNECT status & Drop cleanup present");
 const winUpdater = read("windows/src-tauri/src/updater.rs");
-assert(winUpdater.includes("/lucaisgrowing/muse-switcher/releases/download/") && winUpdater.includes("is_trusted_updater_hop"), "Windows updater.rs: repo path & per-hop redirect allowlist present");
+assert(winUpdater.includes("/shantoaitoolsforsmartwork/muse-manager/releases/download/") && winUpdater.includes("is_trusted_updater_hop"), "Windows updater.rs: repo path & per-hop redirect allowlist present");
 const winGroup = read("windows/src-tauri/src/group_engine.rs");
 assert(winGroup.includes("kill_on_drop(true)") && winGroup.includes("parsed.set_host("), "Windows group_engine.rs: CLI kill_on_drop & trailing-dot DNS pin normalization present");
 const winScripts = read("windows/src-tauri/src/muse_scripts.rs");
@@ -247,29 +255,120 @@ assert(
   const cargoTomlRaw = read("windows/src-tauri/Cargo.toml");
   const androidGradleRaw = read("android/app/build.gradle.kts");
   const docsEn = read("docs/index.html");
-  const docsZh = read("docs/zh.html");
   const docsV2En = read("docs/v2/index.html");
-  const docsV2Zh = read("docs/v2/zh.html");
   assert(
-    tauriConfRaw.includes(`"version": "${pkgVersion}"`) &&
+    tauriConfRaw.includes(`"version": "${pkgVersion.split("-")[0]}"`) &&
       cargoTomlRaw.includes(`version = "${pkgVersion}"`) &&
       (androidGradleRaw.includes(`versionName = "${pkgVersion}"`) ||
         androidGradleRaw.includes("versionName = appVersionName")),
-    `Platform manifests match package.json version (${pkgVersion})`
+    `Platform manifests match package.json version (${pkgVersion}; tauri.conf core-only)`
   );
+  // Download buttons point at our repo's latest release (direct asset URLs
+  // would 404 before the first custom release exists). Release assets are
+  // Muse-Manager-*; Muse-Switcher-* remains only as the legacy updater
+  // fallback prefix (section 14).
   assert(
     docsEn.includes(`v${pkgVersion}`) &&
-      docsEn.includes(`Muse-Switcher-${pkgVersion}-macOS-arm64.dmg`) &&
-      docsEn.includes(`Muse-Switcher-${pkgVersion}-Windows-x64-setup.exe`) &&
-      docsEn.includes(`Muse-Switcher-${pkgVersion}-Android.apk`) &&
-      docsZh.includes(`v${pkgVersion}`) &&
-      docsZh.includes(`Muse-Switcher-${pkgVersion}-macOS-arm64.dmg`) &&
-      docsZh.includes(`Muse-Switcher-${pkgVersion}-Windows-x64-setup.exe`) &&
-      docsZh.includes(`Muse-Switcher-${pkgVersion}-Android.apk`) &&
+      docsEn.includes("github.com/shantoaitoolsforsmartwork/muse-manager/releases/latest") &&
+      !docsEn.includes("lucaisgrowing/muse-switcher/releases") &&
       docsV2En.includes(`v${pkgVersion}`) &&
-      docsV2Zh.includes(`v${pkgVersion}`),
-    `Official website (docs/index.html, docs/zh.html, docs/v2/*) synced to v${pkgVersion}`
+      docsV2En.includes("github.com/shantoaitoolsforsmartwork/muse-manager/releases/latest") &&
+      !docsV2En.includes("lucaisgrowing/muse-switcher/releases"),
+    `Official website (docs/index.html, docs/v2/index.html) synced to v${pkgVersion} and our repo`
   );
+}
+
+// 13. English-only docs: no localized pages/readme may reappear
+for (const rel of ["docs/zh.html", "docs/v2/zh.html", "docs/guide-zh.html", "docs/sponsor-zh.html", "README.zh-CN.md"]) {
+  assert(!fs.existsSync(path.join(ROOT, rel)), `English-only: ${rel} absent`);
+}
+
+// 14. Update source: in-app updaters must target OUR repo, never upstream.
+// Upstream (lucaisgrowing/muse-switcher) is attribution/sync source only.
+{
+  const OUR_API = "https://api.github.com/repos/shantoaitoolsforsmartwork/muse-manager/releases/latest";
+  const updaterFiles = {
+    "macos/Sources/Updater.swift": read("macos/Sources/Updater.swift"),
+    "windows/src-tauri/src/updater.rs": read("windows/src-tauri/src/updater.rs"),
+    "android WebDavSync.kt": read("android/app/src/main/java/org/museswitcher/android/data/WebDavSync.kt"),
+  };
+  for (const [name, rawSrc] of Object.entries(updaterFiles)) {
+    // Negative test cases may name the upstream URL; only production code is checked.
+    const src = rawSrc.split("#[cfg(test)]")[0];
+    assert(src.includes(OUR_API), `${name}: update check targets our repo`);
+    assert(
+      src.includes("/shantoaitoolsforsmartwork/muse-manager/releases/download/"),
+      `${name}: trusted download path is our repo`
+    );
+    assert(
+      !src.includes("lucaisgrowing/muse-switcher/releases") &&
+        !src.includes("repos/lucaisgrowing/muse-switcher"),
+      `${name}: no upstream update endpoint/trust path remains`
+    );
+    assert(
+      src.includes("muse-manager-") && src.includes("muse-switcher-"),
+      `${name}: accepts both Muse-Manager-* and Muse-Switcher-* asset names`
+    );
+  }
+  const base = JSON.parse(read("UPSTREAM_BASE.json"));
+  assert(base.ourRepo === "shantoaitoolsforsmartwork/muse-manager", "UPSTREAM_BASE.json: ourRepo is our repo");
+  assert(base.upstreamRepo === "lucaisgrowing/muse-switcher", "UPSTREAM_BASE.json: upstreamRepo recorded");
+  assert(base.ourVersion === pkgVer, `UPSTREAM_BASE.json ourVersion (${base.ourVersion}) matches package.json (${pkgVer})`);
+  assert(
+    pkgVer === `${base.upstreamBaseVersion}-custom.${pkgVer.split("-custom.")[1] || ""}` || pkgVer === base.upstreamBaseVersion,
+    `Version scheme: package.json (${pkgVer}) is upstream base (${base.upstreamBaseVersion}) + custom revision`
+  );
+}
+
+// 15. Rename: frontend branding is Muse Manager everywhere; the old name may
+// survive only in backend identifiers (bundle/package IDs, data dirs, store
+// and sync filenames, backup/diagnostics format IDs, relay service ID,
+// single-instance mutex), upstream attribution, and the legacy asset-name
+// fallback asserted in section 14.
+{
+  assert(tauriConf.productName === "Muse Manager", "tauri.conf.json productName is Muse Manager");
+  assert(plist.includes("<string>Muse Manager</string>") && plist.includes("<string>MuseManager</string>"),
+    "macos/Info.plist display name + executable are Muse Manager / MuseManager");
+  assert(read("android/app/src/main/res/values/strings.xml").includes(">Muse Manager<"),
+    "Android app_name label is Muse Manager");
+  assert(JSON.parse(read("src/mobile/public/manifest.webmanifest")).name === "Muse Manager",
+    "Mobile PWA manifest name is Muse Manager");
+  assert(read("README.md").includes("\n# Muse Manager\n"), "README title is Muse Manager");
+  assert(read("src/shared/whats-new.ts").includes('id: "renamed-muse-manager"'),
+    "whats-new announces the Muse Manager rename");
+  for (const wf of [".github/workflows/build-windows.yml", ".github/workflows/build-macos.yml", ".github/workflows/build-android.yml"]) {
+    const src = read(wf);
+    assert(src.includes("Muse-Manager-") && !src.includes("Muse-Switcher-"),
+      `${wf}: release assets are Muse-Manager-*`);
+  }
+  // Prompt markers are user-visible in chat and must match across platforms.
+  const markerFiles = {
+    "src/shared/transfer.ts": ["[Muse Manager Transfer]"],
+    "src/shared/skill-attach.ts": ["[Muse Manager Skills]"],
+    "src/shared/local-bridge.ts": ["[Muse Manager Local Computer Bridge Enabled]"],
+    "src/shared/network.ts": ["[Muse Network]"],
+    "android/app/src/main/java/org/museswitcher/android/data/MuseNetwork.kt": ["[Muse Network]"],
+    "android/app/src/main/java/org/museswitcher/android/webview/MuseNetworkJs.kt": ["[Muse Network]"],
+    "android/app/src/main/java/org/museswitcher/android/data/SkillTransfer.kt": ["[Muse Manager Transfer]", "[Muse Manager Skills]"],
+    "macos/Sources/AppController.swift": ["[Muse Manager Transfer]", "[Muse Manager Skills]", "[Muse Network]"],
+    "windows/src-tauri/src/manager.rs": ["[Muse Manager Transfer]", "[Muse Manager Skills]", "[Muse Network]"],
+  };
+  for (const [rel, markers] of Object.entries(markerFiles)) {
+    const src = read(rel);
+    assert(markers.every((m) => src.includes(m)) && !src.includes("[Muse Switcher"),
+      `${rel}: prompt markers use Muse Manager`);
+  }
+  // No old branding in the primary frontend entry surfaces.
+  for (const rel of ["src/renderer/index.html", "src/mobile/index.html", "docs/index.html", "docs/guide.html"]) {
+    assert(!read(rel).includes("Muse Switcher"), `${rel}: no old app name`);
+  }
+  // The big frontend entry modules must not resurrect the old name either
+  // (any casing). Internal identifiers like renderAccountSwitcherSheet and
+  // the muse-switcher-sync backup filename are not the app name.
+  for (const rel of ["src/renderer/main.ts", "src/mobile/main.ts"]) {
+    const src = read(rel);
+    assert(!/muse switcher/i.test(src), `${rel}: no old app name (any casing)`);
+  }
 }
 
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);

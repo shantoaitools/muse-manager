@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="Muse Switcher"
+APP_NAME="Muse Manager"
 APP_DIR="$ROOT_DIR/dist/${APP_NAME}.app"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
@@ -54,7 +54,7 @@ swiftc -O \
   "$ROOT_DIR/macos/Sources/LocalBridgeService.swift" \
   "$ROOT_DIR/macos/Sources/AppController.swift" \
   "$ROOT_DIR/macos/Sources/main.swift" \
-  -o "$MACOS_DIR/MuseSwitcher"
+  -o "$MACOS_DIR/MuseManager"
 
 echo "[4/4] Assembling ${APP_NAME}.app bundle..."
 cp "$ROOT_DIR/macos/Info.plist" "$CONTENTS/Info.plist"

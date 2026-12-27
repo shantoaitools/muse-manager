@@ -205,11 +205,11 @@ export class RelayTransport {
       try {
         rawKey = b64UrlToBytes(this.cfg.e2eeKey);
       } catch {
-        this.emitStatus({ connected: false, hostOnline: false, error: "配对密钥格式无效，请重新扫码配对" });
+        this.emitStatus({ connected: false, hostOnline: false, error: "Invalid pairing key format; please scan the QR code again" });
         return;
       }
       if (rawKey.length !== 32) {
-        this.emitStatus({ connected: false, hostOnline: false, error: "配对密钥格式无效（需 32 字节）" });
+        this.emitStatus({ connected: false, hostOnline: false, error: "Invalid pairing key format (32 bytes required)" });
         return;
       }
       const keyBuf = rawKey.buffer.slice(rawKey.byteOffset, rawKey.byteOffset + rawKey.byteLength) as ArrayBuffer;
@@ -306,7 +306,7 @@ export class RelayTransport {
       };
       ws.onerror = () => {
         if (this.ws !== ws) return;
-        this.emitStatus({ error: "中继连接异常，正在重试…" });
+        this.emitStatus({ error: "Relay connection error; retrying…" });
       };
       ws.onclose = () => {
         if (this.ws !== ws) return;
@@ -325,7 +325,7 @@ export class RelayTransport {
       this.emitStatus({
         connected: false,
         hostOnline: false,
-        error: e instanceof Error ? e.message : "无法建立 WebSocket 连接",
+        error: e instanceof Error ? e.message : "Could not establish a WebSocket connection",
       });
     }
   }
@@ -341,7 +341,7 @@ export class RelayTransport {
       this.emitStatus({
         connected: true,
         hostOnline: Boolean(msg.hostOnline),
-        error: msg.hostOnline ? null : "电脑端 Muse Switcher 暂未在线",
+        error: msg.hostOnline ? null : "Muse Manager on your computer is not online yet",
       });
       return;
     }
@@ -349,8 +349,8 @@ export class RelayTransport {
       const id = typeof msg.id === "string" ? msg.id : "";
       const errText =
         msg.message === "host_offline"
-          ? "电脑端 Muse Switcher 未在线，请确认电脑已打开应用并开启手机互联"
-          : String(msg.message || "中继返回错误");
+          ? "Muse Manager on your computer is offline; make sure the app is open and Mobile Relay is enabled"
+          : String(msg.message || "Relay returned an error");
       if (id && this.pending.has(id)) {
         const p = this.pending.get(id)!;
         window.clearTimeout(p.timer);
@@ -377,7 +377,7 @@ export class RelayTransport {
           window.clearTimeout(p.timer);
           this.pending.delete(resp.id);
           if (resp.ok) p.resolve(resp.data);
-          else p.reject(new Error(resp.error || "桌面端执行失败"));
+          else p.reject(new Error(resp.error || "Desktop execution failed"));
         }
       } catch {
         // ignore invalid/foreign frame
@@ -402,12 +402,12 @@ export class RelayTransport {
         });
         window.clearTimeout(timer);
         if (res.status === 401) {
-          throw new Error("配对令牌已失效，请在电脑端重新扫码配对");
+          throw new Error("Pairing token has expired; scan the QR code again on your computer");
         }
         const json = (await res.json()) as { ok?: boolean; data?: T; error?: string };
         const latency = Math.round(performance.now() - started);
         if (!json.ok) {
-          throw new Error(json.error || `请求失败 (${res.status})`);
+          throw new Error(json.error || `Request failed (${res.status})`);
         }
         this.emitStatus({ connected: true, hostOnline: true, latencyMs: latency, error: null });
         return json.data as T;
@@ -415,10 +415,10 @@ export class RelayTransport {
         window.clearTimeout(timer);
         const msg =
           e instanceof Error && e.name === "AbortError"
-            ? "请求超时，请检查手机与电脑是否在同一网络"
+            ? "Request timed out; check that your phone and computer are on the same network"
             : e instanceof Error
               ? e.message
-              : "连接电脑失败";
+              : "Failed to connect to your computer";
         this.emitStatus({ connected: false, hostOnline: false, error: msg });
         throw new Error(msg);
       }
@@ -428,7 +428,7 @@ export class RelayTransport {
     if (!this.cryptoKey) await this.connect();
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       this.openWebSocket();
-      throw new Error("正在连接公网加密中继，请稍候重试…");
+      throw new Error("Connecting to the public encrypted relay; please retry shortly…");
     }
     const id = `m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     const payload = new TextEncoder().encode(
@@ -454,7 +454,7 @@ export class RelayTransport {
     return new Promise<T>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error("远程响应超时，请确认电脑端在线"));
+        reject(new Error("Remote response timed out; make sure your computer is online"));
       }, timeoutMs);
       this.pending.set(id, {
         resolve: (v) => {
@@ -487,7 +487,7 @@ export class RelayTransport {
     if (this.pingTimer) window.clearInterval(this.pingTimer);
     for (const p of this.pending.values()) {
       window.clearTimeout(p.timer);
-      p.reject(new Error("连接已关闭"));
+      p.reject(new Error("Connection closed"));
     }
     this.pending.clear();
     try {

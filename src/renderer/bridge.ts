@@ -10,6 +10,7 @@ import type {
   ManagerSnapshot,
   MemberKey,
   MemberKind,
+  NetworkProject,
   MuseCodeAuthMode,
   MuseCodePresetKind,
   MuseCodeStatus,
@@ -87,6 +88,7 @@ export interface MuseDesktopApi {
   copyActiveMuseUrl: (writeClipboard?: boolean) => Promise<{ url: string }>;
   switchToBestQuotaAccount: () => Promise<ManagerSnapshot>;
   continueConversationOnBestAccount: () => Promise<ManagerSnapshot>;
+  transferChatToAccount: (targetAccountId: string) => Promise<ManagerSnapshot>;
   upsertQuickPrompt: (payload: { id?: string; label: string; content: string }) => Promise<ManagerSnapshot>;
   deleteQuickPrompt: (id: string) => Promise<ManagerSnapshot>;
   openMetaAccountCenter: (accountId: string) => Promise<ManagerSnapshot>;
@@ -225,6 +227,17 @@ export interface MuseDesktopApi {
     suggestedName: string
   ) => Promise<{ savedPath: string | null }>;
 
+  saveNetworkProject: (project: NetworkProject) => Promise<ManagerSnapshot>;
+  deleteNetworkProject: (projectId: string) => Promise<ManagerSnapshot>;
+  runNetworkProject: (projectId: string) => Promise<ManagerSnapshot>;
+  planNetworkProject: (projectId: string) => Promise<ManagerSnapshot>;
+  controlNetworkProject: (
+    projectId: string,
+    action: "pause" | "resume" | "cancel" | "retryTask" | "reassignTask",
+    taskId?: string,
+    accountId?: string
+  ) => Promise<ManagerSnapshot>;
+
   upsertExternalAgent: (payload: {
     id?: string;
     kind: ExternalAgentKind;
@@ -281,6 +294,9 @@ export interface MuseDesktopApi {
   ) => Promise<{ snapshot: ManagerSnapshot; imported: number; dirPath: string | null }>;
   exportSkillMarkdown: (id: string) => Promise<{ savedPath: string | null }>;
   attachSkillToGroup: (skillId: string, groupId: string) => Promise<ManagerSnapshot>;
+  attachSkillsToActiveChat: (
+    skillIds: string[]
+  ) => Promise<{ ok: boolean; method?: "file" | "content"; skillNames?: string[]; error?: string }>;
 
   togglePlugin: (pluginId: string, enabled: boolean) => Promise<ManagerSnapshot>;
   updatePluginConfig: (
@@ -397,7 +413,7 @@ async function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
   if (tauriInvoke) {
     return await tauriInvoke<T>("muse_dispatch", { method, args });
   }
-  throw new Error("请在 Muse Switcher 桌面客户端中运行");
+  throw new Error("Please run this in the Muse Manager desktop app");
 }
 
 export function createNativeMuseApi(): MuseDesktopApi {
@@ -440,6 +456,7 @@ export function createNativeMuseApi(): MuseDesktopApi {
         : invoke("copyActiveMuseUrl", writeClipboard),
     switchToBestQuotaAccount: () => invoke("switchToBestQuotaAccount"),
     continueConversationOnBestAccount: () => invoke("continueConversationOnBestAccount"),
+    transferChatToAccount: (targetAccountId) => invoke("transferChatToAccount", targetAccountId),
     upsertQuickPrompt: (payload) => invoke("upsertQuickPrompt", payload),
     deleteQuickPrompt: (id) => invoke("deleteQuickPrompt", id),
     openMetaAccountCenter: (accountId) => invoke("openMetaAccountCenter", accountId),
@@ -489,6 +506,13 @@ export function createNativeMuseApi(): MuseDesktopApi {
     saveGroupMarkdown: (content, suggestedName) =>
       invoke("saveGroupMarkdown", content, suggestedName),
 
+    saveNetworkProject: (project) => invoke("saveNetworkProject", project),
+    deleteNetworkProject: (projectId) => invoke("deleteNetworkProject", projectId),
+    runNetworkProject: (projectId) => invoke("runNetworkProject", projectId),
+    planNetworkProject: (projectId) => invoke("planNetworkProject", projectId),
+    controlNetworkProject: (projectId, action, taskId, accountId) =>
+      invoke("controlNetworkProject", projectId, action, taskId ?? "", accountId ?? ""),
+
     upsertExternalAgent: (payload) => invoke("upsertExternalAgent", payload),
     deleteExternalAgent: (id) => invoke("deleteExternalAgent", id),
 
@@ -509,6 +533,7 @@ export function createNativeMuseApi(): MuseDesktopApi {
     scanLocalSkillsFolder: (dirPath) => invoke("scanLocalSkillsFolder", dirPath ?? ""),
     exportSkillMarkdown: (id) => invoke("exportSkillMarkdown", id),
     attachSkillToGroup: (skillId, groupId) => invoke("attachSkillToGroup", skillId, groupId),
+    attachSkillsToActiveChat: (skillIds) => invoke("attachSkillsToActiveChat", skillIds),
 
     togglePlugin: (pluginId, enabled) => invoke("togglePlugin", pluginId, enabled),
     updatePluginConfig: (pluginId, config, customCss) =>

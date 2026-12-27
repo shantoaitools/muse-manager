@@ -104,7 +104,7 @@ enum RelayVaultService {
   static func remainingQuotaPercent(_ acc: MuseAccountRecord) -> Int? {
     if let d = acc.quotaDetail {
       let lower = d.planValue.lowercased()
-      if d.planValue.contains("无限") || lower.contains("unlimited") || lower.contains("∞") {
+      if lower.contains("unlimited") || lower.contains("∞") {
         return 100
       }
       if let p = d.planUsedPercent {
@@ -186,7 +186,7 @@ enum RelayVaultService {
     let slug = sanitizeVaultSlug(alias: account.alias, accountId: account.id)
     let trimmedSoul = soulMd.trimmingCharacters(in: .whitespacesAndNewlines)
     let soulBody = trimmedSoul.isEmpty
-      ? "# Soul · \(account.alias)\n\n- 账号别名：\(account.alias)\n- 备注：\(account.note.isEmpty ? "无" : account.note)\n- 角色定位：通用 AI 协作助手（可在 Muse Switcher 共享接力库中自定义人设与长期记忆）\n"
+      ? "# Soul · \(account.alias)\n\n- Account alias: \(account.alias)\n- Note: \(account.note.isEmpty ? "None" : account.note)\n- Role: general-purpose AI collaboration assistant (persona and long-term memory can be customized in the Muse Manager shared relay vault)\n"
       : (trimmedSoul + "\n")
 
     let enabledSkills = skills.filter { $0.enabled }
@@ -242,7 +242,7 @@ enum RelayVaultService {
       "# Tasks & Conversation Snapshot · \(account.alias)",
       "> Account ID: \(account.id) · Updated: \(iso)\(remPart)",
       "",
-      convBody.isEmpty ? "_暂无最近会话摘录（打开该账号页面后再次备份可自动抓取最新对话进度）。_" : String(convBody.prefix(8000)),
+      convBody.isEmpty ? "_No recent conversation excerpt yet (open this account page and back up again to capture the latest conversation progress automatically)._" : String(convBody.prefix(8000)),
       "",
     ]
 
@@ -264,31 +264,31 @@ enum RelayVaultService {
     tasksMd: String?
   ) -> String {
     var sections = [
-      "【跨账号共享记忆同步 · 来源：\(sourceAlias)】",
-      "请先吸收以下来自协作账号的最新共享档案，再结合当前会话继续执行任务：",
+      "[Cross-account shared memory sync · Source: \(sourceAlias)]",
+      "First absorb the latest shared profile from the collaborating account below, then continue the task in the current conversation:",
       "",
     ]
     if rule.includeSoul, let s = soulMd?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-      sections.append("## 1. 共享人设与记忆 (soul.md)")
+      sections.append("## 1. Shared persona and memory (soul.md)")
       sections.append(String(s.prefix(2800)))
       sections.append("")
     }
     if rule.includeSkills, let s = skillsMd?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-      sections.append("## 2. 共享技能清单 (skills.md)")
+      sections.append("## 2. Shared skill list (skills.md)")
       sections.append(String(s.prefix(2800)))
       sections.append("")
     }
     if rule.includeAgents, let s = agentsMd?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-      sections.append("## 3. 共享 Agent 与指令 (agents.md)")
+      sections.append("## 3. Shared agents and instructions (agents.md)")
       sections.append(String(s.prefix(1800)))
       sections.append("")
     }
     if rule.includeTasks, let s = tasksMd?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-      sections.append("## 4. 最新任务进度 (tasks.md)")
+      sections.append("## 4. Latest task progress (tasks.md)")
       sections.append(String(s.prefix(4000)))
       sections.append("")
     }
-    sections.append("请简短确认你已接收到以上共享上下文，并准备接手或协同推进下一步工作。")
+    sections.append("Briefly confirm that you have received the shared context above and are ready to take over or help with the next step.")
     return sections.joined(separator: "\n")
   }
 
@@ -319,21 +319,21 @@ enum RelayVaultService {
       "reason: \(safeReason)",
       "---",
       "",
-      "# 紧急任务接力包 · 来自「\(safeAlias)」",
+      "# Emergency task handoff package · From “\(safeAlias)”",
       "",
-      "> 触发原因：\(safeReason)",
+      "> Trigger reason: \(safeReason)",
       "",
-      "## 账号人设与原则 (soul.md)",
-      sSoul.isEmpty ? "_未配置自定义 soul.md_" : String(sSoul.prefix(2400)),
+      "## Account persona and principles (soul.md)",
+      sSoul.isEmpty ? "_No custom soul.md configured_" : String(sSoul.prefix(2400)),
       "",
-      "## 关联技能 (skills)",
-      sSkills.isEmpty ? "_无附加技能_" : String(sSkills.prefix(2000)),
+      "## Related skills (skills)",
+      sSkills.isEmpty ? "_No additional skills_" : String(sSkills.prefix(2000)),
       "",
-      "## 当前任务上下文与未完成进度",
-      sConv.isEmpty ? "_未抓取到正文，请根据提示继续执行_" : String(sConv.prefix(6000)),
+      "## Current task context and unfinished progress",
+      sConv.isEmpty ? "_No body text captured; continue based on the prompt_" : String(sConv.prefix(6000)),
       "",
       "---",
-      "请作为接棒账号立即无缝承接上述未完成任务，从断点处继续推进并直接输出下一步进展。",
+      "As the receiving account, seamlessly take over the unfinished task above, continue from where it left off, and directly output the next progress.",
       "",
     ].joined(separator: "\n")
   }
@@ -372,7 +372,7 @@ enum RelayVaultService {
       id: (meta["taskId"]?.isEmpty == false ? meta["taskId"]! : stem),
       fileName: fileName,
       sourceAccountId: meta["sourceAccountId"] ?? "",
-      sourceAccountAlias: (meta["sourceAccountAlias"]?.isEmpty == false ? meta["sourceAccountAlias"]! : "外部投递"),
+      sourceAccountAlias: (meta["sourceAccountAlias"]?.isEmpty == false ? meta["sourceAccountAlias"]! : "External submission"),
       targetAccountId: targetRaw.isEmpty ? nil : targetRaw,
       title: heading,
       createdAtMs: Int64(meta["createdAtMs"] ?? "") ?? nowMs(),
@@ -415,24 +415,24 @@ enum RelayVaultService {
   static func resolveSafeLocalVaultRoot(_ rawPath: String, createIfMissing: Bool = true) throws -> URL {
     let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
-      throw AppError("请先选择一个本地共享目录（如 Google Drive / iCloud 同步文件夹）")
+      throw AppError("Select a local shared directory first (such as a Google Drive / iCloud sync folder)")
     }
     let expanded = (trimmed as NSString).expandingTildeInPath
     guard expanded.hasPrefix("/") else {
-      throw AppError("共享目录必须是绝对路径")
+      throw AppError("Shared directory must be an absolute path")
     }
     if expanded.components(separatedBy: "/").contains("..") {
-      throw AppError("共享目录路径不能包含 ..")
+      throw AppError("Shared directory path must not contain ..")
     }
     let candidate = resolvePathResolvingDeepestExistingAncestor(URL(fileURLWithPath: expanded, isDirectory: true))
     if isForbiddenMacRoot(candidate.path) {
-      throw AppError("不能选择系统目录或用户根目录作为共享库路径，请选择专用子目录")
+      throw AppError("System directories and the user home root cannot be used as the shared vault path; choose a dedicated subdirectory")
     }
     if createIfMissing {
       try FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: true)
       let finalResolved = candidate.resolvingSymlinksInPath()
       if isForbiddenMacRoot(finalResolved.path) {
-        throw AppError("共享目录解析后位于受保护路径，已拒绝访问")
+        throw AppError("Shared directory resolves to a protected path; access denied")
       }
       return finalResolved
     }
@@ -449,7 +449,7 @@ enum RelayVaultService {
     for comp in components {
       guard !comp.isEmpty, comp != ".", comp != "..",
             !comp.contains("/"), !comp.contains("\\"), !comp.contains("\0") else {
-        throw AppError("检测到非法路径段：\(comp)")
+        throw AppError("Illegal path component detected: \(comp)")
       }
     }
   }
@@ -462,14 +462,14 @@ enum RelayVaultService {
       let isLast = idx == components.count - 1
       cur = cur.appendingPathComponent(comp, isDirectory: !isLast)
       if isPathSymlink(cur.path) {
-        throw AppError("检测到符号链接（已拒绝越界读写）：\(comp)")
+        throw AppError("Symbolic link detected (out-of-bounds read/write denied): \(comp)")
       }
       if !isLast {
         if createParents {
           var isDir: ObjCBool = false
           if FileManager.default.fileExists(atPath: cur.path, isDirectory: &isDir) {
             guard isDir.boolValue else {
-              throw AppError("共享库路径中存在同名文件冲突：\(comp)")
+              throw AppError("A file with the same name conflicts in the shared vault path: \(comp)")
             }
           } else {
             do {
@@ -477,7 +477,7 @@ enum RelayVaultService {
             } catch let err as NSError where err.code == NSFileWriteFileExistsError {
               var recheckDir: ObjCBool = false
               guard FileManager.default.fileExists(atPath: cur.path, isDirectory: &recheckDir), recheckDir.boolValue else {
-                throw AppError("共享库路径中存在同名文件冲突：\(comp)")
+                throw AppError("A file with the same name conflicts in the shared vault path: \(comp)")
               }
             }
           }
@@ -486,13 +486,13 @@ enum RelayVaultService {
         }
         let canon = cur.resolvingSymlinksInPath().path
         guard canon == canonicalRoot || canon.hasPrefix(canonicalRoot + "/") else {
-          throw AppError("目标路径超出共享库目录边界")
+          throw AppError("Target path is outside the shared vault directory boundary")
         }
       }
     }
     let parentCanon = cur.deletingLastPathComponent().resolvingSymlinksInPath().path
     guard parentCanon == canonicalRoot || parentCanon.hasPrefix(canonicalRoot + "/") else {
-      throw AppError("目标路径超出共享库目录边界")
+      throw AppError("Target path is outside the shared vault directory boundary")
     }
     return cur
   }
@@ -502,20 +502,20 @@ enum RelayVaultService {
     let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
     if fd < 0 {
       if errno == ELOOP {
-        throw AppError("检测到符号链接文件（已拒绝读取）：\(url.lastPathComponent)")
+        throw AppError("Symbolic link file detected (read denied): \(url.lastPathComponent)")
       }
-      throw AppError("读取共享文件失败：\(url.lastPathComponent)")
+      throw AppError("Failed to read shared file: \(url.lastPathComponent)")
     }
     defer { close(fd) }
     var st = stat()
     guard fstat(fd, &st) == 0 else {
-      throw AppError("无法读取文件属性：\(url.lastPathComponent)")
+      throw AppError("Could not read file attributes: \(url.lastPathComponent)")
     }
     guard (st.st_mode & S_IFMT) == S_IFREG else {
-      throw AppError("目标不是普通文件：\(url.lastPathComponent)")
+      throw AppError("Target is not a regular file: \(url.lastPathComponent)")
     }
     if st.st_size > Int64(maxFileBytes) {
-      throw AppError("共享文件超过 512KB 安全上限：\(url.lastPathComponent)")
+      throw AppError("Shared file exceeds the 512 KB safety limit: \(url.lastPathComponent)")
     }
     var buf = [UInt8](repeating: 0, count: 16384)
     var out = Data()
@@ -524,11 +524,11 @@ enum RelayVaultService {
       let n = read(fd, &buf, buf.count)
       if n < 0 {
         if errno == EINTR { continue }
-        throw AppError("读取共享文件出错：\(url.lastPathComponent)")
+        throw AppError("Error reading shared file: \(url.lastPathComponent)")
       }
       if n == 0 { break }
       if out.count + n > maxFileBytes {
-        throw AppError("共享文件超过 512KB 安全上限：\(url.lastPathComponent)")
+        throw AppError("Shared file exceeds the 512 KB safety limit: \(url.lastPathComponent)")
       }
       out.append(contentsOf: buf[0..<n])
     }
@@ -538,13 +538,13 @@ enum RelayVaultService {
   /// Atomically writes via O_CREAT|O_EXCL temp file + rename, rejecting symlink targets.
   private static func writeAtomicNoFollow(_ content: String, to dest: URL) throws {
     if isPathSymlink(dest.path) {
-      throw AppError("目标文件为符号链接，已拒绝覆盖：\(dest.lastPathComponent)")
+      throw AppError("Target file is a symbolic link; overwrite denied: \(dest.lastPathComponent)")
     }
     let dir = dest.deletingLastPathComponent()
     let tmp = dir.appendingPathComponent(".muse-vault-tmp-\(UUID().uuidString)")
     let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
     guard fd >= 0 else {
-      throw AppError("无法创建临时写入文件")
+      throw AppError("Could not create a temporary write file")
     }
     let data = Data(content.utf8)
     var writeErr: Error?
@@ -555,7 +555,7 @@ enum RelayVaultService {
         let written = write(fd, base.advanced(by: offset), data.count - offset)
         if written < 0 {
           if errno == EINTR { continue }
-          writeErr = AppError("写入临时文件失败")
+          writeErr = AppError("Failed to write the temporary file")
           break
         }
         offset += written
@@ -568,11 +568,11 @@ enum RelayVaultService {
     }
     if isPathSymlink(dest.path) {
       try? FileManager.default.removeItem(at: tmp)
-      throw AppError("目标文件为符号链接，已拒绝覆盖：\(dest.lastPathComponent)")
+      throw AppError("Target file is a symbolic link; overwrite denied: \(dest.lastPathComponent)")
     }
     if rename(tmp.path, dest.path) != 0 {
       try? FileManager.default.removeItem(at: tmp)
-      throw AppError("原子保存共享文件失败：\(dest.lastPathComponent)")
+      throw AppError("Failed to atomically save the shared file: \(dest.lastPathComponent)")
     }
   }
 
@@ -589,7 +589,7 @@ enum RelayVaultService {
       let httpResp = resp as? HTTPURLResponse
       let code = httpResp?.statusCode ?? 0
       if resp.expectedContentLength > Int64(maxBytes) {
-        throw AppError("远端响应体超过 \(maxBytes / 1024)KB 安全上限")
+        throw AppError("Remote response body exceeds the \(maxBytes / 1024) KB safety limit")
       }
       var data = Data()
       if resp.expectedContentLength > 0 {
@@ -597,7 +597,7 @@ enum RelayVaultService {
       }
       for try await byte in asyncBytes {
         if data.count >= maxBytes {
-          throw AppError("远端响应体超过 \(maxBytes / 1024)KB 安全上限")
+          throw AppError("Remote response body exceeds the \(maxBytes / 1024) KB safety limit")
         }
         data.append(byte)
       }
@@ -626,16 +626,16 @@ enum RelayVaultService {
   private static func resolveWebDavBaseAndSubdir(_ webdav: WebDavConfig, subdir: String) throws -> (base: URL, subSegments: [String], root: URL) {
     let raw = webdav.url.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !raw.isEmpty, var comps = URLComponents(string: raw), let host = comps.host?.lowercased(), !host.isEmpty else {
-      throw AppError("请先在「加密备份与云同步」中配置有效的 WebDAV 地址")
+      throw AppError("Configure a valid WebDAV address under “Encrypted Backup & Cloud Sync” first")
     }
     let scheme = comps.scheme?.lowercased() ?? ""
     guard scheme == "https" || (scheme == "http" && isStrictLanHost(host)) else {
-      throw AppError("公网 WebDAV 仅支持 HTTPS（局域网地址支持 HTTP）")
+      throw AppError("Public WebDAV only supports HTTPS (LAN addresses may use HTTP)")
     }
     comps.query = nil
     comps.fragment = nil
     guard let cleanBase = comps.url else {
-      throw AppError("WebDAV 基础地址无效")
+      throw AppError("Invalid WebDAV base address")
     }
     let subSegments = sanitizeVaultSubdir(subdir).split(separator: "/").map(String.init)
     var root = cleanBase
@@ -675,12 +675,12 @@ enum RelayVaultService {
       let (_, resp) = try await session.data(for: req)
       let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
       guard (200...299).contains(code) else {
-        throw AppError("WebDAV 写入失败（HTTP \(code)）")
+        throw AppError("WebDAV write failed (HTTP \(code))")
       }
     } catch let err as AppError {
       throw err
     } catch {
-      throw AppError("WebDAV 写入失败：\(redactSecret(error.localizedDescription, secrets: webDavSecrets(webdav)))")
+      throw AppError("WebDAV write failed: \(redactSecret(error.localizedDescription, secrets: webDavSecrets(webdav)))")
     }
   }
 
@@ -691,7 +691,7 @@ enum RelayVaultService {
     let (data, code) = try await fetchBoundedData(for: req, session: session, maxBytes: maxFileBytes, secrets: webDavSecrets(webdav))
     if code == 404 { return nil }
     guard (200...299).contains(code) else {
-      throw AppError("WebDAV 读取失败（HTTP \(code)）")
+      throw AppError("WebDAV read failed (HTTP \(code))")
     }
     return String(decoding: data, as: UTF8.self)
   }
@@ -707,7 +707,7 @@ enum RelayVaultService {
     let (data, code) = try await fetchBoundedData(for: req, session: session, maxBytes: maxPropfindBytes, secrets: webDavSecrets(webdav))
     if code == 404 { return [] }
     guard (200...299).contains(code) || code == 207 else {
-      throw AppError("WebDAV 列举目录失败（HTTP \(code)）")
+      throw AppError("WebDAV directory listing failed (HTTP \(code))")
     }
     let xml = String(decoding: data, as: UTF8.self)
     guard let rx = try? NSRegularExpression(pattern: "<[^>\\s]*href(?:\\s[^>]*)?>([^<]+)</[^>]*href>", options: [.caseInsensitive]) else {
@@ -740,18 +740,18 @@ enum RelayVaultService {
   private static func requireDriveToken(_ cfg: RelayVaultConfig) throws -> String {
     let tok = cfg.googleDriveAccessToken.trimmingCharacters(in: .whitespacesAndNewlines)
     guard tok.count >= 12 else {
-      throw AppError("请先填写有效的 Google Drive OAuth Access Token（或改用「本地同步目录」直接指向 Google Drive 桌面版文件夹）")
+      throw AppError("Enter a valid Google Drive OAuth Access Token first (or use a “Local sync directory” pointing directly at the Google Drive desktop folder)")
     }
     return tok
   }
 
   private static func makeDriveUrl(_ base: String, pathSuffix: String = "", queryItems: [URLQueryItem] = []) throws -> URL {
     guard var comps = URLComponents(string: base + pathSuffix) else {
-      throw AppError("构造 Google Drive API 地址失败")
+      throw AppError("Failed to build the Google Drive API address")
     }
     if !queryItems.isEmpty { comps.queryItems = queryItems }
     guard let url = comps.url, url.scheme == "https", url.host == "www.googleapis.com" else {
-      throw AppError("Google Drive API 主机校验失败")
+      throw AppError("Google Drive API host validation failed")
     }
     return url
   }
@@ -768,16 +768,16 @@ enum RelayVaultService {
     req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     let (data, code) = try await fetchBoundedData(for: req, session: session, maxBytes: maxFileBytes, secrets: [token])
     if code == 401 || code == 403 {
-      throw AppError("Google Drive Token 无效或已过期（HTTP \(code)），请更新 Access Token")
+      throw AppError("Google Drive token is invalid or expired (HTTP \(code)); update the Access Token")
     }
     guard (200...299).contains(code) else {
-      throw AppError("Google Drive 查询失败（HTTP \(code)）")
+      throw AppError("Google Drive query failed (HTTP \(code))")
     }
     let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     let files = (obj["files"] as? [[String: Any]]) ?? []
     guard let id = files.first?["id"] as? String else { return nil }
     guard isValidDriveId(id) else {
-      throw AppError("Google Drive 返回了非法资源 ID")
+      throw AppError("Google Drive returned an illegal resource ID")
     }
     return id
   }
@@ -810,7 +810,7 @@ enum RelayVaultService {
     guard (200...299).contains(code),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let id = obj["id"] as? String, isValidDriveId(id) else {
-      throw AppError("Google Drive 创建目录失败（HTTP \(code)）")
+      throw AppError("Google Drive folder creation failed (HTTP \(code))")
     }
     return id
   }
@@ -819,7 +819,7 @@ enum RelayVaultService {
     let customId = cfg.googleDriveFolderId.trimmingCharacters(in: .whitespacesAndNewlines)
     if !customId.isEmpty {
       guard isValidDriveId(customId) else {
-        throw AppError("Google Drive Folder ID 格式无效")
+        throw AppError("Invalid Google Drive Folder ID format")
       }
       return customId
     }
@@ -843,7 +843,7 @@ enum RelayVaultService {
       req.httpBody = Data(text.utf8)
       let (_, code) = try await fetchBoundedData(for: req, session: session, maxBytes: maxFileBytes, secrets: [token])
       guard (200...299).contains(code) else {
-        throw AppError("Google Drive 更新文件失败（HTTP \(code)）")
+        throw AppError("Google Drive file update failed (HTTP \(code))")
       }
       return
     }
@@ -871,7 +871,7 @@ enum RelayVaultService {
     req.httpBody = payload
     let (_, code) = try await fetchBoundedData(for: req, session: session, maxBytes: maxFileBytes, secrets: [token])
     guard (200...299).contains(code) else {
-      throw AppError("Google Drive 上传文件失败（HTTP \(code)）")
+      throw AppError("Google Drive file upload failed (HTTP \(code))")
     }
   }
 
@@ -887,10 +887,10 @@ enum RelayVaultService {
     let (data, code) = try await fetchBoundedData(for: req, session: session, maxBytes: maxFileBytes, secrets: [token])
     if code == 404 { return nil }
     if code == 401 || code == 403 {
-      throw AppError("Google Drive Token 无效或权限不足（HTTP \(code)）")
+      throw AppError("Google Drive token is invalid or lacks permission (HTTP \(code))")
     }
     guard (200...299).contains(code) else {
-      throw AppError("Google Drive 读取文件失败（HTTP \(code)）")
+      throw AppError("Google Drive file read failed (HTTP \(code))")
     }
     return String(decoding: data, as: UTF8.self)
   }
@@ -908,10 +908,10 @@ enum RelayVaultService {
     req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     let (data, code) = try await fetchBoundedData(for: req, session: session, maxBytes: maxFileBytes, secrets: [token])
     if code == 401 || code == 403 {
-      throw AppError("Google Drive Token 无效或已过期（HTTP \(code)）")
+      throw AppError("Google Drive token is invalid or expired (HTTP \(code))")
     }
     guard (200...299).contains(code) else {
-      throw AppError("Google Drive 列举任务失败（HTTP \(code)）")
+      throw AppError("Google Drive task listing failed (HTTP \(code))")
     }
     let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     let files = (obj["files"] as? [[String: Any]]) ?? []
@@ -948,7 +948,7 @@ enum RelayVaultService {
       defer { session.finishTasksAndInvalidate() }
       do {
         guard let rootId = try await driveResolveRootId(cfg: cfg, token: token, session: session, createIfMissing: true) else {
-          throw AppError("无法解析 Google Drive 根目录")
+          throw AppError("Could not resolve the Google Drive root folder")
         }
         let profilesId = try await driveEnsureFolder(name: "profiles", parentId: rootId, token: token, session: session)
         let slugId = try await driveEnsureFolder(name: docs.slug, parentId: profilesId, token: token, session: session)
@@ -1028,7 +1028,7 @@ enum RelayVaultService {
     webdav: WebDavConfig
   ) async throws {
     guard isSafeVaultFileName(fileName) else {
-      throw AppError("非法的接力任务文件名")
+      throw AppError("Illegal handoff task file name")
     }
     switch cfg.storageMode {
     case "webdav":
@@ -1045,7 +1045,7 @@ enum RelayVaultService {
       defer { session.finishTasksAndInvalidate() }
       do {
         guard let rootId = try await driveResolveRootId(cfg: cfg, token: token, session: session, createIfMissing: true) else {
-          throw AppError("无法解析 Google Drive 根目录")
+          throw AppError("Could not resolve the Google Drive root folder")
         }
         let handoffId = try await driveEnsureFolder(name: "emergency-handoff", parentId: rootId, token: token, session: session)
         let pendingId = try await driveEnsureFolder(name: "pending", parentId: handoffId, token: token, session: session)
@@ -1152,7 +1152,7 @@ enum RelayVaultService {
       if let auth = webDavAuthHeader(webdav) { del.setValue(auth, forHTTPHeaderField: "Authorization") }
       let (_, delCode) = try await fetchBoundedData(for: del, session: session, maxBytes: maxFileBytes, secrets: webDavSecrets(webdav))
       guard (200...299).contains(delCode) || delCode == 404 else {
-        throw AppError("WebDAV 清理 pending 任务失败（HTTP \(delCode)）")
+        throw AppError("WebDAV pending-task cleanup failed (HTTP \(delCode))")
       }
 
     case "google_drive":
@@ -1161,7 +1161,7 @@ enum RelayVaultService {
       defer { session.finishTasksAndInvalidate() }
       do {
         guard let rootId = try await driveResolveRootId(cfg: cfg, token: token, session: session, createIfMissing: true) else {
-          throw AppError("无法解析 Google Drive 根目录")
+          throw AppError("Could not resolve the Google Drive root folder")
         }
         let handoffId = try await driveEnsureFolder(name: "emergency-handoff", parentId: rootId, token: token, session: session)
         let pendingId = try await driveEnsureFolder(name: "pending", parentId: handoffId, token: token, session: session)
@@ -1179,7 +1179,7 @@ enum RelayVaultService {
           req.httpBody = Data("{}".utf8)
           let (_, code) = try await fetchBoundedData(for: req, session: session, maxBytes: maxFileBytes, secrets: [token])
           guard (200...299).contains(code) else {
-            throw AppError("Google Drive 归档接力任务失败（HTTP \(code)）")
+            throw AppError("Google Drive handoff-task archiving failed (HTTP \(code))")
           }
         }
       } catch {
@@ -1191,7 +1191,7 @@ enum RelayVaultService {
       let src = try ensureLocalChild(root, components: ["emergency-handoff", "pending", fileName], createParents: false)
       let dst = try ensureLocalChild(root, components: ["emergency-handoff", "done", fileName], createParents: true)
       if isPathSymlink(src.path) || isPathSymlink(dst.path) {
-        throw AppError("检测到符号链接，已拒绝归档操作")
+        throw AppError("Symbolic link detected; archive operation denied")
       }
       if FileManager.default.fileExists(atPath: src.path) {
         if rename(src.path, dst.path) != 0 {

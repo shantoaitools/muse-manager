@@ -93,6 +93,14 @@ import {
   getAccountRemainingPercent,
 } from "../shared/relay-vault";
 import { renderReleaseNotesMarkdown } from "../shared/markdown";
+import { listTransferTargets } from "../shared/transfer";
+import {
+  MAX_SKILL_ATTACH,
+  filterSkillsForAttach,
+  isSkillAttachSelectable,
+  normalizeSkillAttachSelection,
+  toggleSkillAttachSelection,
+} from "../shared/skill-attach";
 import {
   DEFAULT_COMPACT_NAV_PREFS,
   SAFE_LOW_FREQ_PRESET_PATCH,
@@ -106,6 +114,14 @@ import {
   type RestrictedAccountMap,
 } from "../shared/safety-hygiene";
 import { BUILTIN_SKILL_PRESETS, SAMPLE_CUSTOM_PLUGIN_MANIFEST } from "../shared/skills-plugins";
+import {
+  createNetworkProject,
+  findDependencyCycle,
+  networkQuotaWarnings,
+  networkTaskCounts,
+  newNetworkId,
+  validateNetworkProject,
+} from "../shared/network";
 import {
   getLatestWhatsNew,
   getWhatsNewForVersion,
@@ -130,7 +146,6 @@ import type {
   GroupQuoteRef,
   GroupSharedSkill,
   GroupWorkflowMode,
-  LanguageMode,
   ProxyConflictAlertMode,
   ManagerSnapshot,
   MemberKey,
@@ -140,6 +155,8 @@ import type {
   MuseCodePresetKind,
   MuseCodeProviderRecord,
   MuseCodeTestResult,
+  NetworkMember,
+  NetworkProject,
   RelayVaultConfig,
   RelayVaultPeerRule,
   RelayVaultStorageMode,
@@ -161,8 +178,8 @@ import {
   renderGroupShareCard,
   type ShareCardRenderResult,
 } from "./group-share-card";
-import { loadLanguagePref, resolveLang, saveLanguagePref, t } from "./i18n";
-import { applyLocaleDomPass, pickLocalizedReleaseNotes, translateZhForLang, translateZhToKo } from "./i18n-dom";
+import { t } from "./i18n";
+import { pickLocalizedReleaseNotes } from "./i18n-dom";
 import { BRAND_LOGO_SVG, ICO } from "./icons";
 
 const api: MuseDesktopApi = createNativeMuseApi();
@@ -172,6 +189,10 @@ let dismissedSnapshotNotice: string | null = null;
 let lastSeenSnapshotNotice: string | null = null;
 let snapshotNoticeTimer: number | null = null;
 let toastTimer: number | null = null;
+// One-shot entry animation for the toast, mirroring modalNeedsAnim: set when a
+// toast is shown, cleared after the shell render that displays it, so snapshot
+// re-renders never replay the slide-in.
+let toastNeedsAnim = false;
 
 // Local UI state
 let sidebarCollapsed = false;
@@ -186,7 +207,6 @@ let relayVaultPeerReaderId = "";
 let relayVaultPeerSourceId = "";
 let relayVaultManualSourceId = "";
 let skillSearch = "";
-let languagePref: LanguageMode = loadLanguagePref();
 const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
 const CAP_STORAGE_KEY = "muse_shared_capabilities_v1";
 let sharedCapabilities: SharedCapabilityItem[] = (() => {
@@ -220,13 +240,13 @@ function isSplitViewActive(): boolean {
 async function openSplitView(preferredSecondaryId?: string): Promise<void> {
   if (!snapshot) return;
   if (miniMode) {
-    showToast(bi("请先退出迷你模式再开启分屏", "Exit Mini Mode to use Split View"), false);
+    showToast("Exit Mini Mode to use Split View", false);
     return;
   }
   const activeId = snapshot.activeAccountId;
   const candidates = snapshot.accounts.filter((a) => a.id !== activeId);
   if (candidates.length === 0) {
-    showToast(bi("至少需要 2 个账号才能开启分屏对照", "Add at least 2 accounts to use Split View"), false);
+    showToast("Add at least 2 accounts to use Split View", false);
     return;
   }
   const targetId =
@@ -290,7 +310,6 @@ let appLocked = Boolean(privacyPin);
 let lockError = "";
 let lastAccentAvatarKey = "";
 let lastRenderedShellHtml = "";
-let lastRenderedShellLang = "";
 let lastRenderedGroupFeedHtml = "";
 let lastRenderedGroupShellNoFeed = "";
 let isImeComposing = false;
@@ -346,52 +365,6 @@ function applyDynamicAvatarAccent(): void {
     }
   };
   img.src = src;
-}
-
-function bi(zh: string, en: string): string {
-  const lang = resolveLang(languagePref);
-  if (lang === "en-US") return en;
-  if (lang === "ko-KR") {
-    const ko = translateZhToKo(zh);
-    return ko === zh && /[\u4e00-\u9fff]/.test(zh) ? en : ko;
-  }
-  return zh;
-}
-
-/** Localize shipped templates and presets, falling back to English for untranslated Korean fields. */
-function pickLocaleField(zh: string, en: string): string {
-  const lang = resolvedUiLang();
-  if (lang === "zh-CN") return zh;
-  if (lang === "ko-KR") {
-    const ko = translateZhToKo(zh);
-    if (ko !== zh && !/[\u4e00-\u9fff]/.test(ko)) return ko;
-  }
-  return en;
-}
-
-function resolvedUiLang() {
-  return resolveLang(languagePref);
-}
-
-function cycleLanguageMode(): LanguageMode {
-  const cur = resolvedUiLang();
-  if (cur === "zh-CN") return "en-US";
-  if (cur === "en-US") return "ko-KR";
-  return "zh-CN";
-}
-
-function langToggleButtonLabel(): string {
-  const cur = resolvedUiLang();
-  if (cur === "zh-CN") return "EN";
-  if (cur === "en-US") return "한";
-  return "中";
-}
-
-function langToggleButtonTitle(): string {
-  const cur = resolvedUiLang();
-  if (cur === "zh-CN") return "Switch to English";
-  if (cur === "en-US") return "한국어로 전환";
-  return "切换为简体中文";
 }
 
 function saveSharedCapabilities(): void {
@@ -486,7 +459,7 @@ async function compressImageFileToAttachment(
   const allowed = ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"];
   const rawType = (file.type || "").toLowerCase();
   if (rawType && !allowed.includes(rawType)) {
-    showToast(bi("仅支持 PNG / JPG / WebP / GIF 格式图片", "Only PNG / JPG / WebP / GIF images are supported"), true);
+    showToast("Only PNG / JPG / WebP / GIF images are supported", true);
     return null;
   }
   const mime = allowed.includes(rawType) ? rawType : "image/png";
@@ -497,7 +470,7 @@ async function compressImageFileToAttachment(
     reader.readAsDataURL(file);
   });
   if (!/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(rawDataUrl)) {
-    showToast(bi("仅支持 PNG / JPG / WebP / GIF 格式图片", "Only PNG / JPG / WebP / GIF images are supported"), true);
+    showToast("Only PNG / JPG / WebP / GIF images are supported", true);
     return null;
   }
 
@@ -554,7 +527,7 @@ async function compressImageFileToAttachment(
     }
   }
   if (finalDataUrl.length > 5_400_000) {
-    showToast(bi("单张图片过大（超过 4MB 限制），请压缩后重试", "Image exceeds 4MB limit"), true);
+    showToast("Image exceeds 4MB limit", true);
     return null;
   }
   return {
@@ -581,13 +554,13 @@ async function addImageFilesToGroup(groupId: string, files: FileList | File[]): 
       if (!snapshot?.groupChats.some((g) => g.id === groupId)) break;
       const liveNow = getGroupAttachments(groupId);
       if (liveNow.length >= 4) {
-        showToast(bi("单条消息最多附带 4 张图片", "Up to 4 images per message"), true);
+        showToast("Up to 4 images per message", true);
         break;
       }
       const usedBytes = liveNow.reduce((acc, a) => acc + (a.sizeBytes || Math.round((a.dataUrl.length * 3) / 4)), 0);
       const remainingBytes = MAX_GROUP_ATTACHMENTS_TOTAL_BYTES - usedBytes;
       if (remainingBytes < 200_000) {
-        showToast(bi("多图附件总大小已接近 Muse 8MB 上限，请减少图片数量或先发送当前图片", "Attachments are near Muse's 8MB total limit"), true);
+        showToast("Attachments are near Muse's 8MB total limit", true);
         break;
       }
       const remainingSlots = Math.max(1, Math.min(4 - liveNow.length, list.length - i));
@@ -602,7 +575,7 @@ async function addImageFilesToGroup(groupId: string, files: FileList | File[]): 
       );
       const attBytes = att.sizeBytes || Math.round((att.dataUrl.length * 3) / 4);
       if (liveUsedBytes + attBytes > MAX_GROUP_ATTACHMENTS_TOTAL_BYTES) {
-        showToast(bi("多图附件总大小超过 Muse 8MB 上限，已跳过该图片", "Attachments exceed Muse's 8MB total limit; skipped"), true);
+        showToast("Attachments exceed Muse's 8MB total limit; skipped", true);
         continue;
       }
       const merged = mergeCompressedAttachment({
@@ -614,7 +587,7 @@ async function addImageFilesToGroup(groupId: string, files: FileList | File[]): 
       });
       if (merged.status === "stale") break;
       if (merged.status === "limit") {
-        showToast(bi("单条消息最多附带 4 张图片", "Up to 4 images per message"), true);
+        showToast("Up to 4 images per message", true);
         break;
       }
       groupAttachmentsByGroup.set(groupId, merged.next);
@@ -729,6 +702,15 @@ type ModalState =
       sourceUrl: string;
       call: LocalBridgeToolCall;
       executing: boolean;
+    }
+  | {
+      kind: "transfer";
+    }
+  | {
+      kind: "skill_picker";
+      query: string;
+      selectedIds: string[];
+      importing: boolean;
     }
   | {
       kind: "shared_spaces";
@@ -883,88 +865,88 @@ function diagnoseRelayLogText(raw: string): {
   if (/Could not detect a directory containing static files/i.test(txt)) {
     return {
       status: "err",
-      title: "部署目录或命令不对（误触发了静态网站检测）",
-      reason: "你在错误的目录下执行了部署命令（没有读到 relay-worker/wrangler.toml），导致 Wrangler 误以为你要部署一个静态网页。",
-      solution: "请先 cd 进入仓库里的 relay-worker 文件夹，再执行 npx wrangler deploy（不要用 pages deploy）。",
+      title: "Wrong directory or command (triggered static Pages detection)",
+      reason: "You ran the deploy command in the wrong directory (relay-worker/wrangler.toml was not found), so Wrangler assumed you were deploying a static site.",
+      solution: "First cd into the relay-worker folder in the repo, then run npx wrangler deploy (do not use pages deploy).",
       fixCommand: "cd relay-worker && npx wrangler deploy",
     };
   }
   if (/new_sqlite_classes|must use.*sqlite|Durable Objects.*free plan|10097/i.test(txt)) {
     return {
       status: "err",
-      title: "Cloudflare 免费版需使用 SQLite Durable Object 迁移",
-      reason: "免费账号部署 Durable Objects 必须使用 new_sqlite_classes（本仓库最新版本已内置此配置）。",
-      solution: "请确保拉取了最新的 relay-worker/wrangler.toml，并在 relay-worker 目录重新执行部署。",
+      title: "Cloudflare Free plan requires SQLite Durable Object migration",
+      reason: "Free-plan Durable Objects must use new_sqlite_classes (the latest version of this repo already includes that config).",
+      solution: "Make sure you have the latest relay-worker/wrangler.toml, then redeploy from the relay-worker directory.",
       fixCommand: "cd relay-worker && npx wrangler deploy",
     };
   }
   if (/workers\.dev subdomain|register a workers\.dev|10063/i.test(txt)) {
     return {
       status: "warn",
-      title: "Cloudflare 账号尚未开通 workers.dev 子域名",
-      reason: "新注册的 Cloudflare 账号首次部署 Worker 前，需要先在网页后台免费领取一个 workers.dev 子域名。",
-      solution: "打开 dash.cloudflare.com → 左侧「Workers & Pages」→ 按提示设置一次免费子域名，然后重新运行部署命令即可。",
+      title: "Cloudflare workers.dev subdomain not enabled yet",
+      reason: "A new Cloudflare account must claim a free workers.dev subdomain in the dashboard before deploying its first Worker.",
+      solution: "Open dash.cloudflare.com, go to Workers & Pages in the sidebar, set up the free subdomain once, then run the deploy command again.",
       fixCommand: "cd relay-worker && npx wrangler deploy",
     };
   }
   if (/Authentication error|not logged in|CLOUDFLARE_API_TOKEN|10000|Unable to authenticate/i.test(txt)) {
     return {
       status: "err",
-      title: "尚未登录 Cloudflare 账号或登录已过期",
-      reason: "终端里的 Wrangler 没有拿到 Cloudflare 授权令牌。",
-      solution: "先运行登录命令在浏览器点「Allow」授权，再执行部署。",
+      title: "Not logged in to Cloudflare or session expired",
+      reason: "Wrangler in your terminal has no Cloudflare authorization token.",
+      solution: "Run the login command first and click Allow in the browser, then deploy.",
       fixCommand: "cd relay-worker && npx wrangler login && npx wrangler deploy",
     };
   }
   if (/Missing entry-point|No wrangler\.(toml|json)|Could not resolve.*index\.js/i.test(txt)) {
     return {
       status: "err",
-      title: "当前目录缺少中继配置文件（wrangler.toml）",
-      reason: "终端没有处于 relay-worker 目录内。",
-      solution: "请先进入 muse-switcher 仓库的 relay-worker 目录再执行部署。",
+      title: "Missing relay config (wrangler.toml) in current directory",
+      reason: "Your terminal is not inside the relay-worker directory.",
+      solution: "Go into the relay-worker directory of the muse-manager repo first, then deploy.",
       fixCommand: "cd relay-worker && npx wrangler deploy",
     };
   }
   if (/ENOTFOUND|ETIMEDOUT|ECONNRESET|ECONNREFUSED|fetch failed|certificate/i.test(txt)) {
     return {
       status: "err",
-      title: "终端网络无法连接 Cloudflare 接口",
-      reason: "当前终端未走代理，或本地网络屏蔽了 api.cloudflare.com。",
-      solution: "请在终端开启代理环境变量（HTTPS_PROXY）或开启系统增强模式后重试部署。",
+      title: "Terminal cannot reach Cloudflare API",
+      reason: "Your terminal is not using a proxy, or your local network blocks api.cloudflare.com.",
+      solution: "Set a proxy environment variable (HTTPS_PROXY) in your terminal or enable your system proxy mode, then retry the deploy.",
     };
   }
   if (/Uploaded|Published|Deployed/i.test(txt) && extractedUrl) {
     return {
       status: "ok",
-      title: "日志显示已部署成功！正在自动为你实测连通性…",
-      reason: `已从日志中识别到中继地址：${extractedUrl}`,
-      solution: "已自动填入上方输入框并开始实测 /health 与加密通道握手，请看上方检测结果。",
+      title: "Deploy succeeded! Running live connectivity test…",
+      reason: `Relay URL detected in the log: ${extractedUrl}`,
+      solution: "It has been filled in above and a live /health and encrypted-channel handshake test has started; see the result above.",
       extractedUrl,
     };
   }
   if (extractedUrl) {
     return {
       status: "ok",
-      title: "已识别到中继地址，正在自动实测是否可用…",
-      reason: `识别到地址：${extractedUrl}`,
-      solution: "已自动填入上方输入框并开始 3 项连通性自检，几秒后就能看到到底好没好。",
+      title: "Relay URL detected — running live connectivity test…",
+      reason: `Detected URL: ${extractedUrl}`,
+      solution: "It has been filled in above and 3 connectivity checks have started; you will see the result in a few seconds.",
       extractedUrl,
     };
   }
   if (/ERROR|✘|failed|Exception|TypeError/i.test(txt)) {
     return {
       status: "err",
-      title: "检测到终端报错",
-      reason: "这条日志包含错误输出，尚未完成 Worker 部署。",
-      solution: "请确认：1) Node.js >= 18；2) 终端当前目录是 relay-worker；3) 已运行 npx wrangler login 登录 Cloudflare。",
+      title: "Terminal error detected",
+      reason: "This log contains error output; the Worker has not been deployed yet.",
+      solution: "Check: 1) Node.js >= 18; 2) your terminal is in the relay-worker directory; 3) you have run npx wrangler login.",
       fixCommand: "cd relay-worker && npx wrangler login && npx wrangler deploy",
     };
   }
   return {
     status: "warn",
-    title: "未识别到具体错误或中继域名",
-    reason: "你可以粘贴完整的终端输出（含报错行或 workers.dev 网址），或直接在上方输入中继地址点「测试中继」。",
-    solution: "标准一键部署命令如下：",
+    title: "No specific error or relay URL detected",
+    reason: "Paste the full terminal output (including error lines or the workers.dev URL), or enter the relay URL above and click Test Relay.",
+    solution: "Standard one-line deploy command:",
     fixCommand: "cd relay-worker && npx wrangler login && npx wrangler deploy",
   };
 }
@@ -976,12 +958,14 @@ function makeQrSvg(text: string): string {
     qr.make();
     return qr.createSvgTag({ scalable: true, margin: 2 });
   } catch {
-    return `<div class="hint-text">二维码生成失败</div>`;
+    return `<div class="hint-text">Failed to generate QR code</div>`;
   }
 }
 
 let modal: ModalState = null;
 let modalNeedsAnim = false;
+let transferInFlight = false;
+let skillAttachInFlight = false;
 const DISMISSED_UPDATE_KEY = "muse_dismissed_update_ver_v1";
 let autoPromptedUpdateVer: string | null = null;
 
@@ -1017,7 +1001,7 @@ function maskProxyUrl(raw: string): string {
     const u = new URL(raw);
     return `${u.protocol}//${u.hostname}${u.port ? ":" + u.port : ""}`;
   } catch {
-    return "独立代理";
+    return "Custom Proxy";
   }
 }
 
@@ -1031,8 +1015,8 @@ function esc(s: unknown): string {
 }
 
 function showToast(text: string, isError = false): void {
-  const displayText = translateZhForLang(text, resolvedUiLang());
-  localToast = { text: displayText, isError };
+  localToast = { text, isError };
+  toastNeedsAnim = true;
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     localToast = null;
@@ -1203,7 +1187,7 @@ async function capturePipelineTaskOutput(task: PipelineTask): Promise<void> {
       if (restriction.restricted) {
         markAccountRestricted(
           task.accountId,
-          bi(restriction.reasonZh || "检测到官方账号受限提示", restriction.reasonEn || "Account restriction detected")
+          (restriction.reason || "Account restriction detected")
         );
       }
     }
@@ -1223,7 +1207,7 @@ async function refreshAllPipelineGallery(): Promise<void> {
     }
   }
   if (latestTaskByAccount.size === 0) {
-    showToast(bi("暂无已派发到账号的任务可抓取", "No dispatched tasks to scan yet"));
+    showToast("No dispatched tasks to scan yet");
     return;
   }
   pipelineState.capturingGallery = true;
@@ -1233,8 +1217,8 @@ async function refreshAllPipelineGallery(): Promise<void> {
     const count = collectPipelineGalleryItems(pipelineState.tasks).length;
     showToast(
       count > 0
-        ? bi(`已汇总 ${count} 个成品素材`, `Collected ${count} media output(s)`)
-        : bi("暂未检测到新图片或视频（任务可能还在渲染中）", "No images/videos detected yet (may still be rendering)")
+        ? `Collected ${count} media output(s)`
+        : "No images/videos detected yet (may still be rendering)"
     );
   } finally {
     pipelineState.capturingGallery = false;
@@ -1271,7 +1255,7 @@ async function downloadPipelineGalleryItem(item: PipelineGalleryEntry): Promise<
   }
   if (item.accountId) {
     showToast(
-      bi("该视频为受保护流媒体，已为你跳转到对应账号点击原生下载", "Protected stream video — opening account for native download")
+      "Protected stream video — opening account for native download"
     );
     await openModal(null);
     await runAction(() => api.selectAccount(item.accountId!));
@@ -1313,9 +1297,6 @@ function refreshGroupTelemetryTimers(): void {
   const pills = document.querySelectorAll<HTMLElement>(".grp-tel-pill[data-active-since]");
   if (!pills.length) return;
   const now = Date.now();
-  const uiLocale = resolvedUiLang();
-  const isEn = uiLocale === "en-US";
-  const isKo = uiLocale === "ko-KR";
   pills.forEach((pill) => {
     const since = Number(pill.dataset.activeSince || 0);
     if (!since) return;
@@ -1329,28 +1310,14 @@ function refreshGroupTelemetryTimers(): void {
       pill.classList.remove("working");
       pill.classList.add("stalled");
       if (stateEl) {
-        stateEl.textContent = isKo
-          ? `응답 지연 ${elapsedSec}초`
-          : isEn
-            ? `Stalled ${elapsedSec}s`
-            : `疑似假死 ${elapsedSec}s`;
+        stateEl.textContent = `Stalled ${elapsedSec}s`;
       }
     } else {
       pill.classList.remove("stalled");
       pill.classList.add("working");
       if (stateEl) {
         stateEl.textContent =
-          kind === "sending"
-            ? isKo
-              ? `전송 중 ${elapsedSec}초`
-              : isEn
-                ? `Sending ${elapsedSec}s`
-                : `派发中 ${elapsedSec}s`
-            : isKo
-              ? `작업 중 ${elapsedSec}초`
-              : isEn
-                ? `Working ${elapsedSec}s`
-                : `干活中 ${elapsedSec}s`;
+          kind === "sending" ? `Sending ${elapsedSec}s` : `Working ${elapsedSec}s`;
       }
     }
   });
@@ -1412,10 +1379,7 @@ async function deliverLocalBridgeReply(
       await navigator.clipboard?.writeText(replyText);
     } catch {}
     showToast(
-      bi(
-        `无法确认 ${accountAlias} 的源会话地址，为防串台未自动回传（结果已复制到剪贴板）`,
-        `Could not verify source thread for ${accountAlias} — copied result to clipboard`
-      ),
+      `Could not verify source thread for ${accountAlias} — copied result to clipboard`,
       true
     );
     return;
@@ -1426,17 +1390,14 @@ async function deliverLocalBridgeReply(
       await navigator.clipboard?.writeText(replyText);
     } catch {}
     showToast(
-      bi(
-        `${accountAlias} 已切换话题，为防串台未自动回传（结果已复制到剪贴板，请切回原会话粘贴）`,
-        `${accountAlias} switched threads — reply copied to clipboard instead of sending to wrong chat`
-      ),
+      `${accountAlias} switched threads — reply copied to clipboard instead of sending to wrong chat`,
       true
     );
     return;
   }
   if (!injectRes?.ok) {
     showToast(
-      bi(`回传给 ${accountAlias} 失败：${injectRes?.error || "未知错误"}`, `Failed to reply to ${accountAlias}: ${injectRes?.error || "unknown"}`),
+      `Failed to reply to ${accountAlias}: ${injectRes?.error || "unknown"}`,
       true
     );
     return;
@@ -1444,69 +1405,53 @@ async function deliverLocalBridgeReply(
   showToast(successToast, isErrorToast);
 }
 
-const QUICK_GROUP_ROLES: Array<{ id: string; labelZh: string; labelEn: string; prompt: string }> = [
-  { id: "none", labelZh: "不设角色（纯算力）", labelEn: "No Role (Pure Compute)", prompt: "" },
+const QUICK_GROUP_ROLES: Array<{ id: string; label: string; prompt: string }> = [
+  { id: "none", label: "No Role (Pure Compute)", prompt: "" },
   {
     id: "researcher",
-    labelZh: "调研员",
-    labelEn: "Researcher",
-    prompt: "负责信息检索、资料整理与事实核查，给出结构化要点",
+    label: "Researcher",
+    prompt: "Own information retrieval, research organization, and fact-checking; present structured key points",
   },
   {
     id: "writer",
-    labelZh: "策划/文案",
-    labelEn: "Writer",
-    prompt: "负责方案策划、结构拆解与自然流畅的成稿输出",
+    label: "Writer",
+    prompt: "Own planning, structure, and polished final-draft writing",
   },
   {
     id: "engineer",
-    labelZh: "代码实现",
-    labelEn: "Engineer",
-    prompt: "负责技术方案设计、边界校验与可直接运行的代码实现",
+    label: "Engineer",
+    prompt: "Own technical design, edge-case validation, and runnable code implementation",
   },
   {
     id: "reviewer",
-    labelZh: "挑刺审核",
-    labelEn: "Reviewer",
-    prompt: "负责从反方与边界角度挑刺，找出漏洞、风险与可优化点",
+    label: "Reviewer",
+    prompt: "Challenge the work from opposing and edge-case angles; find gaps, risks, and improvements",
   },
 ];
 
 const GROUP_STARTER_TASKS: Array<{
   id: string;
-  titleZh: string;
-  titleEn: string;
-  descZh: string;
-  descEn: string;
-  promptZh: string;
-  promptEn: string;
+  title: string;
+  desc: string;
+  prompt: string;
 }> = [
   {
     id: "compare-research",
-    titleZh: "多角度调研对比",
-    titleEn: "Multi-Angle Research",
-    descZh: "拆分维度并行查资料，最后汇总成优缺点与避坑清单",
-    descEn: "Split research dimensions in parallel and synthesize a clear comparison",
-    promptZh: "帮我调研对比主流方案的优缺点、适用场景和避坑点，最后汇总成一份可直接落地的推荐清单：",
-    promptEn: "Compare the leading options on pros, cons, fit, and pitfalls, then synthesize an actionable recommendation list for: ",
+    title: "Multi-Angle Research",
+    desc: "Split research dimensions in parallel and synthesize a clear comparison",
+    prompt: "Compare the leading options on pros, cons, fit, and pitfalls, then synthesize an actionable recommendation list for: ",
   },
   {
     id: "split-draft",
-    titleZh: "需求拆解与并行出稿",
-    titleEn: "Task Split & Parallel Draft",
-    descZh: "总指挥先拆任务，各账号认领一块并行产出，最后合并定稿",
-    descEn: "Commander splits the goal, members draft parts in parallel, then merges",
-    promptZh: "请把下面这个目标拆成可执行子任务，各自认领一块并行产出，最后由总指挥汇总成一版完整方案：",
-    promptEn: "Break this goal into clear subtasks, draft each part in parallel, and synthesize one cohesive deliverable: ",
+    title: "Task Split & Parallel Draft",
+    desc: "Commander splits the goal, members draft parts in parallel, then merges",
+    prompt: "Break this goal into clear subtasks, draft each part in parallel, and synthesize one cohesive deliverable: ",
   },
   {
     id: "cross-review",
-    titleZh: "代码 / 文案交叉挑刺",
-    titleEn: "Cross-Review & Polish",
-    descZh: "不同账号分别找漏洞、补边界、给优化写法，最后合并最优版",
-    descEn: "Each member audits for gaps and edge cases, then merges the best revision",
-    promptZh: "请从不同视角审阅下面这段内容，分别指出逻辑漏洞、边界问题和改进写法，最后合并成最优版本：",
-    promptEn: "Review the content below from different angles—flag logic gaps, edge cases, and better phrasing—then merge into the best version:\n",
+    title: "Cross-Review & Polish",
+    desc: "Each member audits for gaps and edge cases, then merges the best revision",
+    prompt: "Review the content below from different angles—flag logic gaps, edge cases, and better phrasing—then merge into the best version:\n",
   },
 ];
 
@@ -1636,8 +1581,8 @@ async function pollLocalBridgeToolCall(): Promise<void> {
         replyText,
         sourceUrl,
         execRes.ok
-          ? bi(`本机桥接已自动执行 ${call.tool} 并回传给 ${acc.alias}`, `Local Bridge ran ${call.tool} for ${acc.alias}`)
-          : bi(`本机桥接执行失败：${execRes.error || ""}`, `Local Bridge failed: ${execRes.error || ""}`),
+          ? `Local Bridge ran ${call.tool} for ${acc.alias}`
+          : `Local Bridge failed: ${execRes.error || ""}`,
         !execRes.ok
       );
       return;
@@ -1713,16 +1658,16 @@ function ensurePipelineTimer(): void {
 function renderPipelineTaskListHtml(): string {
   const totalTasks = pipelineState.tasks.length;
   if (totalTasks === 0) {
-    return `<div class="hint-text" style="padding:18px;text-align:center">${bi("暂无任务。在上方输入视频脚本或 Prompt 列表后点击「加入队列并生产」。", "No tasks yet. Paste prompts above and click Enqueue & Start.")}</div>`;
+    return `<div class="hint-text" style="padding:18px;text-align:center">No tasks yet. Paste prompts above and click Enqueue & Start.</div>`;
   }
   const taskStatusBadge = (t: PipelineTask) => {
-    if (t.status === "done") return `<span class="badge ok">${bi("已完成", "Done")}</span>`;
-    if (t.status === "dispatching") return `<span class="badge">${bi("派发中…", "Dispatching…")}</span>`;
-    if (t.status === "running") return `<span class="badge">${bi("生成中…", "Running…")}</span>`;
-    if (t.status === "requeued") return `<span class="badge warn">${bi("限额重派", "Requeued")}</span>`;
-    if (t.status === "failed") return `<span class="badge danger">${bi("失败", "Failed")}</span>`;
-    if (t.status === "canceled") return `<span class="badge muted">${bi("已取消", "Canceled")}</span>`;
-    return `<span class="badge muted">${bi("排队中", "Queued")}</span>`;
+    if (t.status === "done") return `<span class="badge ok">Done</span>`;
+    if (t.status === "dispatching") return `<span class="badge">Dispatching…</span>`;
+    if (t.status === "running") return `<span class="badge">Running…</span>`;
+    if (t.status === "requeued") return `<span class="badge warn">Requeued</span>`;
+    if (t.status === "failed") return `<span class="badge danger">Failed</span>`;
+    if (t.status === "canceled") return `<span class="badge muted">Canceled</span>`;
+    return `<span class="badge muted">Queued</span>`;
   };
   return pipelineState.tasks
     .map((t) => {
@@ -1747,7 +1692,7 @@ function renderPipelineTaskListHtml(): string {
                       const src = m.kind === "video" ? (m.poster || "") : m.url;
                       const key = `${t.id}:${m.kind}:${m.url || m.poster || "blob"}`;
                       return src
-                        ? `<button class="pipe-mini-thumb" type="button" data-pipe-preview-key="${esc(key)}" title="${esc(bi("点击放大预览", "Preview"))}"><img src="${esc(src)}" alt="" />${m.kind === "video" ? `<span class="pipe-mini-vid">▶</span>` : ""}</button>`
+                        ? `<button class="pipe-mini-thumb" type="button" data-pipe-preview-key="${esc(key)}" title="${esc("Preview")}"><img src="${esc(src)}" alt="" />${m.kind === "video" ? `<span class="pipe-mini-vid">▶</span>` : ""}</button>`
                         : `<button class="pipe-mini-thumb is-placeholder" type="button" data-pipe-preview-key="${esc(key)}">▶</button>`;
                     })
                     .join("")}</div>`
@@ -1758,7 +1703,7 @@ function renderPipelineTaskListHtml(): string {
           <div class="pipe-task-ops">
             ${
               t.accountId
-                ? `<button class="btn xs primary" data-pipe-open-account="${esc(t.accountId)}">${bi("前往收割 →", "Open →")}</button>`
+                ? `<button class="btn xs primary" data-pipe-open-account="${esc(t.accountId)}">Open →</button>`
                 : ""
             }
           </div>
@@ -1794,7 +1739,7 @@ function refreshPipelineUi(): void {
         const totalTasks = pipelineState.tasks.length;
         const doneTasks = pipelineState.tasks.filter((t) => t.status === "done").length;
         const runningTasks = pipelineState.tasks.filter((t) => t.status === "running" || t.status === "dispatching").length;
-        sumEl.textContent = bi(`完成 ${doneTasks}/${totalTasks} · 进行中 ${runningTasks}`, `${doneTasks}/${totalTasks} done · ${runningTasks} active`);
+        sumEl.textContent = `${doneTasks}/${totalTasks} done · ${runningTasks} active`;
       }
       return;
     }
@@ -1829,7 +1774,7 @@ async function pipelineTick(): Promise<void> {
         // Reminder-only: never interrupt or abort the user's running task
         markAccountRestricted(
           accId,
-          bi(restriction.reasonZh || "检测到官方账号受限提示", restriction.reasonEn || "Account restriction detected")
+          (restriction.reason || "Account restriction detected")
         );
       }
       if (detectQuotaLimitText(pageErr)) {
@@ -1841,7 +1786,7 @@ async function pipelineTick(): Promise<void> {
           task.accountAlias = null;
           task.startedAtMs = null;
           task.sawWorking = false;
-          task.error = bi("检测到限额，已标记视频冷却并自动转派", "Quota limit hit; cooled down & requeued");
+          task.error = "Quota limit hit; cooled down & requeued";
         } else {
           task.status = "failed";
           task.finishedAtMs = now;
@@ -1855,7 +1800,7 @@ async function pipelineTick(): Promise<void> {
     if (botState === "working") {
       task.sawWorking = true;
       delete pipelineState.idleSinceByTask[task.id];
-      if (task.error && /授权|approval/i.test(task.error)) {
+      if (task.error && /approval|authorization/i.test(task.error)) {
         task.error = null;
         changed = true;
       }
@@ -1865,7 +1810,7 @@ async function pipelineTick(): Promise<void> {
     if (botState === "needs_auth") {
       delete pipelineState.idleSinceByTask[task.id];
       if (elapsedMs >= 12_000 && !task.error) {
-        task.error = bi("等待手动授权确认，点击右侧「前往收割」处理", "Waiting for manual approval; click Open to handle");
+        task.error = "Waiting for manual approval; click Open to handle";
         changed = true;
       }
       continue;
@@ -1888,7 +1833,7 @@ async function pipelineTick(): Promise<void> {
       if (!task.sawWorking && elapsedMs >= 60_000 && idleForMs >= 5000) {
         task.status = "failed";
         task.finishedAtMs = now;
-        task.error = bi("提交后 60 秒未检测到生成状态，请前往该账号确认是否发送成功", "No generation detected within 60s; check account");
+        task.error = "No generation detected within 60s; check account";
         delete pipelineState.idleSinceByTask[task.id];
         changed = true;
         continue;
@@ -1899,7 +1844,7 @@ async function pipelineTick(): Promise<void> {
     if (elapsedMs > 10 * 60 * 1000) {
       task.status = "failed";
       task.finishedAtMs = now;
-      task.error = bi("已超时（10 分钟）未结束，请前往该账号检查成品", "Timed out after 10m; check account output");
+      task.error = "Timed out after 10m; check account output";
       delete pipelineState.idleSinceByTask[task.id];
       changed = true;
     }
@@ -1946,7 +1891,7 @@ async function pipelineTick(): Promise<void> {
           if (!everEligible.account) {
             candidateTask.status = "failed";
             candidateTask.finishedAtMs = now;
-            candidateTask.error = bi("暂无可用账号（均已冷却 / 额度耗尽 / 未勾选或已尝试过）", "No eligible accounts left (cooldown/depleted/tried)");
+            candidateTask.error = "No eligible accounts left (cooldown/depleted/tried)";
             changed = true;
           }
           continue;
@@ -1990,12 +1935,12 @@ async function pipelineTick(): Promise<void> {
             candidateTask.sourceUrl = res.pageUrl || null;
             candidateTask.userTurnIndex = typeof res.userTurnIndex === "number" ? res.userTurnIndex : null;
           } else {
-            const errMsg = res?.error || bi("注入 Prompt 失败", "Failed to inject prompt");
+            const errMsg = res?.error || "Failed to inject prompt";
             const restriction = detectAccountRestrictionText(errMsg);
             if (restriction.restricted) {
               markAccountRestricted(
                 acc.id,
-                bi(restriction.reasonZh || "检测到官方账号受限提示", restriction.reasonEn || "Account restriction detected")
+                (restriction.reason || "Account restriction detected")
               );
             } else if (detectQuotaLimitText(errMsg)) {
               markAccountVideoCooldown(acc.id, "auto_quota_limit", undefined, errMsg);
@@ -2005,7 +1950,7 @@ async function pipelineTick(): Promise<void> {
               candidateTask.accountId = null;
               candidateTask.accountAlias = null;
               candidateTask.startedAtMs = null;
-              candidateTask.error = `${errMsg} (${bi("自动换号重试", "retrying on another account")})`;
+              candidateTask.error = `${errMsg} (retrying on another account)`;
             } else {
               candidateTask.status = "failed";
               candidateTask.finishedAtMs = Date.now();
@@ -2023,7 +1968,7 @@ async function pipelineTick(): Promise<void> {
             if (restriction.restricted) {
               markAccountRestricted(
                 acc.id,
-                bi(restriction.reasonZh || "检测到官方账号受限提示", restriction.reasonEn || "Account restriction detected")
+                (restriction.reason || "Account restriction detected")
               );
             }
             candidateTask.status = pipelineState.running ? "failed" : "canceled";
@@ -2048,12 +1993,12 @@ async function pipelineTick(): Promise<void> {
 
 function startPipelineFromDraft(): void {
   if (pipelineState.selectedAccountIds !== null && pipelineState.selectedAccountIds.size === 0) {
-    showToast(bi("请至少勾选 1 个参与生产的账号", "Select at least one account in the pool"), true);
+    showToast("Select at least one account in the pool", true);
     return;
   }
   const prompts = parseBatchPrompts(pipelineState.rawPrompts, pipelineState.splitMode, pipelineState.repeatCount);
   if (prompts.length === 0) {
-    showToast(bi("请先输入至少一条生产 Prompt", "Enter at least one prompt first"), true);
+    showToast("Enter at least one prompt first", true);
     return;
   }
   const newTasks = createPipelineTasks(prompts, pipelineState.nextTaskIndex);
@@ -2065,7 +2010,7 @@ function startPipelineFromDraft(): void {
   ensurePipelineTimer();
   render();
   void pipelineTick();
-  showToast(bi(`生产线已启动：已加入 ${newTasks.length} 条任务排队派发`, `Pipeline started: ${newTasks.length} tasks queued`));
+  showToast(`Pipeline started: ${newTasks.length} tasks queued`);
 }
 
 function renderSidebarPipelinePill(): string {
@@ -2077,18 +2022,18 @@ function renderSidebarPipelinePill(): string {
   const canceledCount = pipelineState.tasks.filter((t) => t.status === "canceled").length;
   const total = pipelineState.tasks.length;
   const isActive = pipelineState.running && (runningCount > 0 || queuedCount > 0);
-  let label = bi(`生产线已完成 · ${doneCount}/${total} · 点击收割`, `Pipeline finished · ${doneCount}/${total} · View`);
+  let label = `Pipeline finished · ${doneCount}/${total} · View`;
   if (isActive && pipelineState.paused) {
-    label = bi(`生产线已暂停 · ${doneCount}/${total} 完成`, `Pipeline paused · ${doneCount}/${total} done`);
+    label = `Pipeline paused · ${doneCount}/${total} done`;
   } else if (isActive) {
-    label = bi(`生产线运行中 · ${doneCount}/${total} 完成（${runningCount} 进行中）`, `Pipeline running · ${doneCount}/${total} done (${runningCount} active)`);
+    label = `Pipeline running · ${doneCount}/${total} done (${runningCount} active)`;
   } else if (canceledCount > 0 && doneCount === 0) {
-    label = bi(`生产线已停止 · ${canceledCount} 条已取消`, `Pipeline stopped · ${canceledCount} canceled`);
+    label = `Pipeline stopped · ${canceledCount} canceled`;
   } else if (failedCount > 0) {
-    label = bi(`生产线结束 · ${doneCount}/${total} 完成（${failedCount} 失败）`, `Pipeline done · ${doneCount}/${total} (${failedCount} failed)`);
+    label = `Pipeline done · ${doneCount}/${total} (${failedCount} failed)`;
   }
   return `
-    <button class="pipeline-pill ${isActive ? "active" : ""}" id="btn-open-pipeline-pill" title="${bi("点击打开多号生产线总控台", "Open Batch Production Pipeline")}">
+    <button class="pipeline-pill ${isActive ? "active" : ""}" id="btn-open-pipeline-pill" title="Open Batch Production Pipeline">
       <span class="pipeline-pill-dot ${isActive && !pipelineState.paused ? "pulse" : ""}"></span>
       <span class="pipeline-pill-text">${esc(label)}</span>
     </button>
@@ -2168,10 +2113,7 @@ function markAccountRestricted(accountId: string, reason: string): boolean {
   saveRestrictedAccounts(cur);
   const alias = snapshot?.accounts.find((a) => a.id === accountId)?.alias || accountId;
   showToast(
-    bi(
-      `提醒：账号「${alias}」检测到官方受限/验证提示（不影响正常使用，建议打开页面确认）`,
-      `Notice: Account "${alias}" showed a restriction notice (non-blocking; check the page)`
-    ),
+    `Notice: Account "${alias}" showed a restriction notice (non-blocking; check the page)`,
     true
   );
   return true;
@@ -2213,7 +2155,7 @@ function scanSnapshotForRestrictions(next: ManagerSnapshot): void {
     if (res.restricted) {
       markAccountRestricted(
         ae.accountId,
-        bi(res.reasonZh || "检测到官方账号受限提示", res.reasonEn || "Account restriction detected")
+        (res.reason || "Account restriction detected")
       );
     }
   }
@@ -2255,6 +2197,109 @@ async function runAction<T>(fn: () => Promise<T>, successMsg?: string): Promise<
   }
 }
 
+async function openTransferPicker(): Promise<void> {
+  if (transferInFlight) {
+    showToast("A chat transfer is already in progress. Please wait for it to finish.");
+    return;
+  }
+  if (!snapshot?.activeAccountId) {
+    showToast("Open a chat in an account first, then use Transfer.", true);
+    return;
+  }
+  const targets = listTransferTargets(snapshot.accounts, snapshot.activeAccountId);
+  if (targets.length === 0) {
+    showToast(
+      "No other signed-in account is available for Transfer. Sign in to another account first.",
+      true
+    );
+    return;
+  }
+  await openModal({ kind: "transfer" });
+}
+
+async function startTransferToAccount(targetAccountId: string): Promise<void> {
+  if (transferInFlight) return;
+  const targetAlias =
+    snapshot?.accounts.find((a) => a.id === targetAccountId)?.alias || "the target account";
+  transferInFlight = true;
+  showToast(
+    `Transferring this chat to "${targetAlias}": exporting this chat first, then importing it into a new chat there. This can take a while.`
+  );
+  render();
+  try {
+    await runAction(
+      () => api.transferChatToAccount(targetAccountId),
+      `Chat transferred to "${targetAlias}" — the export was imported into a new chat there.`
+    );
+  } finally {
+    transferInFlight = false;
+    render();
+  }
+}
+
+async function openSkillPicker(): Promise<void> {
+  if (skillAttachInFlight) {
+    showToast("Skills are already being attached to the chat. Please wait for it to finish.");
+    return;
+  }
+  if (!snapshot?.activeAccountId) {
+    showToast("Open a chat in an account first, then use Skills.", true);
+    return;
+  }
+  await openModal({ kind: "skill_picker", query: "", selectedIds: [], importing: false });
+}
+
+async function importSkillsIntoPicker(): Promise<void> {
+  if (modal?.kind !== "skill_picker" || modal.importing) return;
+  const picker = modal;
+  picker.importing = true;
+  render();
+  try {
+    const res = await runAction(() => api.importSkillMarkdownFiles());
+    if (res) {
+      snapshot = res.snapshot;
+      if (modal === picker) {
+        picker.selectedIds = normalizeSkillAttachSelection(snapshot.skills, picker.selectedIds);
+      }
+      showToast(
+        res.imported > 0
+          ? `Imported ${res.imported} skill file(s) into the library`
+          : "No skill files were imported."
+      );
+    }
+  } finally {
+    picker.importing = false;
+    if (modal === picker) render();
+  }
+}
+
+async function attachSelectedSkills(selectedIds: string[]): Promise<void> {
+  if (skillAttachInFlight) return;
+  const skillIds = normalizeSkillAttachSelection(snapshot?.skills, selectedIds);
+  if (skillIds.length === 0) {
+    showToast("Select at least one enabled skill to attach.", true);
+    return;
+  }
+  skillAttachInFlight = true;
+  await openModal(null);
+  try {
+    const res = await runAction(() => api.attachSkillsToActiveChat(skillIds));
+    if (res) {
+      if (!res.ok) {
+        showToast(res.error || "Could not attach the selected skill(s) to the chat.", true);
+      } else if (res.method === "content") {
+        showToast("File attach unavailable — inserted skill content into the chat instead");
+      } else {
+        const count = res.skillNames?.length || skillIds.length;
+        showToast(`Attached ${count} skill file(s) to the chat`);
+      }
+    }
+  } finally {
+    skillAttachInFlight = false;
+    render();
+  }
+}
+
 function memberId(k: MemberKey): string {
   return `${k.kind}:${k.id}`;
 }
@@ -2262,9 +2307,9 @@ function memberId(k: MemberKey): string {
 function resolveMemberName(k: MemberKey): string {
   if (!snapshot) return k.id;
   if (k.kind === "muse") {
-    return snapshot.accounts.find((a) => a.id === k.id)?.alias || "已删除 Muse 账号";
+    return snapshot.accounts.find((a) => a.id === k.id)?.alias || "Deleted Muse Account";
   }
-  return snapshot.externalAgents.find((e) => e.id === k.id)?.name || "外部 Agent";
+  return snapshot.externalAgents.find((e) => e.id === k.id)?.name || "External Agent";
 }
 
 function getActiveGroup(): GroupChatRecord | null {
@@ -2302,16 +2347,16 @@ function summarizeDownloads(items: DownloadItemRecord[] | undefined) {
     ? `${formatDownloadSize(received)} / ${formatDownloadSize(total)}`
     : received > 0
       ? `${formatDownloadSize(received)}`
-      : "准备中…";
+      : "Preparing…";
   return { list, active, done, received, total, hasKnownTotal, pct, metaText };
 }
 
 function renderSidebarDownloadPill(): string {
   const summary = summarizeDownloads(snapshot?.downloads);
   if (summary.active.length > 0) {
-    const label = `${summary.active.length} 个文件`;
+    const label = `${summary.active.length} file(s)`;
     return `
-      <button class="dl-pill" id="btn-open-downloads-modal" title="查看下载进度与文件">
+      <button class="dl-pill" id="btn-open-downloads-modal" title="View downloads & files">
         <span class="dl-pill-count">${esc(label)}</span>
         <span class="dl-pill-meta" data-dl-pill-meta="1">${esc(summary.metaText)}</span>
         <span class="dl-pill-chev" aria-hidden="true">
@@ -2326,9 +2371,9 @@ function renderSidebarDownloadPill(): string {
   if (summary.done.length > 0) {
     const latest = summary.done[0];
     return `
-      <button class="dl-pill done" id="btn-open-downloads-modal" title="查看最近下载的文件">
+      <button class="dl-pill done" id="btn-open-downloads-modal" title="View recent downloads">
         <span class="dl-pill-dot"></span>
-        <span class="dl-pill-count">已保存 ${summary.done.length} 个</span>
+        <span class="dl-pill-count">Saved ${summary.done.length}</span>
         <span class="dl-pill-meta">${esc(latest.filename)}</span>
         <span class="dl-pill-chev" aria-hidden="true">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
@@ -2343,7 +2388,7 @@ function renderSidebarDownloadPill(): string {
 }
 
 function sectionHasSidebar(sec: AppSection): boolean {
-  return sec === "accounts" || sec === "groups" || sec === "skills_plugins";
+  return sec === "accounts" || sec === "groups" || sec === "network" || sec === "skills_plugins";
 }
 
 // ------------------------------------------------------------------ Unified Top Bar
@@ -2374,7 +2419,7 @@ function renderTopBar(): string {
           <div class="mini-acc-rail" data-no-drag="1">${chips}</div>
         </div>
         <div class="topbar-right" style="gap:4px">
-          <button class="top-icon-btn" id="btn-toggle-mini-mode" data-no-drag="1" title="${t("miniExpand", languagePref)} (${modKeyLabel()}M)">${ICO.layout}</button>
+          <button class="top-icon-btn" id="btn-toggle-mini-mode" data-no-drag="1" title="${t("miniExpand")} (${modKeyLabel()}M)">${ICO.layout}</button>
         </div>
       </header>
     `;
@@ -2384,28 +2429,30 @@ function renderTopBar(): string {
   const hasSidebar = sectionHasSidebar(sec);
   const upd = snapshot.updateState;
 
-  let updateBtnHtml = `<button class="version-pill" id="btn-open-update-modal" data-no-drag="1" title="${bi("查看版本更新、本版新功能与 GitHub 仓库", "Check updates, what's new & GitHub repo")}">v${esc(snapshot.appVersion)}</button>`;
+  let updateBtnHtml = `<button class="version-pill" id="btn-open-update-modal" data-no-drag="1" title="Check updates, what's new & GitHub repo">v${esc(snapshot.appVersion)}</button>`;
   if (upd?.status === "downloading" || upd?.status === "installing") {
     const pct = Math.round((upd.progress || 0) * 100);
-    updateBtnHtml = `<button class="update-pill" id="btn-open-update-modal" data-no-drag="1">${ICO.download} ${t("updating", languagePref)} ${pct}%</button>`;
+    updateBtnHtml = `<button class="update-pill" id="btn-open-update-modal" data-no-drag="1">${ICO.download} ${t("updating")} ${pct}%</button>`;
   } else if (upd?.hasUpdate && upd.latestVersion) {
-    updateBtnHtml = `<button class="update-pill pulse" id="btn-open-update-modal" data-no-drag="1" title="${bi("发现新版本，点击查看并自动更新", "New version available")}">${ICO.sparkles} ${t("updatePrefix", languagePref)} v${esc(upd.latestVersion)}</button>`;
+    updateBtnHtml = `<button class="update-pill pulse" id="btn-open-update-modal" data-no-drag="1" title="New version available">${ICO.sparkles} ${t("updatePrefix")} v${esc(upd.latestVersion)}</button>`;
   }
 
-  let primaryCta = `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("addAccount", languagePref)}</button>`;
+  let primaryCta = `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("addAccount")}</button>`;
   if (sec === "groups") {
-    primaryCta = `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("newGroup", languagePref)}</button>`;
+    primaryCta = `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("newGroup")}</button>`;
+  } else if (sec === "network") {
+    primaryCta = `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} New Project</button>`;
   } else if (sec === "skills_plugins") {
     primaryCta =
       skillsTab === "skills"
-        ? `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("newSkill", languagePref)}</button>`
+        ? `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("newSkill")}</button>`
         : skillsTab === "plugins"
-          ? `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("installPlugin", languagePref)}</button>`
-          : `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.refresh} ${bi("盘点当前账号", "Audit Active Account")}</button>`;
+          ? `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${t("installPlugin")}</button>`
+          : `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.refresh} Audit Active Account</button>`;
   } else if (sec === "muse_code") {
-    primaryCta = `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} ${bi("新增供应商", "Add Provider")}</button>`;
+    primaryCta = `<button class="btn sm primary" id="btn-top-primary-cta" data-no-drag="1">${ICO.plus} Add Provider</button>`;
   } else if (sec === "sync" || sec === "settings" || sec === "usage") {
-    primaryCta = `<button class="btn sm" id="btn-back-workspace" data-no-drag="1">${t("backWorkspace", languagePref)}</button>`;
+    primaryCta = `<button class="btn sm" id="btn-back-workspace" data-no-drag="1">${t("backWorkspace")}</button>`;
   }
 
   const pendingAuthIds = new Set(
@@ -2418,12 +2465,12 @@ function renderTopBar(): string {
       <div class="topbar-left">
         ${
           hasSidebar
-            ? `<button class="top-icon-btn ${sidebarCollapsed ? "" : "active"} ${sidebarCollapsed && pendingAuthCount > 0 ? "has-alert-dot" : ""}" id="btn-toggle-sidebar" data-no-drag="1" title="${pendingAuthCount > 0 ? `有 ${pendingAuthCount} 个账号等待确认，展开侧栏查看` : `展开 / 收起侧栏 (${modKeyLabel()}\\)`}">${ICO.sidebar}</button>`
+            ? `<button class="top-icon-btn ${sidebarCollapsed ? "" : "active"} ${sidebarCollapsed && pendingAuthCount > 0 ? "has-alert-dot" : ""}" id="btn-toggle-sidebar" data-no-drag="1" title="${pendingAuthCount > 0 ? `${pendingAuthCount} account(s) awaiting approval — expand sidebar to review` : `Toggle sidebar (${modKeyLabel()}\\)`}">${ICO.sidebar}</button>`
             : ""
         }
         <div class="brand-pill">
           <div class="brand-mark">${BRAND_LOGO_SVG}</div>
-          <span class="brand-name">Muse Switcher</span>
+          <span class="brand-name">Muse Manager</span>
         </div>
         ${updateBtnHtml}
       </div>
@@ -2434,10 +2481,10 @@ function renderTopBar(): string {
           return `
         <button class="nav-pill ${sec === "accounts" ? "active" : ""}" data-nav="accounts">
           ${ICO.layers}
-          <span>${t("navAccounts", languagePref)}</span>
+          <span>${t("navAccounts")}</span>
           ${
             pendingAuthCount > 0
-              ? `<span class="nav-alert-pill" title="${bi(`${pendingAuthCount} 个账号等待确认/批准`, `${pendingAuthCount} account(s) awaiting approval`)}">${t("pendingApprovalCount", languagePref)} ${pendingAuthCount}</span>`
+              ? `<span class="nav-alert-pill" title="${`${pendingAuthCount} account(s) awaiting approval`}">${t("pendingApprovalCount")} ${pendingAuthCount}</span>`
               : snapshot.accounts.length > 0
                 ? `<span class="nav-count">${snapshot.accounts.length}</span>`
                 : ""
@@ -2447,16 +2494,21 @@ function renderTopBar(): string {
           isNavTabVisible("groups", navPrefs)
             ? `<button class="nav-pill ${sec === "groups" ? "active" : ""}" data-nav="groups">
                 ${ICO.groups}
-                <span>${t("navGroups", languagePref)}</span>
+                <span>${t("navGroups")}</span>
                 ${snapshot.groupChats.length > 0 ? `<span class="nav-count">${snapshot.groupChats.length}</span>` : ""}
               </button>`
             : ""
         }
+        <button class="nav-pill ${sec === "network" ? "active" : ""}" data-nav="network">
+          ${ICO.globe}
+          <span>Muse Network</span>
+          ${(snapshot.networkProjects?.length ?? 0) > 0 ? `<span class="nav-count">${snapshot.networkProjects!.length}</span>` : ""}
+        </button>
         ${
           isNavTabVisible("skills_plugins", navPrefs)
             ? `<button class="nav-pill ${sec === "skills_plugins" ? "active" : ""}" data-nav="skills_plugins">
                 ${ICO.puzzle}
-                <span>${t("navSkills", languagePref)}</span>
+                <span>${t("navSkills")}</span>
               </button>`
             : ""
         }
@@ -2475,9 +2527,9 @@ function renderTopBar(): string {
 
       <div class="topbar-right">
         <div class="topbar-tools-wrap" data-no-drag="1">
-          <button type="button" class="topbar-tools-btn ${topbarToolsMenuOpen ? "open " : ""}${topbarToolsMenuOpen || isSplitViewActive() || sec === "usage" || sec === "sync" ? "active" : ""} ${snapshot.relayState?.running ? "has-online-dot" : ""}" id="btn-topbar-tools-menu" aria-expanded="${topbarToolsMenuOpen ? "true" : "false"}" title="${bi("分屏、用量统计、定时任务、迷你窗、手机互联与备份迁移", "Split view, usage, tasks, mini mode, mobile relay & backup")}">
+          <button type="button" class="topbar-tools-btn ${topbarToolsMenuOpen ? "open " : ""}${topbarToolsMenuOpen || isSplitViewActive() || sec === "usage" || sec === "sync" ? "active" : ""} ${snapshot.relayState?.running ? "has-online-dot" : ""}" id="btn-topbar-tools-menu" aria-expanded="${topbarToolsMenuOpen ? "true" : "false"}" title="Split view, usage, tasks, mini mode, mobile relay & backup">
             ${ICO.wrench}
-            <span>${bi("工具", "Tools")}</span>
+            <span>Tools</span>
             <span class="topbar-tools-chev">▾</span>
           </button>
           <div class="topbar-tools-popover ${topbarToolsMenuOpen ? "open" : ""}" id="topbar-tools-popover">
@@ -2485,45 +2537,44 @@ function renderTopBar(): string {
               snapshot.accounts.length > 1
                 ? `<button type="button" class="tools-menu-item ${isSplitViewActive() ? "active" : ""}" id="btn-toggle-split-view">
                     <span class="tools-menu-ico">${ICO.columns}</span>
-                    <span class="tools-menu-label">${bi("双号分屏对照", "Split View")}</span>
+                    <span class="tools-menu-label">Split View</span>
                     <span class="tools-menu-hint">${modKeyLabel()}⇧\\</span>
                   </button>`
                 : ""
             }
             <button type="button" class="tools-menu-item ${sec === "usage" ? "active" : ""}" data-nav="usage">
               <span class="tools-menu-ico">${ICO.chart}</span>
-              <span class="tools-menu-label">${bi("用量统计看板", "Usage Analytics")}</span>
+              <span class="tools-menu-label">Usage Analytics</span>
             </button>
             <button type="button" class="tools-menu-item" id="btn-open-tasks-modal">
               <span class="tools-menu-ico">${ICO.calendar}</span>
-              <span class="tools-menu-label">${t("tasksTitle", languagePref)}</span>
+              <span class="tools-menu-label">${t("tasksTitle")}</span>
             </button>
             <button type="button" class="tools-menu-item" id="btn-toggle-mini-mode">
               <span class="tools-menu-ico">${ICO.miniWin}</span>
-              <span class="tools-menu-label">${t("miniModeTitle", languagePref)}</span>
+              <span class="tools-menu-label">${t("miniModeTitle")}</span>
             </button>
             <button type="button" class="tools-menu-item ${snapshot.relayState?.running ? "active" : ""}" id="btn-open-relay-modal">
               <span class="tools-menu-ico">${ICO.phone}</span>
-              <span class="tools-menu-label">${bi("手机互联", "Mobile Relay")}</span>
-              ${snapshot.relayState?.running ? `<span class="badge ok">${bi("运行中", "Live")}</span>` : ""}
+              <span class="tools-menu-label">Mobile Relay</span>
+              ${snapshot.relayState?.running ? `<span class="badge ok">Live</span>` : ""}
             </button>
             <button type="button" class="tools-menu-item ${sec === "sync" ? "active" : ""}" data-nav="sync">
               <span class="tools-menu-ico">${ICO.sync}</span>
-              <span class="tools-menu-label">${bi("跨设备备份与迁移", "Backup & Migrate")}</span>
+              <span class="tools-menu-label">Backup & Migrate</span>
             </button>
             ${
               privacyPin
                 ? `<button type="button" class="tools-menu-item" id="btn-lock-now">
                     <span class="tools-menu-ico">${ICO.lock}</span>
-                    <span class="tools-menu-label">${t("settingsPinLockNow", languagePref)}</span>
+                    <span class="tools-menu-label">${t("settingsPinLockNow")}</span>
                   </button>`
                 : ""
             }
           </div>
         </div>
-        <button class="top-icon-btn ${sec === "settings" ? "active" : ""}" data-nav="settings" data-no-drag="1" title="偏好设置与检查更新">${ICO.settings}</button>
-        <button class="top-icon-btn top-lang-btn" id="btn-toggle-lang" data-no-drag="1" data-no-i18n="1" title="${langToggleButtonTitle()}">${langToggleButtonLabel()}</button>
-        <button class="top-icon-btn" id="btn-toggle-theme" data-no-drag="1" title="切换深浅色主题">${isDark ? ICO.sun : ICO.moon}</button>
+        <button class="top-icon-btn ${sec === "settings" ? "active" : ""}" data-nav="settings" data-no-drag="1" title="Settings & Updates">${ICO.settings}</button>
+        <button class="top-icon-btn" id="btn-toggle-theme" data-no-drag="1" title="Toggle Light / Dark Theme">${isDark ? ICO.sun : ICO.moon}</button>
         <div class="top-divider"></div>
         ${primaryCta}
       </div>
@@ -2568,8 +2619,7 @@ function renderAccountCard(
             ? "ok"
             : "warn";
   const expiry = formatRemainingExpiry(acc.cookieExpiresAtMs, acc.cookieSessionOnly);
-  const uiLocaleForAcc = resolvedUiLang();
-  const quotaHoverTip = buildQuotaHoverTooltip(acc, uiLocaleForAcc);
+  const quotaHoverTip = buildQuotaHoverTooltip(acc);
   const initial = (acc.alias || "M").slice(0, 1).toUpperCase();
   const grad = avatarGradientFor(acc.id || acc.alias);
 
@@ -2603,10 +2653,10 @@ function renderAccountCard(
         }
       </div>
     `;
-  } else if (acc.quotaText && acc.quotaText !== "正在同步额度…") {
-    quotaHtml = `<div class="quota-box"><div class="quota-row"><span>额度</span><strong>${esc(acc.quotaText)}</strong></div></div>`;
+  } else if (acc.quotaText && acc.quotaText !== "Syncing quota…") {
+    quotaHtml = `<div class="quota-box"><div class="quota-row"><span>Quota</span><strong>${esc(acc.quotaText)}</strong></div></div>`;
   } else if (isSyncing && acc.authState !== "logged_out") {
-    quotaHtml = `<div class="quota-box"><div class="quota-row"><span style="color:var(--text-muted)">正在同步额度与状态…</span></div><div class="quota-bar"><div class="quota-fill syncing" style="width:45%"></div></div></div>`;
+    quotaHtml = `<div class="quota-box"><div class="quota-row"><span style="color:var(--text-muted)">Syncing quota & status…</span></div><div class="quota-bar"><div class="quota-fill syncing" style="width:45%"></div></div></div>`;
   }
 
   // Only the currently active account is expanded; prewarmed background accounts stay cleanly collapsed
@@ -2616,27 +2666,27 @@ function renderAccountCard(
     acc.note ||
     (acc.authState === "authenticated"
       ? isSyncing
-        ? "已登录 · 正在同步邮箱与额度…"
-        : "已登录（点邮箱图标识别）"
-      : "待登录");
+        ? "Signed in · Syncing email & quota…"
+        : "Signed in (click mail icon to detect email)"
+      : "Not Signed In");
 
   if (!isExpanded) {
     let compactBarPct: number | null = null;
     let compactBarCls = "";
     let compactQuotaLabel = "";
     if (acc.authState === "logged_out") {
-      compactQuotaLabel = "未登录";
+      compactQuotaLabel = "Signed Out";
     } else if (pageErr) {
-      compactQuotaLabel = "状态异常";
+      compactQuotaLabel = "Error";
     } else if (acc.quotaDetail) {
       const d = acc.quotaDetail;
       const pPct = typeof d.planUsedPercent === "number" ? d.planUsedPercent : null;
       const ePct = typeof d.extraUsedPercent === "number" ? d.extraUsedPercent : null;
-      const safePlanLabel = d.planLabel || bi("基础额度", "Plan");
+      const safePlanLabel = d.planLabel || "Plan";
       if (pPct !== null && pPct >= 100 && ePct !== null) {
         compactBarPct = ePct;
         compactBarCls = ePct >= 95 ? "danger" : ePct >= 80 ? "warn" : "";
-        compactQuotaLabel = `基础已满 · 额外 ${ePct}%`;
+        compactQuotaLabel = `Base Full · Extra ${ePct}%`;
       } else if (pPct !== null) {
         compactBarPct = pPct;
         compactBarCls = pPct >= 95 ? "danger" : pPct >= 80 ? "warn" : "";
@@ -2645,33 +2695,33 @@ function renderAccountCard(
         compactQuotaLabel = d.planValue || safePlanLabel;
       }
     } else if (isSyncing) {
-      compactQuotaLabel = "同步额度中…";
-    } else if (acc.quotaText && acc.quotaText !== "正在同步额度…") {
+      compactQuotaLabel = "Syncing quota…";
+    } else if (acc.quotaText && acc.quotaText !== "Syncing quota…") {
       compactQuotaLabel = acc.quotaText;
     } else {
-      compactQuotaLabel = acc.email || "点击切换";
+      compactQuotaLabel = acc.email || "Click to switch";
     }
 
     const compactExpiry =
       acc.authState !== "logged_out"
-        ? expiry.text.replace(/^剩余\s*/, "")
-        : "未登录";
+        ? expiry.text
+        : "Signed Out";
 
     const needsAuth = botState === "needs_auth";
-    const compactTitle = `${acc.email || acc.alias}${needsAuth ? " · 等待确认 / 批准，点击前往" : isWarm ? " · 已后台预热，点击秒切" : ""}`;
+    const compactTitle = `${acc.email || acc.alias}${needsAuth ? " · Awaiting approval — click to open" : isWarm ? " · Warm in background — click for instant switch" : ""}`;
     const warmPill =
       needsAuth
-        ? `<span class="compact-warm-pill warn pulse-badge">待确认</span>`
+        ? `<span class="compact-warm-pill warn pulse-badge">Pending</span>`
         : botState === "working"
-          ? `<span class="compact-warm-pill working">工作中</span>`
+          ? `<span class="compact-warm-pill working">Working</span>`
           : isWarm
-            ? `<span class="compact-warm-pill" title="已后台预热，点击即可秒切">秒切</span>`
+            ? `<span class="compact-warm-pill" title="Warm in background — click for instant switch">Instant</span>`
             : "";
-    const pinBadge = acc.pinned ? `<span class="acc-pin-badge" title="已置顶">${ICO.pin}</span>` : "";
+    const pinBadge = acc.pinned ? `<span class="acc-pin-badge" title="Pinned">${ICO.pin}</span>` : "";
     const vidCd = videoCooldowns[acc.id];
     const vidCdPill =
       vidCd && vidCd.untilMs > Date.now()
-        ? `<span class="compact-warm-pill warn" title="${esc(bi(`视频额度冷却中，剩余 ${formatVideoCooldownRemaining(vidCd.untilMs, "zh-CN")}`, `Video quota cooldown (${formatVideoCooldownRemaining(vidCd.untilMs, "en-US")} left)`))}">${bi("视频冷却", "Vid CD")}</span>`
+        ? `<span class="compact-warm-pill warn" title="${esc(`Video quota cooldown (${formatVideoCooldownRemaining(vidCd.untilMs)} left)`)}">Vid CD</span>`
         : "";
     const tagPills =
       acc.tags && acc.tags.length > 0
@@ -2698,7 +2748,7 @@ function renderAccountCard(
             </div>
             ${
               needsAuth
-                ? `<div class="compact-auth-hint">等待确认 / 批准 · 点击前往处理</div>`
+                ? `<div class="compact-auth-hint">Awaiting approval · Click to open</div>`
                 : `<div class="compact-quota-row"${quotaHoverTip ? ` title="${esc(quotaHoverTip)}"` : ""}>
                     ${
                       isSyncing && compactBarPct === null
@@ -2724,11 +2774,11 @@ function renderAccountCard(
           <div class="acc-avatar ${acc.avatarUrl ? "has-photo" : ""}" style="${acc.avatarUrl ? "" : `background:${grad}`}">
             ${acc.avatarUrl ? `<img src="${esc(acc.avatarUrl)}" alt="" draggable="false" />` : esc(initial)}
           </div>
-          <span class="acc-status-ring ${statusCls}" title="${esc(pageErr?.message || (botState === "working" ? "Muse Bot 工作中" : botState === "needs_auth" ? "等待授权确认" : acc.authState))}"></span>
+          <span class="acc-status-ring ${statusCls}" title="${esc(pageErr?.message || (botState === "working" ? "Muse Bot working" : botState === "needs_auth" ? "Awaiting approval" : acc.authState))}"></span>
         </div>
         <div class="acc-main">
           <div class="acc-name-row">
-            ${acc.pinned ? `<span class="acc-pin-badge" title="已置顶">${ICO.pin}</span>` : ""}
+            ${acc.pinned ? `<span class="acc-pin-badge" title="Pinned">${ICO.pin}</span>` : ""}
             <span class="acc-name">${esc(acc.alias)}</span>
             <span class="kbd">${formatAccountShortcutBadge(idx)}</span>
           </div>
@@ -2740,15 +2790,15 @@ function renderAccountCard(
       ${quotaHtml}
 
       <div class="acc-meta-row">
-        ${acc.authState !== "logged_out" ? `<span class="badge ${expiry.tone}">${esc(expiry.text)}</span>` : `<span class="badge danger">未登录</span>`}
+        ${acc.authState !== "logged_out" ? `<span class="badge ${expiry.tone}">${esc(expiry.text)}</span>` : `<span class="badge danger">Signed Out</span>`}
         ${(() => {
           if (!acc.proxyUrl) return "";
           const normKey = normalizeProxyInput(acc.proxyUrl);
           const cached = allChecks[acc.id];
-          const baseBadge = `<span class="badge muted" title="${esc(maskProxyUrl(acc.proxyUrl))}">${bi("独立代理", "Proxy")}</span>`;
+          const baseBadge = `<span class="badge muted" title="${esc(maskProxyUrl(acc.proxyUrl))}">Proxy</span>`;
           let html = baseBadge;
           if (cached && cached.proxyKey === normKey && (cached.exitIp || cached.ok)) {
-            const info = formatProxyCheckBadge(cached, uiLocaleForAcc);
+            const info = formatProxyCheckBadge(cached);
             html += `<span class="badge ${info.stale ? "muted proxy-check-badge stale" : "ok proxy-check-badge"}" title="${esc(info.title)}">${esc(info.label)}</span>`;
           }
           const alertMode: ProxyConflictAlertMode = snapshot?.settings.proxyConflictAlertMode ?? "soft";
@@ -2776,91 +2826,80 @@ function renderAccountCard(
               const tone = alertMode === "strict" ? "danger" : "warn";
               const label =
                 sameIpPeers.length > 0
-                  ? bi(`同出口 IP (${sameIpPeers.length + 1})`, `Same IP (${sameIpPeers.length + 1})`)
-                  : bi(`同代理 (${sameProxyPeers.length + 1})`, `Same Proxy (${sameProxyPeers.length + 1})`);
+                  ? `Same IP (${sameIpPeers.length + 1})`
+                  : `Same Proxy (${sameProxyPeers.length + 1})`;
               const tipParts: string[] = [];
               if (sameIpPeers.length > 0) {
                 tipParts.push(
-                  bi(
-                    `与「${sameIpPeers.join("、")}」共享出口 IP ${curExitIp}`,
-                    `Shares exit IP ${curExitIp} with ${sameIpPeers.join(", ")}`
-                  )
+                  `Shares exit IP ${curExitIp} with ${sameIpPeers.join(", ")}`
                 );
               }
               if (sameProxyPeers.length > 0) {
                 tipParts.push(
-                  bi(
-                    `与「${sameProxyPeers.join("、")}」配置了相同代理`,
-                    `Shares proxy URL with ${sameProxyPeers.join(", ")}`
-                  )
+                  `Shares proxy URL with ${sameProxyPeers.join(", ")}`
                 );
               }
-              const tip = `${tipParts.join("；")}（${bi("可在设置调整或关闭", "configurable in Settings")}）`;
+              const tip = `${tipParts.join("; ")} (configurable in Settings)`;
               html += `<span class="badge ${tone}" title="${esc(tip)}">${esc(label)}</span>`;
             }
           }
           return html;
         })()}
-        ${botState === "working" ? `<span class="badge">工作中</span>` : botState === "needs_auth" ? `<span class="badge warn">待授权</span>` : isWarm ? `<span class="badge ok">在线</span>` : ""}
-        ${isSyncing ? `<span class="badge muted">同步中</span>` : ""}
+        ${botState === "working" ? `<span class="badge">Working</span>` : botState === "needs_auth" ? `<span class="badge warn">Needs Approval</span>` : isWarm ? `<span class="badge ok">Warm</span>` : ""}
+        ${isSyncing ? `<span class="badge muted">Syncing</span>` : ""}
         ${(() => {
           const restricted = restrictedMap[acc.id];
           if (!restricted) return "";
-          const tip = bi(
-            `${restricted.reason || "检测到官方账号受限提示"} · 仅作提醒，不影响正常使用，点击可清除`,
-            `${restricted.reason || "Account restriction detected"} · Reminder only; click to clear`
-          );
-          return `<button type="button" class="badge danger clickable" data-clear-restricted="${esc(acc.id)}" data-stop-prop="1" title="${esc(tip)}">${bi("受限提醒 ✕", "Notice ✕")}</button>`;
+          const tip = `${restricted.reason || "Account restriction detected"} · Reminder only; click to clear`;
+          return `<button type="button" class="badge danger clickable" data-clear-restricted="${esc(acc.id)}" data-stop-prop="1" title="${esc(tip)}">Notice ✕</button>`;
         })()}
         ${(() => {
           const vidCd = videoCooldowns[acc.id];
           if (!vidCd || vidCd.untilMs <= Date.now()) return "";
-          const rem = formatVideoCooldownRemaining(vidCd.untilMs, uiLocaleForAcc);
-          return `<span class="badge warn" title="${esc(bi("视频额度 7 天冷却中，生产线会自动跳过该号", "Video quota 7-day cooldown; skipped by pipeline"))}">${bi(`视频冷却 ${rem}`, `Vid CD ${rem}`)}</span>`;
+          const rem = formatVideoCooldownRemaining(vidCd.untilMs);
+          return `<span class="badge warn" title="${esc("Video quota 7-day cooldown; skipped by pipeline")}">${`Vid CD ${rem}`}</span>`;
         })()}
         ${(acc.tags || []).map((t) => `<span class="acc-tag-pill">${esc(t)}</span>`).join("")}
       </div>
 
       <div class="acc-ops" data-stop-prop="1">
-        <button class="btn xs ghost" data-edit-account="${esc(acc.id)}" title="账号设置 / 标签 / 代理 / Cookie">${ICO.sliders} 配置</button>
+        <button class="btn xs ghost" data-edit-account="${esc(acc.id)}" title="Account settings / tags / proxy / cookies">${ICO.sliders} Config</button>
         <div class="spacer"></div>
         ${(() => {
           const inVidCd = isVideoCooldownActive(acc.id, videoCooldowns);
-          return `<button class="icon-op ${inVidCd ? "active" : ""}" data-toggle-video-cooldown="${esc(acc.id)}" title="${esc(inVidCd ? bi("取消视频额度 7 天冷却标记", "Clear 7-day video quota cooldown") : bi("标记视频额度已满（7 天冷却，生产线自动跳过）", "Mark video quota depleted (7-day cooldown)"))}">${ICO.clock}</button>`;
+          return `<button class="icon-op ${inVidCd ? "active" : ""}" data-toggle-video-cooldown="${esc(acc.id)}" title="${esc(inVidCd ? "Clear 7-day video quota cooldown" : "Mark video quota depleted (7-day cooldown)")}">${ICO.clock}</button>`;
         })()}
-        <button class="icon-op ${acc.pinned ? "active" : ""}" data-pin-account="${esc(acc.id)}" title="${acc.pinned ? "取消置顶" : "置顶账号"}">${ICO.pin}</button>
-        <button class="icon-op" data-copy-cookie="${esc(acc.id)}" title="复制 Cookie (Netscape)">${ICO.cookie}</button>
-        <button class="icon-op" data-meta-center="${esc(acc.id)}" title="打开 Meta 账户中心识别邮箱">${ICO.mail}</button>
-        <button class="icon-op" data-clear-account="${esc(acc.id)}" title="清理容器并重新登录">${ICO.logout}</button>
-        <button class="icon-op danger" data-delete-account="${esc(acc.id)}" title="删除账号">${ICO.trash}</button>
+        <button class="icon-op ${acc.pinned ? "active" : ""}" data-pin-account="${esc(acc.id)}" title="${acc.pinned ? "Unpin Account" : "Pin Account"}">${ICO.pin}</button>
+        <button class="icon-op" data-copy-cookie="${esc(acc.id)}" title="Copy Cookies (Netscape)">${ICO.cookie}</button>
+        <button class="icon-op" data-meta-center="${esc(acc.id)}" title="Open Meta Account Center">${ICO.mail}</button>
+        <button class="icon-op" data-clear-account="${esc(acc.id)}" title="Clear Session & Re-login">${ICO.logout}</button>
+        <button class="icon-op danger" data-delete-account="${esc(acc.id)}" title="Delete Account">${ICO.trash}</button>
       </div>
     </div>
   `;
 }
 
-const GITHUB_REPO_URL = "https://github.com/lucaisgrowing/muse-switcher";
-const GITHUB_ISSUE_URL = "https://github.com/lucaisgrowing/muse-switcher/issues/new";
-const WEBSITE_URL_ZH = "https://museswitcher.org/zh.html";
-const WEBSITE_URL_EN = "https://museswitcher.org/";
-const COMMUNITY_URL_ZH = "https://museswitcher.org/zh.html#community";
-const COMMUNITY_URL_EN = "https://museswitcher.org/#community";
+const GITHUB_REPO_URL = "https://github.com/shantoaitoolsforsmartwork/muse-manager";
+const GITHUB_ISSUE_URL = "https://github.com/shantoaitoolsforsmartwork/muse-manager/issues/new";
+const WEBSITE_URL = "https://shantoaitoolsforsmartwork.github.io/muse-manager/";
+const COMMUNITY_URL = "https://shantoaitoolsforsmartwork.github.io/muse-manager/#community";
 
 function renderSidebarCommunityBanner(): string {
-  const siteUrl = resolvedUiLang() === "zh-CN" ? WEBSITE_URL_ZH : WEBSITE_URL_EN;
-  const communityUrl = resolvedUiLang() === "zh-CN" ? COMMUNITY_URL_ZH : COMMUNITY_URL_EN;
+  const siteUrl = WEBSITE_URL;
+  const communityUrl = COMMUNITY_URL;
   return `
     <div class="gh-dock">
-      <button class="gh-dock-btn issue" data-open-url="${siteUrl}" title="${bi("访问 Muse Switcher 官网与生态推荐", "Visit Official Website")}">
+      <button class="gh-dock-btn issue" data-open-url="${siteUrl}" title="Visit Official Website">
         <span class="gh-dock-ico">${ICO.globe}</span>
-        <span>${bi("官网", "Site")}</span>
+        <span>Site</span>
       </button>
       <span class="gh-dock-sep"></span>
-      <button class="gh-dock-btn issue" data-open-url="${communityUrl}" title="${bi("加入官方交流群（微信 / Telegram）", "Join Official Community Group")}">
+      <button class="gh-dock-btn issue" data-open-url="${communityUrl}" title="Join Official Community Group">
         <span class="gh-dock-ico">${ICO.accounts}</span>
-        <span>${bi("交流群", "Group")}</span>
+        <span>Group</span>
       </button>
       <span class="gh-dock-sep"></span>
-      <button class="gh-dock-btn star" data-open-url="${GITHUB_REPO_URL}" title="${bi("喜欢请在 GitHub 点个 Star", "Star on GitHub")}">
+      <button class="gh-dock-btn star" data-open-url="${GITHUB_REPO_URL}" title="Star on GitHub">
         <span class="gh-dock-ico">${ICO.github}</span>
         <span>Star</span>
       </button>
@@ -2877,7 +2916,634 @@ function modKeyLabel(): string {
 }
 
 function revealInFolderLabel(): string {
-  return isWinPlatform() ? "在资源管理器中显示" : "在访达中显示";
+  return isWinPlatform() ? "Reveal in Explorer" : "Reveal in Finder";
+}
+
+// ------------------------------------------------------------------ Muse Network
+// Named projects connecting several Muse accounts as a team. The desktop
+// native engine owns dispatch/wait/capture; this UI edits a local draft,
+// saves it through the bridge, and shows the live board from snapshots.
+
+let networkSelectedId = "";
+let networkDraft: NetworkProject | null = null;
+let networkDraftDirty = false;
+let networkDraftBaseUpdatedAt = 0;
+
+function networkProjects(): NetworkProject[] {
+  return snapshot?.networkProjects ?? [];
+}
+
+function cloneNetworkProject(p: NetworkProject): NetworkProject {
+  return JSON.parse(JSON.stringify(p)) as NetworkProject;
+}
+
+/** Keeps the editor draft in sync with snapshots without clobbering edits. */
+function syncNetworkDraft(): NetworkProject | null {
+  const projects = networkProjects();
+  const live =
+    projects.find((p) => p.id === networkSelectedId) ?? projects[0] ?? null;
+  if (networkDraft && networkDraftDirty) {
+    // Unsaved draft (possibly a brand-new project): keep editing it.
+    if (!networkSelectedId) networkSelectedId = networkDraft.id;
+    return networkDraft;
+  }
+  if (!live) {
+    networkDraft = null;
+    return null;
+  }
+  networkSelectedId = live.id;
+  if (!networkDraft || networkDraft.id !== live.id || live.updatedAtMs !== networkDraftBaseUpdatedAt) {
+    networkDraft = cloneNetworkProject(live);
+    networkDraftBaseUpdatedAt = live.updatedAtMs;
+    networkDraftDirty = false;
+  }
+  return networkDraft;
+}
+
+function networkLiveProject(): NetworkProject | null {
+  return networkProjects().find((p) => p.id === networkSelectedId) ?? null;
+}
+
+function markNetworkDirty(): void {
+  networkDraftDirty = true;
+}
+
+async function saveNetworkDraft(): Promise<boolean> {
+  if (!networkDraft) return false;
+  const draft = cloneNetworkProject(networkDraft);
+  const live = networkLiveProject();
+  if (live && (live.status === "running" || live.status === "paused")) {
+    draft.status = live.status;
+  } else if (draft.status === "draft" || draft.status === "ready") {
+    draft.status =
+      validateNetworkProject(draft, { forRun: true }).length === 0 ? "ready" : "draft";
+  }
+  const res = await runAction(() => api.saveNetworkProject(draft), "Project saved");
+  if (!res) return false;
+  networkDraftDirty = false;
+  networkSelectedId = draft.id;
+  const saved = (res.networkProjects ?? []).find((p) => p.id === draft.id);
+  if (saved) {
+    networkDraft = cloneNetworkProject(saved);
+    networkDraftBaseUpdatedAt = saved.updatedAtMs;
+  }
+  render();
+  return true;
+}
+
+async function createNetworkProjectDraft(): Promise<void> {
+  if (networkDraftDirty && !confirm("Discard unsaved project changes?")) return;
+  const draft = createNetworkProject("New project", "");
+  // Pre-add signed-in accounts: first as integrator, second as coordinator,
+  // the rest as workers; the user adjusts roles/responsibilities.
+  const accounts = (snapshot?.accounts ?? []).filter((a) => a.authState !== "logged_out");
+  draft.members = accounts.slice(0, 12).map((acc, idx) => ({
+    accountId: acc.id,
+    alias: acc.alias,
+    responsibility: "",
+    role: idx === 0 ? "integrator" : idx === 1 ? "coordinator" : "worker",
+    skillIds: [],
+  }));
+  networkDraft = draft;
+  networkSelectedId = draft.id;
+  networkDraftDirty = true;
+  networkDraftBaseUpdatedAt = 0;
+  if (snapshot?.activeSection !== "network") {
+    await runAction(() => api.setSection("network"));
+  }
+  render();
+}
+
+function networkStatusBadge(status: string): string {
+  const tone =
+    status === "done"
+      ? "ok"
+      : status === "running"
+        ? "active"
+        : status === "failed" || status === "blocked"
+          ? "danger"
+          : status === "paused" || status === "cancelled"
+            ? "warn"
+            : "muted";
+  return `<span class="badge ${tone}">${esc(status)}</span>`;
+}
+
+function renderNetworkSidebar(): string {
+  if (!snapshot) return "";
+  const collapsedCls = sidebarCollapsed ? "collapsed" : "";
+  const projects = networkProjects();
+  const draft = networkDraftDirty ? networkDraft : null;
+  const showDraft = draft && !projects.some((p) => p.id === draft.id);
+  const cards = [
+    ...(showDraft && draft
+      ? [
+          `<div class="acc-card active" data-select-network="${esc(draft.id)}">
+            <div class="acc-name-row"><span class="acc-name">${esc(draft.name)}</span><span class="badge warn">unsaved</span></div>
+            <div class="acc-sub">${draft.members.length} members · ${draft.tasks.length} tasks</div>
+          </div>`,
+        ]
+      : []),
+    ...projects.map((p) => {
+      const counts = networkTaskCounts(p);
+      const active = p.id === networkSelectedId;
+      return `
+        <div class="acc-card ${active ? "active" : ""}" data-select-network="${esc(p.id)}">
+          <div class="acc-name-row">
+            <span class="acc-name">${esc(p.name)}</span>
+            ${networkStatusBadge(p.status)}
+          </div>
+          <div class="acc-sub">${p.members.length} members · ${counts.done}/${p.tasks.length} tasks done${counts.running ? ` · ${counts.running} running` : ""}${counts.failed || counts.blocked ? ` · ${counts.failed + counts.blocked} need attention` : ""}</div>
+          <div class="acc-ops" data-stop-prop="1">
+            <div class="spacer"></div>
+            <button class="icon-op danger" data-delete-network="${esc(p.id)}" title="Delete project">${ICO.trash}</button>
+          </div>
+        </div>`;
+    }),
+  ].join("");
+  return `
+    <aside class="sidebar ${collapsedCls}">
+      <div class="sidebar-section-head">
+        <span class="sidebar-section-title">Muse Network</span>
+        <button class="btn xs" id="btn-new-network">${ICO.plus} New Project</button>
+      </div>
+      <div class="sidebar-body">
+        ${cards || `<div class="hint-text" style="padding:18px 8px;text-align:center">No projects yet.<br/>Connect several Muse accounts as a team: each member owns tasks, one integrator combines the work.</div>`}
+      </div>
+      <div class="sidebar-foot">
+        <span>${projects.length} projects · ${snapshot.accounts.length} accounts</span>
+      </div>
+    </aside>
+  `;
+}
+
+function renderNetworkStage(): string {
+  if (!snapshot) return "";
+  const draft = syncNetworkDraft();
+  if (!draft) {
+    return `
+      <main class="stage dotted">
+        <div class="atelier-empty">
+          <div class="atelier-card">
+            <div class="atelier-left">
+              <div class="atelier-kicker">MUSE NETWORK</div>
+              <h2>Run your Muse accounts as a project team</h2>
+              <p>Give each signed-in account a responsibility, split the goal into tasks with dependencies, and let ready tasks run in parallel in each member's dedicated project chat. One integrator combines everyone's outputs into the final result.</p>
+              <div class="atelier-actions">
+                <button class="btn primary" id="btn-new-network-empty">${ICO.plus} New Project</button>
+              </div>
+              <div class="hint-text">Results are captured back to the board as text; files or media a member creates stay in that member's chat.</div>
+            </div>
+          </div>
+        </div>
+      </main>`;
+  }
+  const live = networkLiveProject();
+  const status = live?.status ?? draft.status;
+  const isRunning = status === "running";
+  const isPaused = status === "paused";
+  const warnings = networkQuotaWarnings(draft, snapshot.accounts);
+  const validation = validateNetworkProject(draft, { forRun: true });
+  const planValidation = validateNetworkProject(draft, { forPlan: true });
+  const counts = networkTaskCounts(live ?? draft);
+  const enabledSkills = snapshot.skills.filter((s) => s.enabled);
+  const memberOptions = (selected: string) =>
+    draft.members
+      .map(
+        (m) =>
+          `<option value="${esc(m.accountId)}" ${m.accountId === selected ? "selected" : ""}>${esc(m.alias)} (${esc(m.role)})</option>`
+      )
+      .join("");
+  const skillCheckboxes = (
+    kind: "member" | "task",
+    ownerId: string,
+    selected: string[]
+  ) =>
+    enabledSkills.length === 0
+      ? `<span class="hint-text">No enabled skills in the library.</span>`
+      : enabledSkills
+          .map(
+            (s) => `<label class="net-skill-chip">
+              <input type="checkbox" data-net-skill="${kind}:${esc(ownerId)}:${esc(s.id)}" ${selected.includes(s.id) ? "checked" : ""} />
+              ${esc(s.name)}
+            </label>`
+          )
+          .join("");
+
+  const memberCards = snapshot.accounts
+    .map((acc) => {
+      const member = draft.members.find((m) => m.accountId === acc.id);
+      const warning = warnings.find((w) => w.accountId === acc.id);
+      return `
+      <div class="panel-card net-member ${member ? "" : "disabled-card"}">
+        <div class="field-row" style="align-items:center;gap:8px">
+          <label class="net-member-toggle">
+            <input type="checkbox" data-net-member="${esc(acc.id)}" ${member ? "checked" : ""} />
+            <strong>${esc(acc.alias)}</strong>
+          </label>
+          ${acc.authState === "logged_out" ? `<span class="badge danger">signed out</span>` : ""}
+          ${warning ? `<span class="badge ${warning.level === "blocked" ? "danger" : "warn"}" title="${esc(warning.message)}">${warning.level === "blocked" ? "blocked" : "low quota"}</span>` : ""}
+          <div class="spacer"></div>
+          ${
+            member
+              ? `<select class="input" data-net-role="${esc(acc.id)}" style="height:26px;font-size:11.5px;padding:0 6px">
+                  ${["worker", "integrator", "coordinator"]
+                    .map((r) => `<option value="${r}" ${member.role === r ? "selected" : ""}>${r}</option>`)
+                    .join("")}
+                </select>`
+              : ""
+          }
+        </div>
+        ${
+          member
+            ? `<input class="input" id="net-resp-${esc(acc.id)}" data-net-responsibility="${esc(acc.id)}" placeholder="Responsibility, e.g. Research and fact-checking" value="${esc(member.responsibility)}" style="margin-top:8px" />
+               <div class="net-skill-row"><span class="hint-text">Skills:</span>${skillCheckboxes("member", acc.id, member.skillIds)}</div>`
+            : `<div class="hint-text" style="margin-top:6px">Not on this team.</div>`
+        }
+      </div>`;
+    })
+    .join("");
+
+  const taskCards = draft.tasks
+    .map((task) => {
+      const liveTask = live?.tasks.find((t) => t.id === task.id);
+      const taskStatus = liveTask?.status ?? task.status;
+      const result = liveTask?.result ?? task.result;
+      const error = liveTask?.error ?? task.error;
+      const depOptions = draft.tasks
+        .filter((t) => t.id !== task.id)
+        .map(
+          (t) => `<label class="net-skill-chip">
+            <input type="checkbox" data-net-dep="${esc(task.id)}:${esc(t.id)}" ${task.dependsOn.includes(t.id) ? "checked" : ""} />
+            ${esc(t.title || "Untitled task")}
+          </label>`
+        )
+        .join("");
+      return `
+      <div class="panel-card net-task">
+        <div class="field-row" style="align-items:center;gap:8px">
+          <input class="input" id="net-task-title-${esc(task.id)}" data-net-task-title="${esc(task.id)}" placeholder="Task title" value="${esc(task.title)}" style="flex:1;font-weight:650" />
+          ${networkStatusBadge(taskStatus)}
+          <select class="input" data-net-task-assignee="${esc(task.id)}" style="height:26px;font-size:11.5px;padding:0 6px;max-width:190px">
+            <option value="">Unassigned</option>
+            ${memberOptions(task.assigneeAccountId)}
+          </select>
+          ${
+            taskStatus === "failed" || taskStatus === "blocked" || taskStatus === "done"
+              ? `<button class="btn xs" data-net-retry="${esc(task.id)}" ${live ? "" : "disabled"}>${ICO.refresh} Retry</button>`
+              : ""
+          }
+          ${
+            taskStatus === "failed" || taskStatus === "blocked"
+              ? `<button class="btn xs" data-net-reassign="${esc(task.id)}" title="Reassign to the selected member and reset to pending">Reassign</button>`
+              : ""
+          }
+          <button class="icon-op danger" data-net-delete-task="${esc(task.id)}" title="Delete task">${ICO.trash}</button>
+        </div>
+        <textarea class="textarea" id="net-task-inst-${esc(task.id)}" data-net-task-instructions="${esc(task.id)}" placeholder="Complete, self-contained instructions for the assignee" rows="3" style="margin-top:8px">${esc(task.instructions)}</textarea>
+        <div class="net-skill-row"><span class="hint-text">Depends on:</span>${depOptions || `<span class="hint-text">no other tasks</span>`}</div>
+        <div class="net-skill-row"><span class="hint-text">Skills:</span>${skillCheckboxes("task", task.id, task.skillIds)}</div>
+        ${error ? `<div class="net-task-error">${esc(error)}</div>` : ""}
+        ${result ? `<details class="net-result" ${taskStatus === "done" ? "open" : ""}><summary>Result (text captured from the member chat)</summary><pre>${esc(result)}</pre></details>` : ""}
+      </div>`;
+    })
+    .join("");
+
+  const activity = (live?.activityLog ?? draft.activityLog)
+    .slice(-40)
+    .reverse()
+    .map(
+      (entry) =>
+        `<div class="net-activity-row"><span class="hint-text">${esc(new Date(entry.atMs).toLocaleTimeString())}</span><span>${esc(entry.message)}</span></div>`
+    )
+    .join("");
+
+  return `
+    <main class="stage">
+      <div class="stage-body net-stage">
+        <div class="net-head">
+          <input class="input net-name" id="net-name" data-net-name="1" value="${esc(draft.name)}" placeholder="Project name" />
+          ${networkStatusBadge(status)}
+          ${networkDraftDirty ? `<span class="badge warn">unsaved changes</span>` : ""}
+          <div class="spacer"></div>
+          <button class="btn sm" id="btn-net-save">${ICO.pin} Save</button>
+          <button class="btn sm" id="btn-net-plan" ${planValidation.length ? `title="${esc(planValidation.join(" "))}"` : ""}>${ICO.sparkles} Auto-plan</button>
+          ${
+            isRunning
+              ? `<button class="btn sm" id="btn-net-pause">Pause</button>
+                 <button class="btn sm danger" id="btn-net-cancel">Cancel run</button>`
+              : isPaused
+                ? `<button class="btn sm primary" id="btn-net-resume">${ICO.play} Resume</button>
+                   <button class="btn sm danger" id="btn-net-cancel">Cancel run</button>`
+                : `<button class="btn sm primary" id="btn-net-run" ${validation.length ? `title="${esc(validation.join(" "))}"` : ""}>${ICO.play} Run project</button>`
+          }
+        </div>
+        <div class="hint-text net-limit-note">
+          Ready tasks dispatch in parallel into each member's dedicated project chat for this project.
+          Results are captured back as <strong>text only</strong> — files or media a member creates stay in that member's chat.
+          ${counts.running ? `${counts.running} task(s) running now.` : ""}
+        </div>
+        ${warnings.length ? `<div class="net-warnings">${warnings.map((w) => `<div class="${w.level === "blocked" ? "net-task-error" : "net-warning"}">${esc(w.message)}</div>`).join("")}</div>` : ""}
+        ${validation.length && !isRunning ? `<div class="hint-text">Before running: ${esc(validation.join(" "))}</div>` : ""}
+
+        <section class="panel-card">
+          <div class="panel-card-title">Project goal / brief</div>
+          <textarea class="textarea" id="net-goal" data-net-goal="1" rows="4" placeholder="What should the team produce? Include context, constraints, and what the final result must contain.">${esc(draft.goal)}</textarea>
+        </section>
+
+        <section>
+          <div class="net-section-head"><h3>Team members</h3><span class="hint-text">One integrator combines everyone's work. The optional coordinator proposes the task breakdown with Auto-plan.</span></div>
+          <div class="net-member-grid">${memberCards || `<div class="hint-text">Add and sign in to Muse accounts in the Workspace first.</div>`}</div>
+        </section>
+
+        <section>
+          <div class="net-section-head">
+            <h3>Task board</h3>
+            <span class="hint-text">${counts.done} done · ${counts.running} running · ${counts.pending} pending · ${counts.failed} failed · ${counts.blocked} blocked</span>
+            <div class="spacer"></div>
+            <button class="btn sm" id="btn-net-add-task">${ICO.plus} Add task</button>
+          </div>
+          <div class="net-task-list">${taskCards || `<div class="hint-text">No tasks yet. Add tasks manually, or pick a coordinator and use Auto-plan — proposed tasks land here as drafts for your review and never run automatically.</div>`}</div>
+        </section>
+
+        ${
+          live?.finalResult || draft.finalResult
+            ? `<section class="panel-card net-final">
+                <div class="panel-card-title">Final result (from the integrator)</div>
+                <pre>${esc(live?.finalResult || draft.finalResult)}</pre>
+              </section>`
+            : ""
+        }
+
+        <section class="panel-card">
+          <div class="panel-card-title">Activity</div>
+          <div class="net-activity">${activity || `<div class="hint-text">No activity yet.</div>`}</div>
+        </section>
+      </div>
+    </main>`;
+}
+
+function bindNetworkEvents(): void {
+  const draft = () => networkDraft;
+  document.querySelectorAll<HTMLElement>("[data-select-network]").forEach((el) => {
+    el.onclick = () => {
+      const id = el.dataset.selectNetwork!;
+      if (id === networkSelectedId) return;
+      if (networkDraftDirty && !confirm("Discard unsaved project changes?")) return;
+      networkSelectedId = id;
+      networkDraft = null;
+      networkDraftDirty = false;
+      render();
+    };
+  });
+  document.querySelectorAll<HTMLElement>("[data-delete-network]").forEach((el) => {
+    el.onclick = (e) => {
+      e.stopPropagation();
+      const id = el.dataset.deleteNetwork!;
+      const project = networkProjects().find((p) => p.id === id);
+      if (!confirm(`Delete project "${project?.name ?? id}"?`)) return;
+      void runAction(async () => {
+        const snap = await api.deleteNetworkProject(id);
+        if (networkSelectedId === id) {
+          networkSelectedId = "";
+          networkDraft = null;
+          networkDraftDirty = false;
+        }
+        return snap;
+      });
+    };
+  });
+  document.getElementById("btn-new-network")?.addEventListener("click", () => {
+    void createNetworkProjectDraft();
+  });
+  document.getElementById("btn-new-network-empty")?.addEventListener("click", () => {
+    void createNetworkProjectDraft();
+  });
+  document.getElementById("btn-net-save")?.addEventListener("click", () => {
+    void saveNetworkDraft();
+  });
+  document.getElementById("btn-net-run")?.addEventListener("click", () => {
+    void (async () => {
+      if (!draft()) return;
+      const errors = validateNetworkProject(draft()!, { forRun: true });
+      if (errors.length) {
+        showToast(errors.join(" "), true);
+        return;
+      }
+      if (networkDraftDirty && !(await saveNetworkDraft())) return;
+      await runAction(
+        () => api.runNetworkProject(networkSelectedId),
+        "Project run started — ready tasks are dispatching to member chats"
+      );
+      render();
+    })();
+  });
+  document.getElementById("btn-net-plan")?.addEventListener("click", () => {
+    void (async () => {
+      if (!draft()) return;
+      const errors = validateNetworkProject(draft()!, { forPlan: true });
+      if (errors.length) {
+        showToast(errors.join(" "), true);
+        return;
+      }
+      if (networkDraftDirty && !(await saveNetworkDraft())) return;
+      await runAction(
+        () => api.planNetworkProject(networkSelectedId),
+        "Auto-plan started — the coordinator is drafting a task breakdown for your review"
+      );
+      render();
+    })();
+  });
+  const control = (action: "pause" | "resume" | "cancel") => () => {
+    void runAction(() => api.controlNetworkProject(networkSelectedId, action)).then(() =>
+      render()
+    );
+  };
+  document.getElementById("btn-net-pause")?.addEventListener("click", control("pause"));
+  document.getElementById("btn-net-resume")?.addEventListener("click", control("resume"));
+  document.getElementById("btn-net-cancel")?.addEventListener("click", () => {
+    if (!confirm("Cancel this run? Running tasks will be marked blocked and can be retried.")) return;
+    control("cancel")();
+  });
+  document.getElementById("btn-net-add-task")?.addEventListener("click", () => {
+    const d = draft();
+    if (!d) return;
+    d.tasks.push({
+      id: newNetworkId("task"),
+      title: "",
+      instructions: "",
+      assigneeAccountId: d.members.find((m) => m.role === "worker")?.accountId ?? d.members[0]?.accountId ?? "",
+      dependsOn: [],
+      status: "pending",
+      result: "",
+      error: "",
+      skillIds: [],
+    });
+    markNetworkDirty();
+    render();
+  });
+
+  // Editor fields update the draft in place; structural changes re-render.
+  document.querySelectorAll<HTMLInputElement>("[data-net-name]").forEach((el) => {
+    el.oninput = () => {
+      if (draft()) draft()!.name = el.value;
+      markNetworkDirty();
+    };
+  });
+  document.querySelectorAll<HTMLTextAreaElement>("[data-net-goal]").forEach((el) => {
+    el.oninput = () => {
+      if (draft()) draft()!.goal = el.value;
+      markNetworkDirty();
+    };
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-net-member]").forEach((el) => {
+    el.onchange = () => {
+      const d = draft();
+      if (!d) return;
+      const accountId = el.dataset.netMember!;
+      if (el.checked) {
+        const acc = snapshot?.accounts.find((a) => a.id === accountId);
+        d.members.push({
+          accountId,
+          alias: acc?.alias ?? accountId,
+          responsibility: "",
+          role: d.members.some((m) => m.role === "integrator") ? "worker" : "integrator",
+          skillIds: [],
+        });
+      } else {
+        d.members = d.members.filter((m) => m.accountId !== accountId);
+      }
+      markNetworkDirty();
+      render();
+    };
+  });
+  document.querySelectorAll<HTMLSelectElement>("[data-net-role]").forEach((el) => {
+    el.onchange = () => {
+      const d = draft();
+      const member = d?.members.find((m) => m.accountId === el.dataset.netRole);
+      if (!d || !member) return;
+      const role = el.value as NetworkMember["role"];
+      // Keep exactly one integrator / coordinator in the editor.
+      if (role !== "worker") {
+        for (const m of d.members) if (m.role === role) m.role = "worker";
+      }
+      member.role = role;
+      markNetworkDirty();
+      render();
+    };
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-net-responsibility]").forEach((el) => {
+    el.oninput = () => {
+      const member = draft()?.members.find((m) => m.accountId === el.dataset.netResponsibility);
+      if (member) member.responsibility = el.value;
+      markNetworkDirty();
+    };
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-net-skill]").forEach((el) => {
+    el.onchange = () => {
+      const d = draft();
+      if (!d) return;
+      const [kind, ownerId, skillId] = (el.dataset.netSkill ?? "").split(":");
+      const owner =
+        kind === "member"
+          ? d.members.find((m) => m.accountId === ownerId)
+          : d.tasks.find((t) => t.id === ownerId);
+      if (!owner) return;
+      owner.skillIds = el.checked
+        ? [...new Set([...owner.skillIds, skillId])].slice(0, 8)
+        : owner.skillIds.filter((id) => id !== skillId);
+      markNetworkDirty();
+    };
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-net-task-title]").forEach((el) => {
+    el.oninput = () => {
+      const task = draft()?.tasks.find((t) => t.id === el.dataset.netTaskTitle);
+      if (task) task.title = el.value;
+      markNetworkDirty();
+    };
+  });
+  document.querySelectorAll<HTMLTextAreaElement>("[data-net-task-instructions]").forEach((el) => {
+    el.oninput = () => {
+      const task = draft()?.tasks.find((t) => t.id === el.dataset.netTaskInstructions);
+      if (task) task.instructions = el.value;
+      markNetworkDirty();
+    };
+  });
+  document.querySelectorAll<HTMLSelectElement>("[data-net-task-assignee]").forEach((el) => {
+    el.onchange = () => {
+      const task = draft()?.tasks.find((t) => t.id === el.dataset.netTaskAssignee);
+      if (task) task.assigneeAccountId = el.value;
+      markNetworkDirty();
+    };
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-net-dep]").forEach((el) => {
+    el.onchange = () => {
+      const d = draft();
+      if (!d) return;
+      const [taskId, depId] = (el.dataset.netDep ?? "").split(":");
+      const task = d.tasks.find((t) => t.id === taskId);
+      if (!task) return;
+      task.dependsOn = el.checked
+        ? [...new Set([...task.dependsOn, depId])]
+        : task.dependsOn.filter((id) => id !== depId);
+      const cycle = findDependencyCycle(d.tasks);
+      if (cycle.length) {
+        task.dependsOn = task.dependsOn.filter((id) => id !== depId);
+        el.checked = false;
+        showToast("That dependency would create a cycle; it was not added.", true);
+        return;
+      }
+      markNetworkDirty();
+    };
+  });
+  document.querySelectorAll<HTMLElement>("[data-net-delete-task]").forEach((el) => {
+    el.onclick = () => {
+      const d = draft();
+      if (!d) return;
+      const taskId = el.dataset.netDeleteTask!;
+      d.tasks = d.tasks.filter((t) => t.id !== taskId);
+      for (const t of d.tasks) t.dependsOn = t.dependsOn.filter((id) => id !== taskId);
+      markNetworkDirty();
+      render();
+    };
+  });
+  document.querySelectorAll<HTMLElement>("[data-net-retry]").forEach((el) => {
+    el.onclick = () => {
+      void (async () => {
+        if (networkDraftDirty && !(await saveNetworkDraft())) return;
+        await runAction(
+          () => api.controlNetworkProject(networkSelectedId, "retryTask", el.dataset.netRetry!),
+          "Task queued for retry"
+        );
+        networkDraftDirty = false;
+        networkDraft = null;
+        render();
+      })();
+    };
+  });
+  document.querySelectorAll<HTMLElement>("[data-net-reassign]").forEach((el) => {
+    el.onclick = () => {
+      const taskId = el.dataset.netReassign!;
+      const select = document.querySelector<HTMLSelectElement>(
+        `[data-net-task-assignee="${CSS.escape(taskId)}"]`
+      );
+      const accountId = select?.value ?? "";
+      if (!accountId) {
+        showToast("Choose a team member in the assignee dropdown first.", true);
+        return;
+      }
+      void (async () => {
+        if (networkDraftDirty && !(await saveNetworkDraft())) return;
+        await runAction(
+          () =>
+            api.controlNetworkProject(networkSelectedId, "reassignTask", taskId, accountId),
+          "Task reassigned and reset to pending"
+        );
+        networkDraftDirty = false;
+        networkDraft = null;
+        render();
+      })();
+    };
+  });
 }
 
 function renderSidebar(): string {
@@ -2888,14 +3554,14 @@ function renderSidebar(): string {
   const noticeHtml = hideSidebarNotice
     ? ""
     : localToast
-      ? `<div class="notice-bar ${localToast.isError ? "error" : ""}">
+      ? `<div class="notice-bar ${toastNeedsAnim ? "toast-in " : ""}${localToast.isError ? "error" : ""}">
           <span class="notice-bar-text">${esc(localToast.text)}</span>
-          <button class="notice-bar-close" id="btn-dismiss-notice" title="关闭提示">${ICO.close}</button>
+          <button class="notice-bar-close" id="btn-dismiss-notice" title="Dismiss">${ICO.close}</button>
         </div>`
       : showSnapshotNotice
         ? `<div class="notice-bar">
             <span class="notice-bar-text">${esc(snapshot.notice!)}</span>
-            <button class="notice-bar-close" id="btn-dismiss-notice" title="关闭提示">${ICO.close}</button>
+            <button class="notice-bar-close" id="btn-dismiss-notice" title="Dismiss">${ICO.close}</button>
           </div>`
         : "";
 
@@ -2937,11 +3603,11 @@ function renderSidebar(): string {
     const tagBarHtml =
       allTags.length > 0 || cooldownCount > 0 || snapshot.accounts.length >= 4
         ? `<div class="tag-filter-row">
-            <button class="tag-chip ${selectedAccountTag === "" ? "active" : ""}" data-filter-tag="">${bi("全部", "All")}</button>
-            <button class="tag-chip ${selectedAccountTag === "__available__" ? "active" : ""}" data-filter-tag="__available__">${bi("可用", "Ready")}</button>
+            <button class="tag-chip ${selectedAccountTag === "" ? "active" : ""}" data-filter-tag="">All</button>
+            <button class="tag-chip ${selectedAccountTag === "__available__" ? "active" : ""}" data-filter-tag="__available__">Ready</button>
             ${
               cooldownCount > 0
-                ? `<button class="tag-chip ${selectedAccountTag === "__video_cooldown__" ? "active" : ""}" data-filter-tag="__video_cooldown__">${bi(`冷却 ${cooldownCount}`, `CD ${cooldownCount}`)}</button>`
+                ? `<button class="tag-chip ${selectedAccountTag === "__video_cooldown__" ? "active" : ""}" data-filter-tag="__video_cooldown__">${`CD ${cooldownCount}`}</button>`
                 : ""
             }
             ${allTags.map((t) => `<button class="tag-chip ${selectedAccountTag === t ? "active" : ""}" data-filter-tag="${esc(t)}">${esc(t)}</button>`).join("")}
@@ -2950,9 +3616,9 @@ function renderSidebar(): string {
 
     const cards =
       snapshot.accounts.length === 0
-        ? `<div class="hint-text" style="padding:18px 8px;text-align:center">暂无 Muse 账号。<br/>点击右上角「添加账号」开始使用。</div>`
+        ? `<div class="hint-text" style="padding:18px 8px;text-align:center">No Muse accounts yet.<br/>Click "Add Account" in the top-right to get started.</div>`
         : filtered.length === 0
-          ? `<div class="hint-text" style="padding:16px 8px;text-align:center">未找到匹配的账号。</div>`
+          ? `<div class="hint-text" style="padding:16px 8px;text-align:center">No matching accounts found.</div>`
           : filtered.map(({ acc, idx }) => renderAccountCard(acc, idx, videoCooldowns, allChecks, restrictedMap)).join("");
 
     const bgPendingAuth = snapshot.accounts.filter(
@@ -2962,14 +3628,14 @@ function renderSidebar(): string {
     );
     const pendingAuthBanner =
       bgPendingAuth.length > 0
-        ? `<button class="auth-alert-banner" data-select-account="${esc(bgPendingAuth[0].id)}" title="点击立即切换到该账号处理确认">
+        ? `<button class="auth-alert-banner" data-select-account="${esc(bgPendingAuth[0].id)}" title="Click to open this account and review approval">
             <span class="auth-alert-dot"></span>
             <span class="auth-alert-text">${
               bgPendingAuth.length === 1
-                ? `「${esc(bgPendingAuth[0].alias)}」等待确认 / 批准`
-                : `${bgPendingAuth.length} 个账号等待确认：${bgPendingAuth.slice(0, 2).map((a) => esc(a.alias)).join("、")}`
+                ? `"${esc(bgPendingAuth[0].alias)}" awaiting approval`
+                : `${bgPendingAuth.length} account(s) awaiting approval: ${bgPendingAuth.slice(0, 2).map((a) => esc(a.alias)).join(", ")}`
             }</span>
-            <span class="auth-alert-go">前往 →</span>
+            <span class="auth-alert-go">Open →</span>
           </button>`
         : "";
 
@@ -2978,10 +3644,10 @@ function renderSidebar(): string {
         <div class="sidebar-top">
           <div class="search-box">
             <span class="search-box-ico">${ICO.search}</span>
-            <input class="search-input" id="account-search-input" placeholder="筛选账号 / 邮箱 / 标签…" value="${esc(accountSearch)}" />
+            <input class="search-input" id="account-search-input" placeholder="Filter accounts / email / tags…" value="${esc(accountSearch)}" />
           </div>
-          <button class="icon-op ${pipelineState.running ? "active" : ""}" id="btn-open-pipeline" title="${bi("多号生产线（批量视频/内容队列派发）", "Batch Production Pipeline (Multi-Account Queue)")}">${ICO.pipeline}</button>
-          <button class="icon-op" id="btn-refresh-all" title="刷新所有账号额度">${ICO.refresh}</button>
+          <button class="icon-op ${pipelineState.running ? "active" : ""}" id="btn-open-pipeline" title="Batch Production Pipeline (Multi-Account Queue)">${ICO.pipeline}</button>
+          <button class="icon-op" id="btn-refresh-all" title="Refresh all account quotas">${ICO.refresh}</button>
         </div>
         ${tagBarHtml}
         ${renderSidebarPipelinePill()}
@@ -2991,8 +3657,8 @@ function renderSidebar(): string {
         ${renderSidebarDownloadPill()}
         ${renderSidebarCommunityBanner()}
         <div class="sidebar-foot">
-          <span>${snapshot.accounts.length} 账号 · ${snapshot.warmAccountIds.length} 已预热</span>
-          <button class="sidebar-foot-link" data-nav="sync" title="${bi("一键导出全部账号加密备份，迁移到另一台电脑", "Export encrypted backup of all accounts to migrate to another device")}">${ICO.sync} ${bi("备份/迁移", "Backup")}</button>
+          <span>${snapshot.accounts.length} accounts · ${snapshot.warmAccountIds.length} warm</span>
+          <button class="sidebar-foot-link" data-nav="sync" title="Export encrypted backup of all accounts to migrate to another device">${ICO.sync} Backup</button>
         </div>
       </aside>
     `;
@@ -3001,30 +3667,30 @@ function renderSidebar(): string {
   if (snapshot.activeSection === "groups") {
     const groupCards =
       snapshot.groupChats.length === 0
-        ? `<div class="hint-text" style="padding:18px 8px;text-align:center">暂无群聊。<br/>将多个 Muse 账号或外部 Agent 拉入同一群聊协作。</div>`
+        ? `<div class="hint-text" style="padding:18px 8px;text-align:center">No group chats yet.<br/>Bring multiple Muse accounts and external agents into one collaborative group chat.</div>`
         : snapshot.groupChats
             .map((g) => {
               const active = snapshot!.activeGroupId === g.id;
               const modeLabel =
                 g.workflowMode === "commander"
-                  ? bi("指挥官", "Commander")
+                  ? "Commander"
                   : g.workflowMode === "review"
-                    ? bi("评审流", "Review")
+                    ? "Review"
                     : g.workflowMode === "a2a_relay"
-                      ? bi("A2A接力", "A2A")
-                      : bi("并行", "Parallel");
+                      ? "A2A"
+                      : "Parallel";
               return `
                 <div class="acc-card ${active ? "active" : ""}" data-select-group="${esc(g.id)}">
                   <div class="acc-name-row">
                     <span class="acc-name">${esc(g.name)}</span>
                     <span class="badge">${modeLabel}</span>
-                    <span class="badge muted">${g.members.length}人</span>
+                    <span class="badge muted">${g.members.length} members</span>
                   </div>
-                  <div class="acc-sub">${g.messages.length} 条消息 · ${g.sharedSkills.filter((s) => s.enabled).length} 技能已启用</div>
+                  <div class="acc-sub">${g.messages.length} messages · ${g.sharedSkills.filter((s) => s.enabled).length} skills enabled</div>
                   <div class="acc-ops" data-stop-prop="1">
-                    <button class="btn xs ghost" data-edit-group="${esc(g.id)}">${ICO.edit} 成员</button>
+                    <button class="btn xs ghost" data-edit-group="${esc(g.id)}">${ICO.edit} Members</button>
                     <div class="spacer"></div>
-                    <button class="icon-op danger" data-delete-group="${esc(g.id)}" title="删除群聊">${ICO.trash}</button>
+                    <button class="icon-op danger" data-delete-group="${esc(g.id)}" title="Delete group chat">${ICO.trash}</button>
                   </div>
                 </div>
               `;
@@ -3034,17 +3700,21 @@ function renderSidebar(): string {
     return `
       <aside class="sidebar ${collapsedCls}">
         <div class="sidebar-section-head">
-          <span class="sidebar-section-title">群聊列表</span>
+          <span class="sidebar-section-title">Group Chats</span>
           <button class="btn xs" id="btn-manage-ext">${ICO.terminal} API/CLI (${snapshot.externalAgents.length})</button>
         </div>
         ${noticeHtml}
         <div class="sidebar-body">${groupCards}</div>
         ${renderSidebarDownloadPill()}
         <div class="sidebar-foot">
-          <span>${snapshot.groupChats.length} 群聊 · ${snapshot.externalAgents.length} 外部成员</span>
+          <span>${snapshot.groupChats.length} groups · ${snapshot.externalAgents.length} external</span>
         </div>
       </aside>
     `;
+  }
+
+  if (snapshot.activeSection === "network") {
+    return renderNetworkSidebar();
   }
 
   // skills_plugins
@@ -3053,36 +3723,33 @@ function renderSidebar(): string {
   return `
     <aside class="sidebar ${collapsedCls}">
       <div class="sidebar-section-head">
-        <span class="sidebar-section-title">${bi("扩展分类", "Extensions")}</span>
+        <span class="sidebar-section-title">Extensions</span>
       </div>
       ${noticeHtml}
       <div class="sidebar-body">
         <button class="sidebar-nav-item ${skillsTab === "skills" ? "active" : ""}" data-sp-tab="skills">
-          <span class="sidebar-nav-left">${ICO.book}<span>${bi("Skill 技能库", "Skills Library")}</span></span>
+          <span class="sidebar-nav-left">${ICO.book}<span>Skills Library</span></span>
           <span class="badge muted">${enabledSkills}/${snapshot.skills.length}</span>
         </button>
         <button class="sidebar-nav-item ${skillsTab === "sync_hub" ? "active" : ""}" data-sp-tab="sync_hub">
-          <span class="sidebar-nav-left">${ICO.sync}<span>${bi("跨号能力同步", "Skill & MCP Sync")}</span></span>
+          <span class="sidebar-nav-left">${ICO.sync}<span>Skill & MCP Sync</span></span>
           <span class="badge muted">${sharedCapabilities.length}</span>
         </button>
         <button class="sidebar-nav-item ${skillsTab === "plugins" ? "active" : ""}" data-sp-tab="plugins">
-          <span class="sidebar-nav-left">${ICO.puzzle}<span>${bi("Muse 插件管理", "Plugins")}</span></span>
+          <span class="sidebar-nav-left">${ICO.puzzle}<span>Plugins</span></span>
           <span class="badge muted">${enabledPlugins}/${snapshot.plugins.length}</span>
         </button>
         <div class="divider-h"></div>
-        <span class="sidebar-section-title" style="padding:2px 4px">${bi("快捷操作", "Quick Actions")}</span>
-        <button class="btn sm" id="btn-new-skill" style="justify-content:flex-start">${ICO.plus} ${bi("新建自定义 Skill", "New Custom Skill")}</button>
-        <button class="btn sm" id="btn-import-skill-md" style="justify-content:flex-start">${ICO.fileText} ${bi("导入 SKILL.md 文件", "Import SKILL.md")}</button>
-        <button class="btn sm" id="btn-scan-skill-dir" style="justify-content:flex-start">${ICO.folder} ${bi("扫描本地 Skills 目录", "Scan Local Folder")}</button>
-        <button class="btn sm" id="btn-install-plugin" style="justify-content:flex-start">${ICO.zap} ${bi("安装自定义插件 JSON", "Install Plugin JSON")}</button>
-        <button class="btn sm" id="btn-import-plugin-file" style="justify-content:flex-start">${ICO.upload} ${bi("从文件导入插件", "Import Plugin File")}</button>
+        <span class="sidebar-section-title" style="padding:2px 4px">Quick Actions</span>
+        <button class="btn sm" id="btn-new-skill" style="justify-content:flex-start">${ICO.plus} New Custom Skill</button>
+        <button class="btn sm" id="btn-import-skill-md" style="justify-content:flex-start">${ICO.fileText} Import SKILL.md</button>
+        <button class="btn sm" id="btn-scan-skill-dir" style="justify-content:flex-start">${ICO.folder} Scan Local Folder</button>
+        <button class="btn sm" id="btn-install-plugin" style="justify-content:flex-start">${ICO.zap} Install Plugin JSON</button>
+        <button class="btn sm" id="btn-import-plugin-file" style="justify-content:flex-start">${ICO.upload} Import Plugin File</button>
         <div class="panel-card" style="margin-top:auto;padding:12px">
-          <div class="panel-card-title" style="font-size:12px">${ICO.sparkles} ${bi("使用提示", "Tips")}</div>
+          <div class="panel-card-title" style="font-size:12px">${ICO.sparkles} Tips</div>
           <div class="hint-text">
-            ${bi(
-              "• 在 Muse 输入框输入 <code>/slug</code> 可直接呼出 Skill 快捷补全。<br/>• 「跨号能力同步」可盘点当前号的 Skill/MCP 并一键同步给其他账号。",
-              "• Type <code>/slug</code> in Muse composer for quick Skill autocomplete.<br/>• Use Skill & MCP Sync to audit one account and batch-sync to others."
-            )}
+            • Type <code>/slug</code> in Muse composer for quick Skill autocomplete.<br/>• Use Skill & MCP Sync to audit one account and batch-sync to others.
           </div>
         </div>
       </div>
@@ -3101,20 +3768,20 @@ function renderAccountsStage(): string {
           <div class="atelier-card">
             <div class="atelier-left">
               <div class="atelier-emblem">${BRAND_LOGO_SVG}</div>
-              <div class="atelier-kicker">MUSE SWITCHER · MACOS NATIVE</div>
-              <h2>在一个桌面里，<br/>并行驾驭多个 Muse</h2>
-              <p>告别浏览器反复扫码与 Cookie 串号。为每个 Meta Muse 账号分配独立 WebKit 容器、独立代理与额度探测，同时支持多号群聊与 SKILL.md 扩展。</p>
+              <div class="atelier-kicker">MUSE MANAGER · ${isWinPlatform() ? "WINDOWS NATIVE" : "MACOS NATIVE"}</div>
+              <h2>In one desktop app,<br/>Command Multiple Muse Accounts</h2>
+              <p>No more repeated logins or cookie mix-ups. Every Meta Muse account runs in its own isolated container with dedicated proxy, live quota tracking, multi-account group chat, and SKILL.md support.</p>
               <div class="atelier-actions">
-                <button class="btn primary" id="btn-empty-add">${ICO.plus} 登录或导入 Muse 账号</button>
-                <button class="btn" id="btn-empty-legacy">${ICO.upload} 迁移旧版扩展备份</button>
+                <button class="btn primary" id="btn-empty-add">${ICO.plus} Sign In or Import Muse Account</button>
+                <button class="btn" id="btn-empty-legacy">${ICO.upload} Migrate Legacy Backup</button>
               </div>
               <div class="hint-text" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <span>当前版本 v${esc(snapshot?.appVersion || "1.6.8")}</span>
+                <span>Current version v${esc(snapshot?.appVersion || "1.9.9-custom.1")}</span>
                 <span>·</span>
-                <button class="btn xs ghost" id="btn-empty-check-update" style="padding:1px 6px">检查更新</button>
+                <button class="btn xs ghost" id="btn-empty-check-update" style="padding:1px 6px">Check for Updates</button>
                 <span>·</span>
-                <button class="btn xs ghost" data-open-url="${GITHUB_REPO_URL}" title="喜欢请在 GitHub 点个 Star" style="padding:1px 6px">${ICO.github} Star</button>
-                <button class="btn xs ghost" data-open-url="${GITHUB_ISSUE_URL}" title="需要更多功能？请提 Issue" style="padding:1px 6px">${ICO.messageCircle} 反馈</button>
+                <button class="btn xs ghost" data-open-url="${GITHUB_REPO_URL}" title="Star on GitHub" style="padding:1px 6px">${ICO.github} Star</button>
+                <button class="btn xs ghost" data-open-url="${GITHUB_ISSUE_URL}" title="Feature request or bug? Open an Issue" style="padding:1px 6px">${ICO.messageCircle} Feedback</button>
               </div>
             </div>
             <div class="atelier-right">
@@ -3122,30 +3789,30 @@ function renderAccountsStage(): string {
                 <div class="atelier-step">
                   <div class="step-num">01</div>
                   <div>
-                    <strong>原生容器隔离</strong>
-                    <span>每个账号独占独立 WKWebsiteDataStore、Cookie、代理与时区，无刷新秒切不串号。</span>
+                    <strong>Native Container Isolation</strong>
+                    <span>Dedicated storage, cookies, proxy, and timezone per account for instant switching.</span>
                   </div>
                 </div>
                 <div class="atelier-step">
                   <div class="step-num">02</div>
                   <div>
-                    <strong>多号协同群聊</strong>
-                    <span>将多个 Muse 与外部 API/CLI 拉入同一群聊，支持并行讨论、评审流与按额度智能选号。</span>
+                    <strong>Multi-Account Group Chat</strong>
+                    <span>Collaborate across Muse accounts and external API/CLI agents with parallel, review pipeline, and quota-aware routing.</span>
                   </div>
                 </div>
                 <div class="atelier-step">
                   <div class="step-num">03</div>
                   <div>
-                    <strong>技能与插件工作流</strong>
-                    <span>兼容标准 SKILL.md、页内 /slash 技能补全、工具权限自动审批与对话一键导出。</span>
+                    <strong>Skills & Plugins Workflow</strong>
+                    <span>SKILL.md library, in-page /slash completion, auto-approve permissions, and Markdown export.</span>
                   </div>
                 </div>
               </div>
               <div class="atelier-shortcuts">
-                <span>快捷键：</span>
-                <span class="kbd" style="margin-left:0">${modKeyLabel()}1–9 切号</span>
-                <span class="kbd" style="margin-left:0">${modKeyLabel()}[ / ] 上下号</span>
-                <span class="kbd" style="margin-left:0">${modKeyLabel()}\\ 侧栏</span>
+                <span>Shortcuts:</span>
+                <span class="kbd" style="margin-left:0">${modKeyLabel()}1–9 Switch</span>
+                <span class="kbd" style="margin-left:0">${modKeyLabel()}[ / ] Prev/Next</span>
+                <span class="kbd" style="margin-left:0">${modKeyLabel()}\\ Sidebar</span>
               </div>
             </div>
           </div>
@@ -3169,9 +3836,9 @@ function renderAccountsStage(): string {
     <main class="stage">
       <div class="subbar">
         <div class="nav-icon-group">
-          <button class="icon-op" id="btn-muse-back" title="后退">${ICO.arrowLeft}</button>
-          <button class="icon-op" id="btn-muse-forward" title="前进">${ICO.arrowRight}</button>
-          <button class="icon-op" id="btn-muse-home" title="新建对话 / 回到 Muse 首页">${ICO.home}</button>
+          <button class="icon-op" id="btn-muse-back" title="Back">${ICO.arrowLeft}</button>
+          <button class="icon-op" id="btn-muse-forward" title="Forward">${ICO.arrowRight}</button>
+          <button class="icon-op" id="btn-muse-home" title="New Chat / Muse Home">${ICO.home}</button>
         </div>
         <div class="acc-avatar ${acc.avatarUrl ? "has-photo" : ""}" style="width:22px;height:22px;border-radius:6px;font-size:10.5px;${acc.avatarUrl ? "" : `background:${grad}`}">
           ${acc.avatarUrl ? `<img src="${esc(acc.avatarUrl)}" alt="" draggable="false" />` : esc(initial)}
@@ -3180,18 +3847,15 @@ function renderAccountsStage(): string {
         ${acc.proxyUrl ? `<span class="badge muted">${esc(maskProxyUrl(acc.proxyUrl))}</span>` : ""}
         ${
           (snapshot.accountErrors || []).some((e) => e.accountId === acc.id)
-            ? `<button class="btn xs danger" id="btn-recover-active-container" title="${esc((snapshot.accountErrors || []).find((e) => e.accountId === acc.id)?.message || "")}">${ICO.refresh} ${bi("容器异常 · 一键自愈", "Recover Container")}</button>`
+            ? `<button class="btn xs danger" id="btn-recover-active-container" title="${esc((snapshot.accountErrors || []).find((e) => e.accountId === acc.id)?.message || "")}">${ICO.refresh} Recover Container</button>`
             : ""
         }
         <div class="spacer"></div>
-        <button class="btn sm" id="btn-open-quick-send-subbar" title="${esc(bi(`桌面快发与截屏直投 (全局热键 ${formatHotkeyDisplay(snapshot.settings.quickSendHotkey, IS_MAC)})`, `Quick Send & Screen Capture (Global ${formatHotkeyDisplay(snapshot.settings.quickSendHotkey, IS_MAC)})`))} ">${ICO.send} ${bi("快发", "Quick")}</button>
-        <button class="btn sm ${pipelineState.running ? "primary" : ""}" id="btn-open-pipeline-subbar" title="${bi("打开多号生产线（批量视频/内容队列派发）", "Open Batch Production Pipeline")}">${ICO.pipeline} ${
+        <button class="btn sm" id="btn-open-quick-send-subbar" title="${esc(`Quick Send & Screen Capture (Global ${formatHotkeyDisplay(snapshot.settings.quickSendHotkey, IS_MAC)})`)} ">${ICO.send} Quick</button>
+        <button class="btn sm ${pipelineState.running ? "primary" : ""}" id="btn-open-pipeline-subbar" title="Open Batch Production Pipeline">${ICO.pipeline} ${
           pipelineState.tasks.length > 0
-            ? bi(
-                `生产线 ${pipelineState.tasks.filter((t) => t.status === "done").length}/${pipelineState.tasks.length}`,
-                `Pipeline ${pipelineState.tasks.filter((t) => t.status === "done").length}/${pipelineState.tasks.length}`
-              )
-            : bi("生产线", "Pipeline")
+            ? `Pipeline ${pipelineState.tasks.filter((t) => t.status === "done").length}/${pipelineState.tasks.length}`
+            : "Pipeline"
         }</button>
         ${(() => {
           if (!hasMultipleAccounts) return "";
@@ -3209,36 +3873,38 @@ function renderAccountsStage(): string {
             : null;
           return `${
             videoReadyCandidate
-              ? `<button class="btn sm warn-soft" id="btn-switch-video-ready" data-target-account="${esc(videoReadyCandidate.id)}" title="${esc(bi(`当前账号处于视频冷却中，一键切到可用视频号「${videoReadyCandidate.alias}」`, `Current account is in video cooldown — switch to ${videoReadyCandidate.alias}`))}">🎬 ${bi("切可用视频号", "Video-Ready")}</button>`
+              ? `<button class="btn sm warn-soft" id="btn-switch-video-ready" data-target-account="${esc(videoReadyCandidate.id)}" title="${esc(`Current account is in video cooldown — switch to ${videoReadyCandidate.alias}`)}">🎬 Video-Ready</button>`
               : ""
-          }<button class="btn sm ${isQuotaTight ? "warn-soft" : ""}" id="btn-switch-best-quota" title="自动切换到剩余额度最充裕的账号">${ICO.zap} ${isQuotaTight ? "额度将满 · 切充裕号" : "最充裕号"}</button>
-               <button class="btn sm" id="btn-continue-best" title="提取当前对话上下文，切到额度最充裕账号继续聊">${ICO.cornerUpRight} 续聊</button>`;
+          }<button class="btn sm ${isQuotaTight ? "warn-soft" : ""}" id="btn-switch-best-quota" title="Switch to Account with Most Quota">${ICO.zap} ${isQuotaTight ? "Quota Low · Switch" : "Best Quota"}</button>
+               <button class="btn sm" id="btn-continue-best" title="Continue Conversation on Best-Quota Account">${ICO.cornerUpRight} Handoff</button>
+               <button class="btn sm" id="btn-transfer-chat" ${transferInFlight ? "disabled" : ""} title="${transferInFlight ? "Chat transfer in progress…" : "Transfer this chat to another account: exports this chat in full, then imports it into a new chat in the account you choose"}">${ICO.swap} ${transferInFlight ? "Transferring…" : "Transfer"}</button>`;
         })()}
-        <button class="btn sm" id="btn-open-spaces" title="打开 Muse Spaces">${ICO.layout} Spaces</button>
-        <button class="btn sm" id="btn-handoff-space" title="${bi("跨号打开当前页面或 Shared Space（零好友关联）", "Open current page or Shared Space in another account")}">${ICO.share} ${bi("空间接力", "Space Handoff")}</button>
-        <button class="btn sm" id="btn-export-md" title="导出当前 Muse 对话为 Markdown">${ICO.download} 导出</button>
-        <button class="btn sm" id="btn-refresh-cur-quota" title="同步当前账号额度">${ICO.zap} 额度</button>
-        <button class="icon-op" id="btn-muse-copy-url" title="复制当前页面链接">${ICO.link}</button>
-        <button class="icon-op" id="btn-reload-muse" title="刷新当前页面">${ICO.refresh}</button>
+        <button class="btn sm" id="btn-open-skill-picker" ${skillAttachInFlight ? "disabled" : ""} title="${skillAttachInFlight ? "Attaching skills to the chat…" : "Attach skill file(s) from your Skill Library to this chat with a training prompt"}">${ICO.sparkles} ${skillAttachInFlight ? "Attaching…" : "Skills"}</button>
+        <button class="btn sm" id="btn-open-spaces" title="Open Muse Spaces">${ICO.layout} Spaces</button>
+        <button class="btn sm" id="btn-handoff-space" title="Open current page or Shared Space in another account">${ICO.share} Space Handoff</button>
+        <button class="btn sm" id="btn-export-md" title="Export Conversation as Markdown">${ICO.download} Export</button>
+        <button class="btn sm" id="btn-refresh-cur-quota" title="Sync Account Quota">${ICO.zap} Quota</button>
+        <button class="icon-op" id="btn-muse-copy-url" title="Copy Current URL">${ICO.link}</button>
+        <button class="icon-op" id="btn-reload-muse" title="Reload Current Page">${ICO.refresh}</button>
       </div>
       <div class="prompt-bar">
-        <span class="prompt-bar-label">${ICO.sparkles} 常用指令</span>
+        <span class="prompt-bar-label">${ICO.sparkles} Quick Prompts</span>
         ${
           isSplitViewActive()
-            ? `<button class="prompt-dual-toggle ${splitDualSend ? "active" : ""}" id="btn-toggle-split-dual" title="${bi("开启后点击常用指令或 Skill 将同时填入左右两个账号", "Send prompts/skills to both split panes")}">${ICO.columns} ${splitDualSend ? bi("双号同发", "Both Panes") : bi("仅左屏", "Left Only")}</button>`
+            ? `<button class="prompt-dual-toggle ${splitDualSend ? "active" : ""}" id="btn-toggle-split-dual" title="Send prompts/skills to both split panes">${ICO.columns} ${splitDualSend ? "Both Panes" : "Left Only"}</button>`
             : ""
         }
         <div class="prompt-pills">
           ${quickPrompts
             .map(
               (qp) =>
-                `<button class="prompt-pill" data-run-prompt="${esc(qp.id)}" title="${esc(qp.content)}（点击填入，Shift+点击直接发送）">${esc(qp.label)}</button>`
+                `<button class="prompt-pill" data-run-prompt="${esc(qp.id)}" title="${esc(qp.content)} (click to insert, Shift+click to send)">${esc(qp.label)}</button>`
             )
             .join("")}
-          <button class="prompt-pill manage" id="btn-manage-prompts" title="管理自定义常用指令">${ICO.plus} 管理</button>
+          <button class="prompt-pill manage" id="btn-manage-prompts" title="Manage Quick Prompts">${ICO.plus} Manage</button>
         </div>
         <select class="select prompt-skill-select" id="quick-inject-skill">
-          <option value="">快捷注入 Skill…</option>
+          <option value="">Inject Skill…</option>
           ${skillOptions}
         </select>
       </div>
@@ -3246,7 +3912,7 @@ function renderAccountsStage(): string {
         if (!isSplitViewActive() || !splitSecondaryAccountId) {
           return `
             <div class="stage-empty-simple" style="opacity:0.42;pointer-events:none">
-              <p>正在呈现「${esc(acc.alias)}」的独立 Muse 会话容器…</p>
+              <p>Loading isolated Muse workspace for "${esc(acc.alias)}"…</p>
             </div>
           `;
         }
@@ -3270,24 +3936,24 @@ function renderAccountsStage(): string {
                   ${acc.avatarUrl ? `<img src="${esc(acc.avatarUrl)}" alt="" draggable="false" />` : esc(initial)}
                 </div>
                 <span class="split-pane-name">${esc(acc.alias)}</span>
-                <span class="split-pane-tag">${bi("左屏", "Left")}</span>
+                <span class="split-pane-tag">Left</span>
               </div>
-              <div class="split-header-cap" data-split-drag="1" title="${bi("拖动调整左右比例 · 双击复位 50/50", "Drag to resize · Double-click to reset")}"></div>
+              <div class="split-header-cap" data-split-drag="1" title="Drag to resize · Double-click to reset"></div>
               <div class="split-pane-head secondary">
                 <div class="acc-avatar ${secAcc.avatarUrl ? "has-photo" : ""}" style="width:18px;height:18px;border-radius:5px;font-size:9.5px;${secAcc.avatarUrl ? "" : `background:${secGrad}`}">
                   ${secAcc.avatarUrl ? `<img src="${esc(secAcc.avatarUrl)}" alt="" draggable="false" />` : esc(secInitial)}
                 </div>
-                <select class="split-pane-select" id="split-secondary-select" title="${bi("切换右侧分屏账号", "Switch right pane account")}">
+                <select class="split-pane-select" id="split-secondary-select" title="Switch right pane account">
                   ${otherOptions}
                 </select>
-                <span class="split-pane-tag secondary">${bi("右屏", "Right")}</span>
+                <span class="split-pane-tag secondary">Right</span>
                 <div class="spacer"></div>
-                <button class="icon-op" id="btn-split-swap" title="${bi("互换左右账号", "Swap left and right")}">${ICO.swap}</button>
-                <button class="icon-op" id="btn-split-close" title="${bi("退出分屏", "Exit Split View")}">${ICO.close}</button>
+                <button class="icon-op" id="btn-split-swap" title="Swap left and right">${ICO.swap}</button>
+                <button class="icon-op" id="btn-split-close" title="Exit Split View">${ICO.close}</button>
               </div>
             </div>
             <div class="split-divider-track">
-              <div class="split-divider" id="split-divider" data-split-drag="1" style="left:calc(${pct}% - 3px)" title="${bi("拖动调整左右比例 · 双击复位 50/50", "Drag to resize · Double-click to reset")}"></div>
+              <div class="split-divider" id="split-divider" data-split-drag="1" style="left:calc(${pct}% - 3px)" title="Drag to resize · Double-click to reset"></div>
             </div>
           </div>
         `;
@@ -3303,10 +3969,10 @@ function renderGroupStage(): string {
       (tpl) => `
         <button class="grp-tpl-card" data-empty-tpl="${esc(tpl.id)}">
           <div class="grp-tpl-head">
-            <span class="grp-tpl-title">${esc(pickLocaleField(tpl.nameZh, tpl.nameEn))}</span>
-            <span class="badge">${esc(pickLocaleField(tpl.badgeZh, tpl.badgeEn))}</span>
+            <span class="grp-tpl-title">${esc(tpl.name)}</span>
+            <span class="badge">${esc(tpl.badge)}</span>
           </div>
-          <div class="grp-tpl-desc">${esc(pickLocaleField(tpl.descZh, tpl.descEn))}</div>
+          <div class="grp-tpl-desc">${esc(tpl.desc)}</div>
         </button>
       `
     ).join("");
@@ -3314,10 +3980,10 @@ function renderGroupStage(): string {
       <main class="stage dotted">
         <div class="stage-empty-simple" style="max-width:740px">
           <div style="width:52px;height:52px;border-radius:15px;background:var(--primary-soft);color:var(--primary);display:flex;align-items:center;justify-content:center">${ICO.groups}</div>
-          <h2 style="font-size:19px;font-weight:750;color:var(--text-main)">${bi("创建一个 Muse 多号协作群聊", "Create a Multi-Agent Group Chat")}</h2>
-          <p style="max-width:520px;line-height:1.6">${bi("将多个独立隔离的 Muse 账号与 OpenAI 兼容 API / 本地 CLI Agent 拉入群聊，支持指挥官派活、评审流水线、多轮托管讨论与一键长图分享。", "Combine isolated Muse accounts with OpenAI-compatible APIs & local CLI agents in one room: Commander mode, review pipelines, multi-round discussions & shareable PNG cards.")}</p>
+          <h2 style="font-size:19px;font-weight:750;color:var(--text-main)">Create a Multi-Agent Group Chat</h2>
+          <p style="max-width:520px;line-height:1.6">Combine isolated Muse accounts with OpenAI-compatible APIs & local CLI agents in one room: Commander mode, review pipelines, multi-round discussions & shareable PNG cards.</p>
           <div class="grp-tpl-grid">${tplCards}</div>
-          <button class="btn primary" id="btn-empty-group">${ICO.plus} ${bi("自定义创建群聊", "Create Custom Group")}</button>
+          <button class="btn primary" id="btn-empty-group">${ICO.plus} Create Custom Group</button>
         </div>
       </main>
     `;
@@ -3344,17 +4010,17 @@ function renderGroupStage(): string {
   const renderMsgCard = (msg: GroupChatMessage, inCompare = false): string => {
     const statusText =
       msg.status === "queued"
-        ? bi("排队中…", "Queued…")
+        ? "Queued…"
         : msg.status === "sending"
-          ? bi("发送中…", "Sending…")
+          ? "Sending…"
           : msg.status === "streaming"
-            ? bi("生成中…", "Streaming…")
+            ? "Streaming…"
             : msg.status === "stopped"
-              ? bi("已停止", "Stopped")
+              ? "Stopped"
               : msg.status === "needs_auth"
-                ? bi("待授权", "Needs Auth")
+                ? "Needs Auth"
                 : msg.status === "error"
-                  ? bi("失败", "Error")
+                  ? "Error"
                   : "";
     const statusBadgeCls =
       msg.status === "error" || msg.status === "needs_auth"
@@ -3381,7 +4047,7 @@ function renderGroupStage(): string {
 
     const quoteHtml = msg.quote
       ? `<div class="msg-quote-ref">
-           <span class="msg-quote-who">${ICO.quote} ${bi("引用", "Replying to")} ${esc(msg.quote.senderName)}</span>
+           <span class="msg-quote-who">${ICO.quote} Replying to ${esc(msg.quote.senderName)}</span>
            <span class="msg-quote-snip">${esc(msg.quote.snippet)}</span>
          </div>`
       : "";
@@ -3402,24 +4068,24 @@ function renderGroupStage(): string {
     const bodyHtml =
       msg.role === "assistant"
         ? msg.content
-          ? `<div class="msg-body rich" data-no-i18n="1">${renderGroupRichMarkdown(msg.content, darkNow)}</div>`
-          : `<div class="msg-body">${esc(msg.status === "streaming" ? bi("正在等待回复…", "Waiting for reply…") : msg.status === "stopped" ? bi("已手动停止生成", "Generation stopped") : "")}</div>`
+          ? `<div class="msg-body rich">${renderGroupRichMarkdown(msg.content, darkNow)}</div>`
+          : `<div class="msg-body">${esc(msg.status === "streaming" ? "Waiting for reply…" : msg.status === "stopped" ? "Generation stopped" : "")}</div>`
         : msg.content
-          ? `<div class="msg-body" data-no-i18n="1">${esc(msg.content)}</div>`
+          ? `<div class="msg-body">${esc(msg.content)}</div>`
           : "";
     return `
       <div class="msg-card ${msg.role}${inCompare ? " compare-item" : ""}${isAdopted ? " adopted" : ""}">
         <div class="msg-head">
           <span>${esc(msg.senderName)}</span>
           ${msg.stageLabel ? `<span class="badge">${esc(msg.stageLabel)}</span>` : ""}
-          ${msg.autoRoutedChannel ? `<span class="badge ok">${bi("自动选号", "Auto")}:${esc(msg.autoRoutedChannel)}</span>` : ""}
-          ${isAdopted ? `<span class="badge ok">★ ${bi("已采纳", "Adopted")}</span>` : ""}
+          ${msg.autoRoutedChannel ? `<span class="badge ok">Auto:${esc(msg.autoRoutedChannel)}</span>` : ""}
+          ${isAdopted ? `<span class="badge ok">★ Adopted</span>` : ""}
           ${statusText ? `<span class="badge ${statusBadgeCls}">${statusText}</span>` : ""}
-          ${liveWorking ? `<span class="badge warn"><span class="live-dot"></span> ${bi("思考/执行中", "Working")}</span>` : ""}
-          ${approveCount > 0 ? `<span class="badge ok">✓ ${bi(`自动审批 ${approveCount} 次`, `Auto-approved ${approveCount}x`)}</span>` : ""}
+          ${liveWorking ? `<span class="badge warn"><span class="live-dot"></span> Working</span>` : ""}
+          ${approveCount > 0 ? `<span class="badge ok">✓ ${`Auto-approved ${approveCount}x`}</span>` : ""}
           ${
             needsAuthLive && museAccId
-              ? `<button class="badge danger clickable" data-jump-auth-acc="${esc(museAccId)}" title="${bi("点击前往该账号页面处理授权确认", "Jump to account WebView to approve")}">⚠️ ${bi("待手动确认 · 去处理", "Needs Approval · Open")}</button>`
+              ? `<button class="badge danger clickable" data-jump-auth-acc="${esc(museAccId)}" title="Jump to account WebView to approve">⚠️ Needs Approval · Open</button>`
               : ""
           }
         </div>
@@ -3430,16 +4096,16 @@ function renderGroupStage(): string {
         ${
           msg.role === "assistant"
             ? `<div class="msg-foot">
-                ${msg.content ? `<button class="btn xs ghost" data-adopt-msg="${esc(msg.id)}" title="${bi("采纳为下一轮共享基准上下文", "Adopt as baseline context for next round")}">★ ${bi(isAdopted ? "已采纳" : "采纳", isAdopted ? "Adopted" : "Adopt")}</button>` : ""}
-                ${msg.content ? `<button class="btn xs ghost" data-quote-msg="${esc(msg.id)}">${ICO.quote} ${bi("引用追问", "Quote")}</button>` : ""}
-                ${msg.content ? `<button class="btn xs ghost" data-pin-msg="${esc(msg.id)}">${ICO.pin} ${bi("沉淀", "Pin")}</button>` : ""}
-                ${msg.content ? `<button class="btn xs ghost" data-send-pipeline-msg="${esc(msg.id)}" title="${bi("提取 Prompt 送入多号生产线批量生成", "Extract prompts into Batch Production Pipeline")}">${ICO.pipeline} ${bi("送入生产线", "To Pipeline")}</button>` : ""}
-                ${museAccId ? `<button class="btn xs ghost" data-open-dm-msg="${esc(museAccId)}" title="${bi("跳转到该号单聊窗口继续操作或下载产物", "Switch to this account's single chat")}">↪ ${bi("转入单聊", "Open Chat")}</button>` : ""}
-                ${isPending ? `<button class="btn xs ghost" data-skip-msg="${esc(msg.id)}" title="${bi("跳过该成员，不阻塞整轮", "Skip this member without stopping the room")}">${bi("跳过", "Skip")}</button>` : ""}
-                ${canReroute ? `<button class="btn xs" data-reroute-msg="${esc(msg.id)}" title="${bi("自动切换到另一可用 Muse 号补发", "Reroute to another healthy Muse account")}">${ICO.zap} ${bi("换号补发", "Reroute")}</button>` : ""}
+                ${msg.content ? `<button class="btn xs ghost" data-adopt-msg="${esc(msg.id)}" title="Adopt as baseline context for next round">★ ${(isAdopted ? "Adopted" : "Adopt")}</button>` : ""}
+                ${msg.content ? `<button class="btn xs ghost" data-quote-msg="${esc(msg.id)}">${ICO.quote} Quote</button>` : ""}
+                ${msg.content ? `<button class="btn xs ghost" data-pin-msg="${esc(msg.id)}">${ICO.pin} Pin</button>` : ""}
+                ${msg.content ? `<button class="btn xs ghost" data-send-pipeline-msg="${esc(msg.id)}" title="Extract prompts into Batch Production Pipeline">${ICO.pipeline} To Pipeline</button>` : ""}
+                ${museAccId ? `<button class="btn xs ghost" data-open-dm-msg="${esc(museAccId)}" title="Switch to this account's single chat">↪ Open Chat</button>` : ""}
+                ${isPending ? `<button class="btn xs ghost" data-skip-msg="${esc(msg.id)}" title="Skip this member without stopping the room">Skip</button>` : ""}
+                ${canReroute ? `<button class="btn xs" data-reroute-msg="${esc(msg.id)}" title="Reroute to another healthy Muse account">${ICO.zap} Reroute</button>` : ""}
                 ${
                   msg.status === "error" || msg.status === "needs_auth" || msg.status === "stopped"
-                    ? `<button class="btn xs" data-retry-msg="${esc(msg.id)}">${ICO.refresh} ${bi("重试", "Retry")}</button>`
+                    ? `<button class="btn xs" data-retry-msg="${esc(msg.id)}">${ICO.refresh} Retry</button>`
                     : ""
                 }
               </div>`
@@ -3453,30 +4119,30 @@ function renderGroupStage(): string {
     g.messages.length === 0
       ? `
         <div class="stage-empty-simple" style="max-width:720px">
-          <p style="margin-bottom:10px">${bi("默认采用「指挥官派工」：#1 成员自动拆解任务并分派给其余账号并行执行，最后汇总给你；所有协作均在独立副聊天室运行，不污染日常主聊。", "Commander mode by default: #1 splits your task, other accounts execute in parallel, and #1 synthesizes the result—all in isolated side threads.")}</p>
+          <p style="margin-bottom:10px">Commander mode by default: #1 splits your task, other accounts execute in parallel, and #1 synthesizes the result—all in isolated side threads.</p>
           <div class="grp-starter-section">
-            <div class="grp-starter-label">${bi("一键派活试跑（点选自动填入下方输入框）", "Quick Starter Tasks (click to fill composer)")}</div>
+            <div class="grp-starter-label">Quick Starter Tasks (click to fill composer)</div>
             <div class="grp-starter-grid">
               ${GROUP_STARTER_TASKS.map(
                 (st) => `
-                  <button class="grp-starter-card" data-starter-prompt="${esc(pickLocaleField(st.promptZh, st.promptEn))}">
-                    <div class="grp-starter-title">${esc(pickLocaleField(st.titleZh, st.titleEn))}</div>
-                    <div class="grp-starter-desc">${esc(pickLocaleField(st.descZh, st.descEn))}</div>
+                  <button class="grp-starter-card" data-starter-prompt="${esc(st.prompt)}">
+                    <div class="grp-starter-title">${esc(st.title)}</div>
+                    <div class="grp-starter-desc">${esc(st.desc)}</div>
                   </button>
                 `
               ).join("")}
             </div>
           </div>
-          <div class="grp-starter-label" style="margin-top:12px">${bi("或一键套用专业场景模板：", "Or apply a scenario template:")}</div>
+          <div class="grp-starter-label" style="margin-top:12px">Or apply a scenario template:</div>
           <div class="grp-tpl-grid compact">
             ${GROUP_SCENARIO_TEMPLATES.map(
               (tpl) => `
                 <button class="grp-tpl-card" data-apply-live-tpl="${esc(tpl.id)}">
                   <div class="grp-tpl-head">
-                    <span class="grp-tpl-title">${esc(pickLocaleField(tpl.nameZh, tpl.nameEn))}</span>
-                    <span class="badge">${esc(pickLocaleField(tpl.badgeZh, tpl.badgeEn))}</span>
+                    <span class="grp-tpl-title">${esc(tpl.name)}</span>
+                    <span class="badge">${esc(tpl.badge)}</span>
                   </div>
-                  <div class="grp-tpl-desc">${esc(pickLocaleField(tpl.descZh, tpl.descEn))}</div>
+                  <div class="grp-tpl-desc">${esc(tpl.desc)}</div>
                 </button>
               `
             ).join("")}
@@ -3484,8 +4150,8 @@ function renderGroupStage(): string {
         </div>
       `
       : filteredMsgs.length === 0
-        ? `<div class="stage-empty-simple" style="max-width:460px"><p>${bi(`未找到包含「${searchQueryEsc}」的群聊消息`, `No messages matching "${searchQueryEsc}"`)}</p></div>`
-        : `${searchActive ? `<div class="group-search-banner"><span class="badge muted">${bi(`命中 ${filteredMsgs.length} / ${g.messages.length} 条`, `Matched ${filteredMsgs.length} / ${g.messages.length}`)}</span></div>` : ""}${
+        ? `<div class="stage-empty-simple" style="max-width:460px"><p>${`No messages matching "${searchQueryEsc}"`}</p></div>`
+        : `${searchActive ? `<div class="group-search-banner"><span class="badge muted">${`Matched ${filteredMsgs.length} / ${g.messages.length}`}</span></div>` : ""}${
             groupCompareView
               ? groupMessagesIntoTurns(filteredMsgs)
                   .map((turn) => {
@@ -3504,11 +4170,11 @@ function renderGroupStage(): string {
       <div class="group-wrap">
         <div class="subbar">
           <span class="subbar-title">${esc(g.name)}</span>
-          <span class="badge muted">${g.members.length} ${bi("成员", "members")}</span>
+          <span class="badge muted">${g.members.length} members</span>
           ${(() => {
             const museMembers = g.members.filter((m) => m.kind === "muse");
             if (museMembers.length === 0) {
-              return `<span class="badge ok" title="${bi("外部 API / CLI 成员自带独立对话上下文", "External API / CLI members use isolated chat context")}">${ICO.shield} ${bi("独立上下文", "Isolated Context")}</span>`;
+              return `<span class="badge ok" title="External API / CLI members use isolated chat context">${ICO.shield} Isolated Context</span>`;
             }
             const boundSet = new Set<string>();
             const rawBindings = g.threadBindings as typeof g.threadBindings | Record<string, string> | undefined;
@@ -3530,63 +4196,63 @@ function renderGroupStage(): string {
             const allBound = boundCount === totalMuse;
             const cls = allBound ? "ok" : boundCount > 0 ? "warn" : "muted";
             const label = allBound
-              ? bi(`独立旁聊 ${boundCount}/${totalMuse} 就绪`, `Side Threads ${boundCount}/${totalMuse} Ready`)
+              ? `Side Threads ${boundCount}/${totalMuse} Ready`
               : boundCount > 0
-                ? bi(`独立旁聊 ${boundCount}/${totalMuse} 已绑定`, `Side Threads ${boundCount}/${totalMuse} Bound`)
-                : bi(`独立旁聊 0/${totalMuse} 待初始化`, `Side Threads 0/${totalMuse} Pending`);
+                ? `Side Threads ${boundCount}/${totalMuse} Bound`
+                : `Side Threads 0/${totalMuse} Pending`;
             const detailLines = museMembers.map((m) => {
               const acc = snapshot?.accounts.find((a) => a.id === m.id);
               const name = acc?.alias || m.id.slice(0, 8);
               return `${boundSet.has(m.id) ? "✓" : "○"} ${name}`;
             });
-            const tip = `${bi("每个 Muse 成员在独立副聊天室中执行，未建好旁聊前绝不回落主聊：", "Each Muse member runs in a dedicated side thread (fail-closed, never falls back to main chat):")}\n${detailLines.join(" · ")}`;
+            const tip = `Each Muse member runs in a dedicated side thread (fail-closed, never falls back to main chat):\n${detailLines.join(" · ")}`;
             return `<span class="badge ${cls}" title="${esc(tip)}">${ICO.shield} ${label}</span>`;
           })()}
           ${(() => {
             const boundSpace = getGroupBoundSpace(g.id);
             return boundSpace
               ? `<button class="btn xs primary" id="btn-group-bind-space" title="${esc(boundSpace.url)}">${ICO.pin} ${esc(boundSpace.title)}</button>`
-              : `<button class="btn xs ghost" id="btn-group-bind-space" title="${bi("绑定一个官方 Shared Space 链接到群聊顶栏，方便各成员一键打开", "Pin an official Shared Space URL to this group")}">${ICO.layout} ${bi("绑定 Space", "Pin Space")}</button>`;
+              : `<button class="btn xs ghost" id="btn-group-bind-space" title="Pin an official Shared Space URL to this group">${ICO.layout} Pin Space</button>`;
           })()}
           <div class="spacer"></div>
           ${
             hasGenerating
-              ? `<button class="btn sm danger-btn" id="btn-group-stop">${ICO.stopSquare} ${bi("停止生成", "Stop")}</button>`
+              ? `<button class="btn sm danger-btn" id="btn-group-stop">${ICO.stopSquare} Stop</button>`
               : ""
           }
           ${
             g.messages.length > 0
-              ? `<button class="btn sm ${groupCompareView ? "primary" : ""}" id="btn-group-compare-view" title="${bi("切换同轮多号并排对比视图", "Toggle side-by-side compare view")}">${bi(groupCompareView ? "列表视图" : "对比视图", groupCompareView ? "List View" : "Compare")}</button>
-                 <button class="btn sm" id="btn-group-export-md" title="${bi("复制并导出完整群聊 Markdown", "Copy & export full chat as Markdown")}">${bi("导出 MD", "Export MD")}</button>
-                 <button class="btn sm" id="btn-group-share-img" title="${bi(`一键生成高清分享长图 (${modKeyLabel()}⇧S)`, `Export shareable long image (${modKeyLabel()}Shift+S)`)}">${ICO.share} ${bi("长图", "PNG")}</button>`
+              ? `<button class="btn sm ${groupCompareView ? "primary" : ""}" id="btn-group-compare-view" title="Toggle side-by-side compare view">${(groupCompareView ? "List View" : "Compare")}</button>
+                 <button class="btn sm" id="btn-group-export-md" title="Copy & export full chat as Markdown">Export MD</button>
+                 <button class="btn sm" id="btn-group-share-img" title="${`Export shareable long image (${modKeyLabel()}Shift+S)`}">${ICO.share} PNG</button>`
               : ""
           }
-          <button class="btn sm" id="btn-group-knowledge">${ICO.book} ${bi("知识与技能", "Knowledge")} (${g.sharedSkills.filter((s) => s.enabled).length})</button>
-          <button class="btn sm" id="btn-group-pin-round">${ICO.pin} ${bi("沉淀本轮", "Pin")}</button>
+          <button class="btn sm" id="btn-group-knowledge">${ICO.book} Knowledge (${g.sharedSkills.filter((s) => s.enabled).length})</button>
+          <button class="btn sm" id="btn-group-pin-round">${ICO.pin} Pin</button>
           ${
             g.messages.length >= 2
-              ? `<button class="btn sm" id="btn-group-compact" title="${bi("把当前所有历史压缩进共享背景并清空旧消息，防上下文过长", "Compact history into Shared Context and clear old feed")}">${bi("压缩历史", "Compact")}</button>`
+              ? `<button class="btn sm" id="btn-group-compact" title="Compact history into Shared Context and clear old feed">Compact</button>`
               : ""
           }
-          <button class="btn sm" id="btn-group-new-topic">${ICO.sparkles} ${bi("新话题", "New Topic")}</button>
+          <button class="btn sm" id="btn-group-new-topic">${ICO.sparkles} New Topic</button>
         </div>
 
         <div class="workflow-bar">
-          <span style="color:var(--text-sub);font-weight:550">${bi("协作模式", "Mode")}</span>
+          <span style="color:var(--text-sub);font-weight:550">Mode</span>
           <div class="seg-group">
-            <button class="seg-btn ${g.workflowMode === "parallel" ? "active" : ""}" data-wf-mode="parallel">${bi("并行", "Parallel")}</button>
-            <button class="seg-btn ${g.workflowMode === "commander" ? "active" : ""}" data-wf-mode="commander">${bi("指挥官", "Commander")}</button>
-            <button class="seg-btn ${g.workflowMode === "review" ? "active" : ""}" data-wf-mode="review">${bi("评审流", "Review")}</button>
-            <button class="seg-btn ${g.workflowMode === "a2a_relay" ? "active" : ""}" data-wf-mode="a2a_relay">${bi("A2A接力", "A2A Relay")}</button>
+            <button class="seg-btn ${g.workflowMode === "parallel" ? "active" : ""}" data-wf-mode="parallel">Parallel</button>
+            <button class="seg-btn ${g.workflowMode === "commander" ? "active" : ""}" data-wf-mode="commander">Commander</button>
+            <button class="seg-btn ${g.workflowMode === "review" ? "active" : ""}" data-wf-mode="review">Review</button>
+            <button class="seg-btn ${g.workflowMode === "a2a_relay" ? "active" : ""}" data-wf-mode="a2a_relay">A2A Relay</button>
           </div>
           ${
             g.workflowMode === "a2a_relay"
-              ? `<span style="color:var(--text-sub)">${bi("接力上限", "Max Hops")}</span>
+              ? `<span style="color:var(--text-sub)">Max Hops</span>
                  <div class="seg-group">
                    ${[1, 2, 3]
                      .map(
                        (h) =>
-                         `<button class="seg-btn ${g.maxRelayHops === h ? "active" : ""}" data-wf-hops="${h}">${h}${bi("跳", "x")}</button>`
+                         `<button class="seg-btn ${g.maxRelayHops === h ? "active" : ""}" data-wf-hops="${h}">${h}x</button>`
                      )
                      .join("")}
                  </div>`
@@ -3595,24 +4261,24 @@ function renderGroupStage(): string {
           <span class="hint-text">
             ${
               g.workflowMode === "commander"
-                ? bi("第1位指挥官拆解派活 → 专家并行执行 → 指挥官汇总拍板", "1st dispatches tasks → specialists run in parallel → 1st synthesizes")
+                ? "1st dispatches tasks → specialists run in parallel → 1st synthesizes"
                 : g.workflowMode === "review"
-                  ? bi("第1位出初稿 → 中间成员交叉评审 → 末位综合定稿", "1st drafts → middle review → last synthesizes")
+                  ? "1st drafts → middle review → last synthesizes"
                   : g.workflowMode === "a2a_relay"
-                    ? bi("成员可在回复中 @其他成员 自动接力", "Members can @mention each other to relay")
-                    : bi("所有目标成员并行响应", "All target members reply in parallel")
+                    ? "Members can @mention each other to relay"
+                    : "All target members reply in parallel"
             }
           </span>
           <div class="spacer"></div>
           ${
             g.messages.length > 0
               ? `<div class="group-search-box">
-                   <input class="group-search-input" id="group-search-input" type="search" placeholder="${bi("搜群聊…", "Search chat…")}" />
+                   <input class="group-search-input" id="group-search-input" type="search" placeholder="Search chat…" />
                  </div>`
               : ""
           }
-          <button class="btn xs ${groupIsolateMemory ? "primary" : ""}" id="btn-toggle-group-isolate" title="${t("groupIsolateMemTip", languagePref)}">
-            ${ICO.shield} ${t("groupIsolateMem", languagePref)}
+          <button class="btn xs ${groupIsolateMemory ? "primary" : ""}" id="btn-toggle-group-isolate" title="${t("groupIsolateMemTip")}">
+            ${ICO.shield} ${t("groupIsolateMem")}
           </button>
         </div>
 
@@ -3656,13 +4322,13 @@ function renderGroupStage(): string {
             let cls = "idle";
             let stateText = isMuse
               ? (acc?.authState === "logged_out"
-                ? bi("需登录", "Login")
+                ? "Login"
                 : accErr
-                  ? bi("连接异常", "Net Err")
+                  ? "Net Err"
                   : isWarm
-                    ? bi("已就绪", "Ready")
-                    : bi("未预热", "Cold"))
-              : bi("就绪", "Ready");
+                    ? "Ready"
+                    : "Cold")
+              : "Ready";
             let tip = accErr ? `${name}: ${accErr}` : name;
             let liveAttrs = "";
 
@@ -3673,15 +4339,15 @@ function renderGroupStage(): string {
             } else if (msg) {
               if (msg.status === "needs_auth" || (isMuse && bs?.status === "needs_auth")) {
                 cls = "danger";
-                stateText = bi("待确认", "Approve");
-                tip = bi(`${name} 等待手动授权确认，点击前往处理`, `${name} awaits approval — click to open`);
+                stateText = "Approve";
+                tip = `${name} awaits approval — click to open`;
               } else if (msg.status === "error") {
                 cls = "danger";
-                stateText = bi("失败/断网", "Error");
+                stateText = "Error";
                 tip = msg.error ? `${name}: ${msg.error}` : tip;
               } else if (msg.status === "queued") {
                 cls = "queued";
-                stateText = bi("排队等接力", "Queued");
+                stateText = "Queued";
               } else if (msg.status === "sending" || msg.status === "streaming") {
                 activeMsgIds.add(msg.id);
                 if (!groupMsgActiveStartMs.has(msg.id)) {
@@ -3691,14 +4357,14 @@ function renderGroupStage(): string {
                 const hasContent = msg.content.trim().length > 0;
                 const botWorking = !isMuse || bs?.status === "working";
                 cls = "working";
-                stateText = msg.status === "sending" ? bi("派发中…", "Sending…") : bi("干活中…", "Working…");
+                stateText = msg.status === "sending" ? "Sending…" : "Working…";
                 liveAttrs = `data-active-since="${since}" data-active-kind="${esc(msg.status)}" data-has-content="${hasContent ? "1" : "0"}" data-bot-working="${botWorking ? "1" : "0"}"`;
               } else if (msg.status === "done") {
                 cls = "done";
-                stateText = bi("已完成", "Done");
+                stateText = "Done";
               } else if (msg.status === "stopped") {
                 cls = "muted";
-                stateText = bi("已停止", "Stopped");
+                stateText = "Stopped";
               }
             } else if (isMuse && isWarm) {
               cls = "ready";
@@ -3723,11 +4389,11 @@ function renderGroupStage(): string {
           }
 
           return `<div class="group-telemetry-bar" id="group-telemetry-bar">
-            <span class="grp-tel-label">${bi("成员状态", "Status")}</span>
+            <span class="grp-tel-label">Status</span>
             <div class="grp-tel-list">${pillsHtml}</div>
             ${
               coldMuseIds.length > 0
-                ? `<button type="button" class="grp-warmup-btn ${warmupInProgress ? "warming" : ""}" id="btn-group-warmup-cold" data-cold-ids="${esc(coldMuseIds.join(","))}" ${warmupInProgress ? "disabled" : ""} title="${bi("立即预热本群尚未加载的 Muse 账号，防止派活丢单", "Pre-warm cold Muse accounts in this group")}">${ICO.zap}<span>${warmupInProgress ? bi("正在预热…", "Warming…") : bi("预热本群", "Warm Group")}</span><span class="grp-warmup-cnt">${coldMuseIds.length}</span></button>`
+                ? `<button type="button" class="grp-warmup-btn ${warmupInProgress ? "warming" : ""}" id="btn-group-warmup-cold" data-cold-ids="${esc(coldMuseIds.join(","))}" ${warmupInProgress ? "disabled" : ""} title="Pre-warm cold Muse accounts in this group">${ICO.zap}<span>${warmupInProgress ? "Warming…" : "Warm Group"}</span><span class="grp-warmup-cnt">${coldMuseIds.length}</span></button>`
                 : ""
             }
           </div>`;
@@ -3737,10 +4403,10 @@ function renderGroupStage(): string {
 
         <div class="chat-composer" id="group-composer-drop">
           <div class="chip-row">
-            <button class="chip ${isAllSelected ? "active" : ""}" id="chip-target-all">${bi("@全体成员", "@All")}</button>
+            <button class="chip ${isAllSelected ? "active" : ""}" id="chip-target-all">@All</button>
             ${
               hasMuseMember
-                ? `<button class="chip ${selectedAutoChannels.includes("muse") ? "active" : ""}" data-auto-channel="muse">${ICO.zap} ${bi("@Muse 自动选号", "@Muse Auto")}</button>`
+                ? `<button class="chip ${selectedAutoChannels.includes("muse") ? "active" : ""}" data-auto-channel="muse">${ICO.zap} @Muse Auto</button>`
                 : ""
             }
             ${membersList
@@ -3752,13 +4418,13 @@ function renderGroupStage(): string {
             <div class="spacer"></div>
             ${
               g.workflowMode !== "a2a_relay"
-                ? `<div class="rounds-picker" title="${bi("托管多轮自动讨论：专家将看到上一轮彼此观点并收敛结论", "Auto multi-round discussion: members critique prior replies and converge")}">
-                     <span class="rounds-label">${bi("托管轮数", "Rounds")}</span>
+                ? `<div class="rounds-picker" title="Auto multi-round discussion: members critique prior replies and converge">
+                     <span class="rounds-label">Rounds</span>
                      <div class="seg-group">
                        ${[1, 2, 3, 4, 5]
                          .map(
                            (n) =>
-                             `<button class="seg-btn ${activeRounds === n ? "active" : ""}" data-set-rounds="${n}">${n === 1 ? bi("单轮", "1x") : `${n}${bi("轮", "x")}`}</button>`
+                             `<button class="seg-btn ${activeRounds === n ? "active" : ""}" data-set-rounds="${n}">${n === 1 ? "1x" : `${n}x`}</button>`
                          )
                          .join("")}
                      </div>
@@ -3769,8 +4435,8 @@ function renderGroupStage(): string {
           ${
             activeQuote
               ? `<div class="composer-quote-chip">
-                   <span class="composer-quote-text">${ICO.quote} <strong>${esc(activeQuote.senderName)}</strong>：${esc(activeQuote.snippet)}</span>
-                   <button class="icon-op" id="btn-clear-quote" title="${bi("取消引用", "Clear quote")}">${ICO.close}</button>
+                   <span class="composer-quote-text">${ICO.quote} <strong>${esc(activeQuote.senderName)}</strong>: ${esc(activeQuote.snippet)}</span>
+                   <button class="icon-op" id="btn-clear-quote" title="Clear quote">${ICO.close}</button>
                  </div>`
               : ""
           }
@@ -3782,14 +4448,14 @@ function renderGroupStage(): string {
                        (att) => `
                          <div class="composer-att-item">
                            <img src="${esc(att.dataUrl)}" alt="${esc(att.name)}" />
-                           <button class="composer-att-rm" data-rm-att="${esc(att.id)}" title="${bi("移除图片", "Remove image")}">×</button>
+                           <button class="composer-att-rm" data-rm-att="${esc(att.id)}" title="Remove image">×</button>
                          </div>
                        `
                      )
                      .join("")}
                    ${
                      isGroupCompressingImages(g.id)
-                       ? `<div class="composer-att-loading">${bi("图片压缩中…", "Compressing…")}</div>`
+                       ? `<div class="composer-att-loading">Compressing…</div>`
                        : ""
                    }
                  </div>`
@@ -3797,14 +4463,14 @@ function renderGroupStage(): string {
           }
           <div class="composer-box">
             <input type="file" id="group-img-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none" />
-            <button class="btn sm ghost composer-img-btn" id="btn-group-pick-img" title="${bi("添加图片（也支持直接粘贴或拖拽截图）", "Attach images (paste or drag & drop supported)")}">${ICO.image}</button>
-            <textarea id="group-input" rows="2" placeholder="${bi("输入群聊问题（⌘/Ctrl + Enter 发送，支持粘贴截图、@成员名 或 @Muse）…", "Ask the group (⌘/Ctrl + Enter to send, paste screenshots, @member or @Muse)…")}">${esc(getGroupDraft(g.id))}</textarea>
+            <button class="btn sm ghost composer-img-btn" id="btn-group-pick-img" title="Attach images (paste or drag & drop supported)">${ICO.image}</button>
+            <textarea id="group-input" rows="2" placeholder="Ask the group (⌘/Ctrl + Enter to send, paste screenshots, @member or @Muse)…">${esc(getGroupDraft(g.id))}</textarea>
             ${
               hasGenerating
-                ? `<button class="btn danger-btn" id="btn-group-stop-inline" style="height:36px;padding:0 12px">${ICO.stopSquare} ${bi("停止", "Stop")}</button>`
+                ? `<button class="btn danger-btn" id="btn-group-stop-inline" style="height:36px;padding:0 12px">${ICO.stopSquare} Stop</button>`
                 : ""
             }
-            <button class="btn primary" id="btn-group-send" ${groupSendInFlightByGroup.has(g.id) || isGroupCompressingImages(g.id) ? "disabled" : ""} style="height:36px;padding:0 16px">${ICO.send} ${isGroupCompressingImages(g.id) ? bi("处理图片…", "Preparing…") : bi("发送", "Send")}</button>
+            <button class="btn primary" id="btn-group-send" ${groupSendInFlightByGroup.has(g.id) || isGroupCompressingImages(g.id) ? "disabled" : ""} style="height:36px;padding:0 16px">${ICO.send} ${isGroupCompressingImages(g.id) ? "Preparing…" : "Send"}</button>
           </div>
         </div>
       </div>
@@ -3845,24 +4511,24 @@ function renderSkillsPluginsStage(): string {
                   <span>${esc(sk.name)}</span>
                   <span class="badge">/${esc(sk.slug)}</span>
                   <span class="badge muted">${esc(sk.category)}</span>
-                  ${sk.pluginId ? `<span class="badge ok">插件附带</span>` : ""}
+                  ${sk.pluginId ? `<span class="badge ok">From Plugin</span>` : ""}
                 </div>
-                <div class="panel-card-desc">${esc(sk.description || "无说明")}</div>
+                <div class="panel-card-desc">${esc(sk.description || "No description")}</div>
               </div>
               <input type="checkbox" class="switch" data-toggle-skill="${esc(sk.id)}" ${sk.enabled ? "checked" : ""} />
             </div>
             <div class="skill-preview">${esc(sk.content)}</div>
             <div class="card-actions">
-              <button class="btn xs primary" data-inject-skill="${esc(sk.id)}" title="填入当前 Muse 对话框">${ICO.send} 发给 Muse</button>
+              <button class="btn xs primary" data-inject-skill="${esc(sk.id)}" title="Insert into active Muse composer">${ICO.send} Send to Muse</button>
               ${
                 snapshot!.groupChats.length > 0
-                  ? `<button class="btn xs" data-attach-skill-group="${esc(sk.id)}">${ICO.plus} 挂到群聊</button>`
+                  ? `<button class="btn xs" data-attach-skill-group="${esc(sk.id)}">${ICO.plus} Attach to Group</button>`
                   : ""
               }
               <div class="spacer"></div>
-              <button class="icon-op" data-export-skill="${esc(sk.id)}" title="导出 SKILL.md">${ICO.download}</button>
-              <button class="icon-op" data-edit-skill="${esc(sk.id)}" title="编辑">${ICO.edit}</button>
-              <button class="icon-op danger" data-delete-skill="${esc(sk.id)}" title="删除">${ICO.trash}</button>
+              <button class="icon-op" data-export-skill="${esc(sk.id)}" title="Export SKILL.md">${ICO.download}</button>
+              <button class="icon-op" data-edit-skill="${esc(sk.id)}" title="Edit">${ICO.edit}</button>
+              <button class="icon-op danger" data-delete-skill="${esc(sk.id)}" title="Delete">${ICO.trash}</button>
             </div>
           </div>
         `
@@ -3872,9 +4538,9 @@ function renderSkillsPluginsStage(): string {
     return `
       <main class="stage">
         <div class="subbar">
-          <span class="subbar-title">${ICO.book} Skill 技能库（兼容 SKILL.md）</span>
+          <span class="subbar-title">${ICO.book} Skill Library (SKILL.md Compatible)</span>
           <div class="spacer"></div>
-          <input class="input" id="skill-search-input" style="width:220px;padding:5px 10px;font-size:12px" placeholder="搜索技能名 / slug / 分类…" value="${esc(skillSearch)}" />
+          <input class="input" id="skill-search-input" style="width:220px;padding:5px 10px;font-size:12px" placeholder="Search skills by name / slug / category…" value="${esc(skillSearch)}" />
           ${
             snapshot.groupChats.length > 0
               ? `<select class="select" id="attach-target-group" style="width:155px;padding:5px 9px;font-size:12px">${groupOpts}</select>`
@@ -3884,13 +4550,13 @@ function renderSkillsPluginsStage(): string {
         <div class="stage-body">
           <div class="panel-card" style="margin-bottom:14px;padding:12px 14px">
             <div class="field-row" style="flex-wrap:wrap">
-              <span style="font-weight:600;font-size:12.5px">内置预设：</span>
+              <span style="font-weight:600;font-size:12.5px">Built-in Presets:</span>
               ${presetChips}
               <div class="spacer"></div>
-              <span class="hint-text">目录：<code>${esc(snapshot.settings.skillsWatchDir || snapshot.skillsDir)}</code></span>
+              <span class="hint-text">Directory:<code>${esc(snapshot.settings.skillsWatchDir || snapshot.skillsDir)}</code></span>
             </div>
           </div>
-          <div class="section-grid">${cards || `<div class="hint-text">没有匹配的技能。</div>`}</div>
+          <div class="section-grid">${cards || `<div class="hint-text">No matching skills.</div>`}</div>
         </div>
       </main>
     `;
@@ -3912,7 +4578,7 @@ function renderSkillsPluginsStage(): string {
     const targetOpts = accounts
       .map((a) => {
         const unsynced = sharedCapabilities.filter((c) => !c.syncedAccountIds.includes(a.id)).length;
-        const suffix = sharedCapabilities.length > 0 ? ` (${bi(`待同步 ${unsynced}`, `${unsynced} pending`)})` : "";
+        const suffix = sharedCapabilities.length > 0 ? ` (${`${unsynced} pending`})` : "";
         return `<option value="${esc(a.id)}" ${a.id === defaultTarget ? "selected" : ""}>${esc(a.alias)}${suffix}</option>`;
       })
       .join("");
@@ -3933,18 +4599,18 @@ function renderSkillsPluginsStage(): string {
                 <div class="panel-card-title">
                   <span class="badge ${c.kind === "mcp" ? "ok" : ""}">${c.kind === "mcp" ? "MCP" : "Skill"}</span>
                   <span>${esc(c.name)}</span>
-                  <span class="badge muted">${bi("来源", "From")}: ${esc(c.sourceAccountAlias)}</span>
-                  ${isSyncedToTarget ? `<span class="badge ok">${t("capSyncedTag", languagePref)}</span>` : ""}
+                  <span class="badge muted">From: ${esc(c.sourceAccountAlias)}</span>
+                  ${isSyncedToTarget ? `<span class="badge ok">${t("capSyncedTag")}</span>` : ""}
                 </div>
-                <div class="panel-card-desc">${esc(c.description || bi("无说明", "No description"))}</div>
+                <div class="panel-card-desc">${esc(c.description || "No description")}</div>
               </div>
-              <button class="icon-op danger" data-delete-cap="${esc(c.id)}" title="${t("capDelete", languagePref)}">${ICO.trash}</button>
+              <button class="icon-op danger" data-delete-cap="${esc(c.id)}" title="${t("capDelete")}">${ICO.trash}</button>
             </div>
             ${detailLine ? `<div class="skill-preview">${esc(detailLine)}</div>` : ""}
             <div class="card-actions">
-              <button class="btn xs primary" data-sync-one-cap="${esc(c.id)}" ${!defaultTarget ? "disabled" : ""}>${ICO.send} ${bi("同步到目标账号", "Sync to Target")}</button>
+              <button class="btn xs primary" data-sync-one-cap="${esc(c.id)}" ${!defaultTarget ? "disabled" : ""}>${ICO.send} Sync to Target</button>
               <div class="spacer"></div>
-              <span class="hint-text">${bi(`已同步 ${c.syncedAccountIds.length} 个号`, `Synced to ${c.syncedAccountIds.length}`)}</span>
+              <span class="hint-text">${`Synced to ${c.syncedAccountIds.length}`}</span>
             </div>
           </div>
         `;
@@ -3954,41 +4620,41 @@ function renderSkillsPluginsStage(): string {
     return `
       <main class="stage">
         <div class="subbar">
-          <span class="subbar-title">${ICO.sync} ${t("capHubTitle", languagePref)}</span>
+          <span class="subbar-title">${ICO.sync} ${t("capHubTitle")}</span>
           <div class="spacer"></div>
           ${
             accounts.length > 0 && sharedCapabilities.length > 0
-              ? `<span class="hint-text">${t("capSyncSelected", languagePref)}</span>
+              ? `<span class="hint-text">${t("capSyncSelected")}</span>
                  <select class="select" id="cap-target-select" style="width:185px;padding:5px 9px;font-size:12px">${targetOpts}</select>
-                 <button class="btn sm primary" id="btn-cap-batch-sync" ${unsyncedForTarget.length === 0 ? "disabled" : ""}>${ICO.zap} ${t("capBatchSync", languagePref)} (${unsyncedForTarget.length})</button>`
+                 <button class="btn sm primary" id="btn-cap-batch-sync" ${unsyncedForTarget.length === 0 ? "disabled" : ""}>${ICO.zap} ${t("capBatchSync")} (${unsyncedForTarget.length})</button>`
               : ""
           }
         </div>
         <div class="stage-body">
           <div class="panel-card" style="margin-bottom:14px;padding:14px 16px">
-            <div class="panel-card-desc" style="margin-bottom:10px">${t("capHubDesc", languagePref)}</div>
+            <div class="panel-card-desc" style="margin-bottom:10px">${t("capHubDesc")}</div>
             <div class="field-row" style="flex-wrap:wrap;gap:8px">
               ${
                 accounts.length > 0
                   ? `<select class="select" id="cap-source-select" style="width:160px;padding:5px 9px;font-size:12px">${sourceOpts}</select>`
                   : ""
               }
-              <button class="btn sm primary" id="btn-cap-send-audit" ${accounts.length === 0 ? "disabled" : ""}>${ICO.send} ${t("capStepAudit", languagePref)}</button>
-              <button class="btn sm" id="btn-cap-read-reply" ${accounts.length === 0 ? "disabled" : ""}>${ICO.download} ${t("capStepRead", languagePref)}</button>
-              <button class="btn sm" id="btn-cap-toggle-paste">${ICO.fileText} ${t("capStepPaste", languagePref)}</button>
+              <button class="btn sm primary" id="btn-cap-send-audit" ${accounts.length === 0 ? "disabled" : ""}>${ICO.send} ${t("capStepAudit")}</button>
+              <button class="btn sm" id="btn-cap-read-reply" ${accounts.length === 0 ? "disabled" : ""}>${ICO.download} ${t("capStepRead")}</button>
+              <button class="btn sm" id="btn-cap-toggle-paste">${ICO.fileText} ${t("capStepPaste")}</button>
             </div>
             ${
               capPasteOpen
                 ? `<div style="margin-top:10px;display:flex;flex-direction:column;gap:8px">
-                    <textarea id="cap-paste-textarea" class="textarea mono" rows="5" placeholder="${bi("粘贴 Muse 返回的 JSON 代码块…", "Paste JSON code block returned by Muse…")}">${esc(capPasteText)}</textarea>
+                    <textarea id="cap-paste-textarea" class="textarea mono" rows="5" placeholder="Paste JSON code block returned by Muse…">${esc(capPasteText)}</textarea>
                     <div class="field-row">
-                      <button class="btn sm primary" id="btn-cap-import-pasted">${ICO.plus} ${bi("解析并入库", "Parse & Import")}</button>
+                      <button class="btn sm primary" id="btn-cap-import-pasted">${ICO.plus} Parse & Import</button>
                     </div>
                   </div>`
                 : ""
             }
           </div>
-          <div class="section-grid">${capCards || `<div class="hint-text">${t("capEmpty", languagePref)}</div>`}</div>
+          <div class="section-grid">${capCards || `<div class="hint-text">${t("capEmpty")}</div>`}</div>
         </div>
       </main>
     `;
@@ -3997,12 +4663,12 @@ function renderSkillsPluginsStage(): string {
   const pluginCards = snapshot.plugins
     .map((pl) => {
       const featureBadges = [
-        pl.builtin ? `<span class="badge">内置</span>` : `<span class="badge ok">自定义</span>`,
+        pl.builtin ? `<span class="badge">Built-in</span>` : `<span class="badge ok">Custom</span>`,
         `<span class="badge muted">v${esc(pl.version)}</span>`,
         pl.customCss ? `<span class="badge muted">CSS</span>` : "",
         pl.slashCommands?.length ? `<span class="badge muted">${pl.slashCommands.length} Slash</span>` : "",
         pl.webhooks?.length ? `<span class="badge muted">${pl.webhooks.length} Webhook</span>` : "",
-        pl.bundledSkills?.length ? `<span class="badge muted">${pl.bundledSkills.length} 技能</span>` : "",
+        pl.bundledSkills?.length ? `<span class="badge muted">${pl.bundledSkills.length} Skills</span>` : "",
       ]
         .filter(Boolean)
         .join("");
@@ -4014,7 +4680,7 @@ function renderSkillsPluginsStage(): string {
                 .map(
                   (wh) => `
                 <div class="field-row">
-                  <input class="input" data-wh-plugin-id="${esc(pl.id)}" data-wh-id="${esc(wh.id)}" placeholder="输入参数传递给 ${esc(wh.name)}…" style="padding:5px 9px;font-size:12px" />
+                  <input class="input" data-wh-plugin-id="${esc(pl.id)}" data-wh-id="${esc(wh.id)}" placeholder="Enter arguments for ${esc(wh.name)}…" style="padding:5px 9px;font-size:12px" />
                   <button class="btn xs primary" data-run-wh-plugin="${esc(pl.id)}" data-run-wh-id="${esc(wh.id)}">${ICO.play} ${esc(wh.name)}</button>
                 </div>`
                 )
@@ -4041,12 +4707,12 @@ function renderSkillsPluginsStage(): string {
               pl.id === "builtin-custom-theme-css" ||
               pl.id === "builtin-quota-keepalive" ||
               !pl.builtin
-                ? `<button class="btn xs" data-config-plugin="${esc(pl.id)}">${ICO.sliders} 配置</button>`
+                ? `<button class="btn xs" data-config-plugin="${esc(pl.id)}">${ICO.sliders} Config</button>`
                 : ""
             }
             <div class="spacer"></div>
-            <button class="icon-op" data-export-plugin="${esc(pl.id)}" title="导出插件 JSON">${ICO.download}</button>
-            ${!pl.builtin ? `<button class="icon-op danger" data-delete-plugin="${esc(pl.id)}" title="卸载插件">${ICO.trash}</button>` : ""}
+            <button class="icon-op" data-export-plugin="${esc(pl.id)}" title="Export Plugin JSON">${ICO.download}</button>
+            ${!pl.builtin ? `<button class="icon-op danger" data-delete-plugin="${esc(pl.id)}" title="Uninstall Plugin">${ICO.trash}</button>` : ""}
           </div>
         </div>
       `;
@@ -4056,9 +4722,9 @@ function renderSkillsPluginsStage(): string {
   return `
     <main class="stage">
       <div class="subbar">
-        <span class="subbar-title">${ICO.puzzle} Muse 插件管理</span>
+        <span class="subbar-title">${ICO.puzzle} Muse Plugins</span>
         <div class="spacer"></div>
-        <button class="btn sm primary" id="btn-top-install-plugin">${ICO.plus} 安装自定义插件</button>
+        <button class="btn sm primary" id="btn-top-install-plugin">${ICO.plus} Install Custom Plugin</button>
       </div>
       <div class="stage-body">
         <div class="section-grid">${pluginCards}</div>
@@ -4069,91 +4735,75 @@ function renderSkillsPluginsStage(): string {
 
 const MUSE_CODE_PRESETS: Array<{
   preset: MuseCodePresetKind;
-  labelZh: string;
-  labelEn: string;
+  label: string;
   defaultName: string;
   baseUrl: string;
   authMode: MuseCodeAuthMode;
   defaultModel: string;
-  hintZh: string;
-  hintEn: string;
+  hint: string;
 }> = [
   {
     preset: "magpie",
-    labelZh: "本地 Magpie",
-    labelEn: "Local Magpie",
-    defaultName: "Magpie 本地网关",
+    label: "Local Magpie",
+    defaultName: "Magpie Local Gateway",
     baseUrl: "http://127.0.0.1:3425/v1",
     authMode: "none",
     defaultModel: "",
-    hintZh: "零配置对接本地 Magpie 订阅池（auth: none）",
-    hintEn: "Zero-config local Magpie gateway (auth: none)",
+    hint: "Zero-config local Magpie gateway (auth: none)",
   },
   {
     preset: "openrouter",
-    labelZh: "OpenRouter",
-    labelEn: "OpenRouter",
+    label: "OpenRouter",
     defaultName: "OpenRouter",
     baseUrl: "https://openrouter.ai/api/v1",
     authMode: "bearer",
     defaultModel: "google/gemini-2.5-pro",
-    hintZh: "一个 Key 切换 Gemini / GPT / Claude / DeepSeek",
-    hintEn: "One key for Gemini / GPT / Claude / DeepSeek",
+    hint: "One key for Gemini / GPT / Claude / DeepSeek",
   },
   {
     preset: "gemini",
-    labelZh: "Gemini 兼容接口",
-    labelEn: "Gemini OpenAI-Compat",
+    label: "Gemini OpenAI-Compat",
     defaultName: "Google Gemini",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
     authMode: "bearer",
     defaultModel: "gemini-2.5-pro",
-    hintZh: "直连 Google AI Studio OpenAI 兼容端点",
-    hintEn: "Direct Google AI Studio OpenAI-compatible endpoint",
+    hint: "Direct Google AI Studio OpenAI-compatible endpoint",
   },
   {
     preset: "openai",
-    labelZh: "OpenAI / GPT",
-    labelEn: "OpenAI / GPT",
+    label: "OpenAI / GPT",
     defaultName: "OpenAI",
     baseUrl: "https://api.openai.com/v1",
     authMode: "bearer",
     defaultModel: "gpt-4.1",
-    hintZh: "直连 OpenAI 官方 API 额度",
-    hintEn: "Direct OpenAI API endpoint",
+    hint: "Direct OpenAI API endpoint",
   },
   {
     preset: "claude",
-    labelZh: "Claude (兼容网关)",
-    labelEn: "Claude (Compat Gateway)",
+    label: "Claude (Compat Gateway)",
     defaultName: "Claude (OpenRouter)",
     baseUrl: "https://openrouter.ai/api/v1",
     authMode: "bearer",
     defaultModel: "anthropic/claude-sonnet-4",
-    hintZh: "Muse Code 仅支持 OpenAI 兼容协议：请填写 OpenRouter、本地 Magpie 或支持协议转换的中转站地址（不可直连 api.anthropic.com）",
-    hintEn: "Muse Code requires OpenAI-compatible endpoints: use OpenRouter, local Magpie, or a compatible relay (direct api.anthropic.com is unsupported)",
+    hint: "Muse Code requires OpenAI-compatible endpoints: use OpenRouter, local Magpie, or a compatible relay (direct api.anthropic.com is unsupported)",
   },
   {
     preset: "deepseek",
-    labelZh: "DeepSeek",
-    labelEn: "DeepSeek",
+    label: "DeepSeek",
     defaultName: "DeepSeek",
     baseUrl: "https://api.deepseek.com/v1",
     authMode: "bearer",
     defaultModel: "deepseek-chat",
-    hintZh: "直连 DeepSeek 官方 API",
-    hintEn: "Direct DeepSeek API endpoint",
+    hint: "Direct DeepSeek API endpoint",
   },
   {
     preset: "custom",
-    labelZh: "自定义中转 / 本地",
-    labelEn: "Custom Relay / Local",
-    defaultName: "自定义 API",
+    label: "Custom Relay / Local",
+    defaultName: "Custom API",
     baseUrl: "",
     authMode: "bearer",
     defaultModel: "",
-    hintZh: "任意 OpenAI 兼容中转站、CLIProxyAPI 或 Ollama",
-    hintEn: "Any OpenAI-compatible relay, CLIProxyAPI, or Ollama",
+    hint: "Any OpenAI-compatible relay, CLIProxyAPI, or Ollama",
   },
 ];
 
@@ -4201,15 +4851,15 @@ function maskSecretInline(secret: string): string {
 
 function renderSubViewNotice(): string {
   if (localToast) {
-    return `<div class="notice-bar ${localToast.isError ? "error" : ""}" style="margin:0">
+    return `<div class="notice-bar ${toastNeedsAnim ? "toast-in " : ""}${localToast.isError ? "error" : ""}" style="margin:0">
       <span class="notice-bar-text">${esc(localToast.text)}</span>
-      <button class="notice-bar-close" id="btn-dismiss-notice" title="${bi("关闭提示", "Dismiss")}">${ICO.close}</button>
+      <button class="notice-bar-close" id="btn-dismiss-notice" title="Dismiss">${ICO.close}</button>
     </div>`;
   }
   if (snapshot?.notice && snapshot.notice !== dismissedSnapshotNotice) {
     return `<div class="notice-bar" style="margin:0">
       <span class="notice-bar-text">${esc(snapshot.notice)}</span>
-      <button class="notice-bar-close" id="btn-dismiss-notice" title="${bi("关闭提示", "Dismiss")}">${ICO.close}</button>
+      <button class="notice-bar-close" id="btn-dismiss-notice" title="Dismiss">${ICO.close}</button>
     </div>`;
   }
   return "";
@@ -4229,12 +4879,12 @@ function renderMuseCodeStage(): string {
 
   const presetCards = MUSE_CODE_PRESETS.map(
     (p) => `
-      <button class="mc-preset-card" data-mc-preset="${esc(p.preset)}" title="${esc(bi(p.hintZh, p.hintEn))}">
+      <button class="mc-preset-card" data-mc-preset="${esc(p.preset)}" title="${esc(p.hint)}">
         <div class="mc-preset-top">
-          <span class="mc-preset-name">${esc(bi(p.labelZh, p.labelEn))}</span>
+          <span class="mc-preset-name">${esc(p.label)}</span>
           <span class="mc-preset-add">${ICO.plus}</span>
         </div>
-        <div class="mc-preset-desc">${esc(bi(p.hintZh, p.hintEn))}</div>
+        <div class="mc-preset-desc">${esc(p.hint)}</div>
       </button>
     `
   ).join("");
@@ -4243,18 +4893,18 @@ function renderMuseCodeStage(): string {
     <div class="card mc-prov-card ${isOfficialActive ? "is-active" : ""}">
       <div class="row" style="justify-content:space-between;align-items:flex-start;gap:8px">
         <div style="min-width:0">
-          <div style="font-weight:750;font-size:14px">${bi("Meta 官方默认", "Meta Official Default")}</div>
-          <div class="hint-text" style="margin-top:3px;line-height:1.45">${bi("使用 Meta 官方 OAuth 登录与原生额度，不走第三方接口", "Uses native Meta OAuth login & built-in quota without third-party endpoints")}</div>
+          <div style="font-weight:750;font-size:14px">Meta Official Default</div>
+          <div class="hint-text" style="margin-top:3px;line-height:1.45">Uses native Meta OAuth login & built-in quota without third-party endpoints</div>
         </div>
         ${
           isOfficialActive
-            ? `<span class="pill ok">${bi("当前生效", "Active")}</span>`
-            : `<span class="pill">${bi("官方", "Official")}</span>`
+            ? `<span class="pill ok">Active</span>`
+            : `<span class="pill">Official</span>`
         }
       </div>
       <div class="row" style="margin-top:auto;padding-top:12px;gap:8px;flex-wrap:wrap">
         <button class="btn sm ${isOfficialActive ? "" : "primary"}" data-mc-apply="official" ${isOfficialActive ? "disabled" : ""}>
-          ${isOfficialActive ? bi("✓ 当前正在使用", "✓ Active") : bi("切回官方默认", "Switch to Official")}
+          ${isOfficialActive ? "✓ Active" : "Switch to Official"}
         </button>
       </div>
     </div>
@@ -4266,35 +4916,35 @@ function renderMuseCodeStage(): string {
       const presetMeta = MUSE_CODE_PRESETS.find((x) => x.preset === p.preset);
       const authLabel =
         p.authMode === "none"
-          ? bi("无鉴权 (none)", "No Auth (none)")
+          ? "No Auth (none)"
           : p.apiKey.trim()
             ? `Bearer ${maskSecretInline(p.apiKey)}`
-            : bi("环境变量 META_API_KEY", "Env META_API_KEY");
+            : "Env META_API_KEY";
       return `
         <div class="card mc-prov-card ${active ? "is-active" : ""}">
           <div class="row" style="justify-content:space-between;align-items:flex-start;gap:8px">
             <div style="min-width:0">
               <div class="row" style="gap:6px;flex-wrap:wrap">
                 <span style="font-weight:750;font-size:14px">${esc(p.name)}</span>
-                ${presetMeta ? `<span class="pill">${esc(bi(presetMeta.labelZh, presetMeta.labelEn))}</span>` : ""}
+                ${presetMeta ? `<span class="pill">${esc(presetMeta.label)}</span>` : ""}
                 ${p.lastLatencyMs ? `<span class="pill ok">${p.lastLatencyMs}ms</span>` : ""}
               </div>
               <div class="hint-text" style="margin-top:4px;word-break:break-all;font-family:var(--mono);font-size:11.5px">${esc(p.baseUrl)}</div>
             </div>
-            ${active ? `<span class="pill ok">${bi("当前生效", "Active")}</span>` : ""}
+            ${active ? `<span class="pill ok">Active</span>` : ""}
           </div>
           <div class="row" style="margin-top:8px;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--text-2)">
-            <span><strong>${bi("模型：", "Model: ")}</strong>${esc(p.model || bi("跟随服务端默认", "Server default"))}</span>
-            <span><strong>${bi("鉴权：", "Auth: ")}</strong>${esc(authLabel)}</span>
+            <span><strong>Model: </strong>${esc(p.model || "Server default")}</span>
+            <span><strong>Auth: </strong>${esc(authLabel)}</span>
           </div>
           <div class="row" style="margin-top:auto;padding-top:12px;gap:6px;flex-wrap:wrap">
             <button class="btn sm ${active ? "" : "primary"}" data-mc-apply="${esc(p.id)}" ${active ? "disabled" : ""}>
-              ${active ? bi("✓ 当前正在使用", "✓ Active") : bi("立即启用", "Activate")}
+              ${active ? "✓ Active" : "Activate"}
             </button>
-            <button class="btn sm" data-mc-test="${esc(p.id)}">${ICO.zap} ${bi("测速/拉模型", "Test & Fetch")}</button>
-            <button class="btn sm" data-mc-sync-group="${esc(p.id)}" title="${bi("一键同步到群聊室外部 Agent，可在群里直接 @ 它", "Sync to Group Chat external agents")}">${ICO.groups} ${bi("同步到群聊", "Add to Group")}</button>
-            <button class="btn sm" data-mc-edit="${esc(p.id)}">${bi("编辑", "Edit")}</button>
-            <button class="btn sm danger" data-mc-del="${esc(p.id)}">${bi("删除", "Delete")}</button>
+            <button class="btn sm" data-mc-test="${esc(p.id)}">${ICO.zap} Test & Fetch</button>
+            <button class="btn sm" data-mc-sync-group="${esc(p.id)}" title="Sync to Group Chat external agents">${ICO.groups} Add to Group</button>
+            <button class="btn sm" data-mc-edit="${esc(p.id)}">Edit</button>
+            <button class="btn sm danger" data-mc-del="${esc(p.id)}">Delete</button>
           </div>
         </div>
       `;
@@ -4302,7 +4952,7 @@ function renderMuseCodeStage(): string {
     .join("");
 
   const activeNameLabel = isOfficialActive
-    ? bi("Meta 官方默认", "Meta Official")
+    ? "Meta Official"
     : `${activeProv ? activeProv.name : st?.currentBaseUrl || "Custom"}${st?.currentModel ? ` · ${st.currentModel}` : ""}`;
 
   const onboardingStrip =
@@ -4310,32 +4960,29 @@ function renderMuseCodeStage(): string {
       ? `
         <div class="mc-intro-box">
           <div class="mc-intro-what">
-            <span class="pill" style="background:var(--panel-bg);border-color:var(--primary-soft-border);color:var(--primary)">${bi("功能说明", "What is this?")}</span>
-            <p>${bi(
-              "<strong>让你的 Muse 接入任何第三方模型。</strong>Muse Code 默认只走 Meta 官方模型；在这里一键接入你自己的 <strong>Gemini / Claude / GPT / DeepSeek / OpenRouter 或本地网关</strong>，点击即热切生效（Key 不落盘、免重启终端），还能一键同步到「群聊室」协作。",
-              "<strong>Connect your Muse to any third-party model.</strong> Muse Code defaults to Meta's built-in model — plug in your own <strong>Gemini, Claude, GPT, DeepSeek, OpenRouter, or local gateway</strong> in one click, hot-switch live with keys kept off disk, and sync into Group Chat."
-            )}</p>
+            <span class="pill" style="background:var(--panel-bg);border-color:var(--primary-soft-border);color:var(--primary)">What is this?</span>
+            <p><strong>Connect your Muse to any third-party model.</strong> Muse Code defaults to Meta's built-in model — plug in your own <strong>Gemini, Claude, GPT, DeepSeek, OpenRouter, or local gateway</strong> in one click, hot-switch live with keys kept off disk, and sync into Group Chat.</p>
           </div>
           <div class="mc-guide">
             <div class="mc-guide-step ${st?.cliInstalled ? "done" : ""}">
               <span class="mc-step-num">${st?.cliInstalled ? "✓" : "1"}</span>
               <div>
-                <strong>${bi("安装 Muse Code CLI", "Install Muse Code CLI")}</strong>
-                <span>${st?.cliInstalled ? bi("已检测到本机 CLI，可直接切换模型", "CLI detected and ready") : bi("还没装？点下方「复制安装命令」到终端执行", "Click Copy Install Cmd below and run in terminal")}</span>
+                <strong>Install Muse Code CLI</strong>
+                <span>${st?.cliInstalled ? "CLI detected and ready" : "Click Copy Install Cmd below and run in terminal"}</span>
               </div>
             </div>
             <div class="mc-guide-step">
               <span class="mc-step-num">2</span>
               <div>
-                <strong>${bi("选一个预设填入 API Key", "Pick a Preset & Add Key")}</strong>
-                <span>${bi("支持 Gemini / OpenAI / Claude 网关 / DeepSeek / 本地 Magpie", "Works with Gemini, OpenAI, Claude gateways, DeepSeek & Magpie")}</span>
+                <strong>Pick a Preset & Add Key</strong>
+                <span>Works with Gemini, OpenAI, Claude gateways, DeepSeek & Magpie</span>
               </div>
             </div>
             <div class="mc-guide-step">
               <span class="mc-step-num">3</span>
               <div>
-                <strong>${bi("点「立即启用」热切生效", "Click Activate to Hot-Switch")}</strong>
-                <span>${bi("终端里直接跑 muse 立即用新模型，无需重启或改环境变量", "Run muse in terminal immediately — no restarts or env edits")}</span>
+                <strong>Click Activate to Hot-Switch</strong>
+                <span>Run muse in terminal immediately — no restarts or env edits</span>
               </div>
             </div>
           </div>
@@ -4349,19 +4996,19 @@ function renderMuseCodeStage(): string {
         <div class="centered-canvas">
           <div class="canvas-header">
             <div>
-              <h1>${ICO.terminal} Muse Code · ${bi("终端编程模型热切", "CLI Model Switcher")}</h1>
-              <p class="hint-text" style="margin:4px 0 0">${bi("让你的 Muse（Muse Code）一键接入任何第三方模型与本地网关，自动保留 MCP 配置，明文 Key 不落盘。", "Connect your Muse (Muse Code) to any third-party model or local gateway in one click while keeping MCP settings safe and API keys off disk.")}</p>
+              <h1>${ICO.terminal} Muse Code · CLI Model Manager</h1>
+              <p class="hint-text" style="margin:4px 0 0">Connect your Muse (Muse Code) to any third-party model or local gateway in one click while keeping MCP settings safe and API keys off disk.</p>
             </div>
             <div class="row" style="gap:8px;flex-shrink:0">
-              <button class="btn sm" id="btn-mc-refresh">${ICO.refresh} ${bi("刷新", "Refresh")}</button>
-              <button class="btn sm primary" id="btn-mc-add">${ICO.plus} ${bi("新增供应商", "Add Provider")}</button>
+              <button class="btn sm" id="btn-mc-refresh">${ICO.refresh} Refresh</button>
+              <button class="btn sm primary" id="btn-mc-add">${ICO.plus} Add Provider</button>
             </div>
           </div>
 
           ${noticeHtml}
           <div class="mc-subtabs" role="tablist">
-            <button type="button" role="tab" aria-selected="${museCodeSubTab === "cli" ? "true" : "false"}" class="mc-subtab-btn ${museCodeSubTab === "cli" ? "active" : ""}" data-mc-subtab="cli">${ICO.terminal}<span>${bi("终端模型热切（Muse Code）", "CLI Model Switcher")}</span></button>
-            <button type="button" role="tab" aria-selected="${museCodeSubTab === "automation" ? "true" : "false"}" class="mc-subtab-btn ${museCodeSubTab === "automation" ? "active" : ""}" data-mc-subtab="automation">${ICO.zap}<span>${bi("外部连接与自动化（MCP / 桥接 / MuseLink）", "MCP Gateway & Automation")}</span></button>
+            <button type="button" role="tab" aria-selected="${museCodeSubTab === "cli" ? "true" : "false"}" class="mc-subtab-btn ${museCodeSubTab === "cli" ? "active" : ""}" data-mc-subtab="cli">${ICO.terminal}<span>CLI Model Manager</span></button>
+            <button type="button" role="tab" aria-selected="${museCodeSubTab === "automation" ? "true" : "false"}" class="mc-subtab-btn ${museCodeSubTab === "automation" ? "active" : ""}" data-mc-subtab="automation">${ICO.zap}<span>MCP Gateway & Automation</span></button>
           </div>
           <div class="mc-subtab-pane" style="${museCodeSubTab === "cli" ? "" : "display:none"}">
             ${onboardingStrip}
@@ -4369,9 +5016,9 @@ function renderMuseCodeStage(): string {
             <div class="mc-status-grid">
             <div class="card mc-status-card">
               <div class="mc-status-head">
-                <span class="mc-status-label">${bi("当前生效配置", "Active Configuration")}</span>
+                <span class="mc-status-label">Active Configuration</span>
                 <span class="pill ${st?.cliInstalled ? "ok" : ""}">
-                  ${st?.cliInstalled ? bi("✓ CLI 已安装", "✓ CLI Installed") : bi("未检测到 muse CLI", "CLI Not Installed")}
+                  ${st?.cliInstalled ? "✓ CLI Installed" : "CLI Not Installed"}
                 </span>
               </div>
               <div class="mc-status-value">${esc(activeNameLabel)}</div>
@@ -4381,18 +5028,18 @@ function renderMuseCodeStage(): string {
               <div class="row" style="margin-top:auto;padding-top:10px;gap:6px;flex-wrap:wrap">
                 ${
                   !st?.cliInstalled
-                    ? `<button class="btn xs primary" id="btn-mc-copy-install" data-install-cmd="${esc(installCmd)}">${ICO.terminal} ${bi("复制安装命令", "Copy Install Cmd")}</button>`
+                    ? `<button class="btn xs primary" id="btn-mc-copy-install" data-install-cmd="${esc(installCmd)}">${ICO.terminal} Copy Install Cmd</button>`
                     : ""
                 }
-                <button class="btn xs" id="btn-mc-open-file">${ICO.folder} ${bi("查看配置文件", "Reveal File")}</button>
+                <button class="btn xs" id="btn-mc-open-file">${ICO.folder} Reveal File</button>
                 ${
                   st?.hasBackup
-                    ? `<button class="btn xs" id="btn-mc-restore-bak">${ICO.refresh} ${bi("还原备份", "Restore Backup")}</button>`
+                    ? `<button class="btn xs" id="btn-mc-restore-bak">${ICO.refresh} Restore Backup</button>`
                     : ""
                 }
                 ${
                   !isOfficialActive
-                    ? `<button class="btn xs" data-mc-apply="official">${bi("恢复官方默认", "Reset Official")}</button>`
+                    ? `<button class="btn xs" data-mc-apply="official">Reset Official</button>`
                     : ""
                 }
               </div>
@@ -4400,33 +5047,30 @@ function renderMuseCodeStage(): string {
 
             <div class="card mc-status-card">
               <div class="mc-status-head">
-                <span class="mc-status-label">${bi("本机热切代理", "Local Hot-Switch Proxy")}</span>
+                <span class="mc-status-label">Local Hot-Switch Proxy</span>
                 <span class="pill ${st?.proxy?.running ? "ok" : ""}">
                   ${
                     st?.proxy?.enabled
                       ? st.proxy.running
-                        ? bi("● 运行中", "● Running")
-                        : bi("启动中…", "Starting…")
-                      : bi("直连模式", "Direct Mode")
+                        ? "● Running"
+                        : "Starting…"
+                      : "Direct Mode"
                   }
                 </span>
               </div>
               <div class="mc-status-value" style="font-family:var(--mono);font-size:13.5px">
-                ${st?.proxy?.enabled ? esc(st.proxy.baseUrl || "http://127.0.0.1:18421/v1") : bi("已关闭（API Key 写入配置文件）", "Off (Writes key to settings.json)")}
+                ${st?.proxy?.enabled ? esc(st.proxy.baseUrl || "http://127.0.0.1:18421/v1") : "Off (Writes key to settings.json)"}
               </div>
               <div class="hint-text" style="font-size:12px;line-height:1.45">
-                ${bi(
-                  "推荐开启：明文 API Key 不落盘、切模型免重启终端，并自动统计精确 Token。",
-                  "Recommended: keeps API keys off disk, hot-switches without terminal restarts, and tracks exact tokens."
-                )}
-                ${st?.proxy?.requestsHandled ? ` · ${bi("已转发", "Forwarded")} ${st.proxy.requestsHandled} ${bi("次", "reqs")}` : ""}
+                Recommended: keeps API keys off disk, hot-switches without terminal restarts, and tracks exact tokens.
+                ${st?.proxy?.requestsHandled ? ` · Forwarded ${st.proxy.requestsHandled} reqs` : ""}
                 ${st?.proxy?.lastError ? `<div style="color:var(--danger);margin-top:4px">${esc(st.proxy.lastError)}</div>` : ""}
               </div>
               <div class="row" style="margin-top:auto;padding-top:10px;gap:6px;flex-wrap:wrap">
                 <button class="btn xs ${st?.proxy?.enabled ? "" : "primary"}" id="btn-mc-toggle-proxy">
-                  ${st?.proxy?.enabled ? bi("切回直连模式", "Switch to Direct") : bi("开启热切代理", "Enable Proxy")}
+                  ${st?.proxy?.enabled ? "Switch to Direct" : "Enable Proxy"}
                 </button>
-                <button class="btn xs" id="btn-mc-open-usage">${ICO.chart} ${bi("查看用量统计", "Usage Stats")}</button>
+                <button class="btn xs" id="btn-mc-open-usage">${ICO.chart} Usage Stats</button>
               </div>
             </div>
           </div>
@@ -4436,16 +5080,16 @@ function renderMuseCodeStage(): string {
           <div class="card mc-status-card ui-accordion ${isAccordionOpen("auto-mcp", true) ? "open" : ""}" data-accordion-box="auto-mcp" style="margin-top:0">
             <button type="button" class="ui-acc-head" data-accordion-toggle="auto-mcp" aria-expanded="${isAccordionOpen("auto-mcp", true) ? "true" : "false"}">
               <span class="ui-acc-head-left">
-                <span class="mc-status-label">${bi("外部开发工具直连网关（Local MCP Gateway）", "External Dev Tool Gateway (Local MCP)")}</span>
+                <span class="mc-status-label">External Dev Tool Gateway (Local MCP)</span>
               </span>
               <span class="ui-acc-head-right">
                 <span class="pill ${mcpGatewayStatusCache?.running ? "ok" : ""}">
                   ${
                     mcpGatewayStatusCache?.enabled
                       ? mcpGatewayStatusCache.running
-                        ? bi("● 监听中 · 127.0.0.1", "● Listening · 127.0.0.1")
-                        : bi("启动中…", "Starting…")
-                      : bi("已关闭（按需开启）", "Off (Opt-in)")
+                        ? "● Listening · 127.0.0.1"
+                        : "Starting…"
+                      : "Off (Opt-in)"
                   }
                 </span>
                 <span class="ui-acc-chev">▾</span>
@@ -4456,44 +5100,41 @@ function renderMuseCodeStage(): string {
               ${
                 mcpGatewayStatusCache?.enabled
                   ? esc(mcpGatewayStatusCache.endpointUrl || `http://127.0.0.1:${DEFAULT_MCP_GATEWAY_PORT}/mcp`)
-                  : bi("让 Claude Code / Cursor / Codex 直接调用本地 Muse 多号池", "Let Claude Code / Cursor / Codex dispatch prompts to your local Muse pool")
+                  : "Let Claude Code / Cursor / Codex dispatch prompts to your local Muse pool"
               }
             </div>
             <div class="hint-text" style="font-size:12px;line-height:1.5">
-              ${bi(
-                "仅监听本机回环 127.0.0.1 并强制 Bearer Token 鉴权；对外暴露 7 个标准 MCP 工具（muse_list_accounts / muse_send_prompt / muse_read_latest_output / muse_switch_account / muse_upload_file / muse_download_media / muse_warmup_account）。其中 muse_upload_file 仅允许读取下方「本机电脑桥接」白名单目录内 ≤ 20 MB 文件。",
-                "Loopback-only (127.0.0.1) with Bearer token auth. Exposes 7 standard MCP tools including local file upload (whitelisted Local Bridge dirs, ≤20 MB), media download, and account container warmup."
-              )}
+              Loopback-only (127.0.0.1) with Bearer token auth. Exposes 7 standard MCP tools including local file upload (whitelisted Local Bridge dirs, ≤20 MB), media download, and account container warmup.
               ${
                 mcpGatewayStatusCache?.token
                   ? ` · Token: <code class="mono">${esc(maskMcpGatewayToken(mcpGatewayStatusCache.token))}</code>`
                   : ""
               }
-              ${mcpGatewayStatusCache?.requestsHandled ? ` · ${bi("已响应", "Handled")} ${mcpGatewayStatusCache.requestsHandled} ${bi("次", "reqs")}` : ""}
+              ${mcpGatewayStatusCache?.requestsHandled ? ` · Handled ${mcpGatewayStatusCache.requestsHandled} reqs` : ""}
               ${mcpGatewayStatusCache?.lastError ? `<div style="color:var(--danger);margin-top:4px">${esc(mcpGatewayStatusCache.lastError)}</div>` : ""}
             </div>
             <div class="row" style="padding-top:10px;gap:6px;flex-wrap:wrap;align-items:center">
               <button class="btn xs ${mcpGatewayStatusCache?.enabled ? "" : "primary"}" id="btn-mcp-gw-toggle">
-                ${mcpGatewayStatusCache?.enabled ? bi("关闭直连网关", "Disable Gateway") : bi("开启直连网关", "Enable Gateway")}
+                ${mcpGatewayStatusCache?.enabled ? "Disable Gateway" : "Enable Gateway"}
               </button>
               <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;margin:0">
-                <span>${bi("端口", "Port")}</span>
+                <span>Port</span>
                 <input id="inp-mcp-gw-port" class="input mono" type="number" min="1024" max="65535" style="width:74px;height:24px;font-size:11.5px;padding:0 6px" value="${mcpGatewayStatusCache?.port || DEFAULT_MCP_GATEWAY_PORT}" />
               </label>
-              <button class="btn xs" id="btn-mcp-gw-save-port">${bi("应用端口", "Apply Port")}</button>
+              <button class="btn xs" id="btn-mcp-gw-save-port">Apply Port</button>
               <button class="btn xs" id="btn-mcp-warmup-all" ${warmupInProgress ? "disabled" : ""}>
-                ${warmupInProgress ? bi("预热中…", "Warming…") : bi("⚡ 一键预热全部账号", "⚡ Warm Up All Accounts")}
+                ${warmupInProgress ? "Warming…" : "⚡ Warm Up All Accounts"}
               </button>
               <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;cursor:pointer;margin:0 0 0 4px">
                 <input type="checkbox" id="chk-auto-warmup" ${snapshot?.settings.autoWarmupOnStart ? "checked" : ""} />
-                <span>${bi("启动时自动预热", "Auto-warmup on start")}</span>
+                <span>Auto-warmup on start</span>
               </label>
               ${
                 mcpGatewayStatusCache?.enabled && mcpGatewayStatusCache.token
-                  ? `<button class="btn xs" id="btn-mcp-copy-claude">${ICO.terminal} ${bi("复制 Claude Code 命令", "Copy Claude Code")}</button>
-                     <button class="btn xs" id="btn-mcp-copy-cursor">${bi("复制 Cursor JSON", "Copy Cursor JSON")}</button>
-                     <button class="btn xs" id="btn-mcp-copy-codex">${bi("复制 Codex TOML", "Copy Codex TOML")}</button>
-                     <button class="btn xs ghost" id="btn-mcp-rotate-token">${bi("重置 Token", "Rotate Token")}</button>`
+                  ? `<button class="btn xs" id="btn-mcp-copy-claude">${ICO.terminal} Copy Claude Code</button>
+                     <button class="btn xs" id="btn-mcp-copy-cursor">Copy Cursor JSON</button>
+                     <button class="btn xs" id="btn-mcp-copy-codex">Copy Codex TOML</button>
+                     <button class="btn xs ghost" id="btn-mcp-rotate-token">Rotate Token</button>`
                   : ""
               }
             </div>
@@ -4504,11 +5145,11 @@ function renderMuseCodeStage(): string {
             const ml = museLinkDetectCache;
             const mlStatusLabel = ml
               ? ml.running
-                ? bi("● MuseLink 运行中", "● MuseLink Running")
+                ? "● MuseLink Running"
                 : ml.installed
-                  ? bi("已安装（未运行）", "Installed (Idle)")
-                  : bi("未检测到", "Not Detected")
-              : bi("检测中…", "Checking…");
+                  ? "Installed (Idle)"
+                  : "Not Detected"
+              : "Checking…";
             const mlBindings = loadMuseLinkBindings();
             const accs = snapshot?.accounts || [];
             if (!museLinkSelectedAccountId || !accs.some((a) => a.id === museLinkSelectedAccountId)) {
@@ -4519,7 +5160,7 @@ function renderMuseCodeStage(): string {
             return `<div class="card mc-status-card ui-accordion ${isAccordionOpen("auto-muselink", false) ? "open" : ""}" data-accordion-box="auto-muselink">
               <button type="button" class="ui-acc-head" data-accordion-toggle="auto-muselink" aria-expanded="${isAccordionOpen("auto-muselink", false) ? "true" : "false"}">
                 <span class="ui-acc-head-left">
-                  <span class="mc-status-label">${bi("MuseLink 生态协同（MIT 开源联动 · 防冷启动）", "MuseLink Synergy (MIT Ecosystem · Zero Cold-Start)")}</span>
+                  <span class="mc-status-label">MuseLink Synergy (MIT Ecosystem · Zero Cold-Start)</span>
                 </span>
                 <span class="ui-acc-head-right">
                   <span class="pill ${ml?.running ? "ok" : ""}">${mlStatusLabel}</span>
@@ -4528,33 +5169,30 @@ function renderMuseCodeStage(): string {
               </button>
               <div class="ui-acc-body"><div class="ui-acc-inner">
               <div class="hint-text" style="font-size:12px;line-height:1.55">
-                ${bi(
-                  "Muse Switcher 负责多号容器隔离、自动预热与本地 MCP 网关；搭配开源项目 Aenvo/MuseLink（官方自定义连接器 + 沙箱命令），可实现「多号常驻预热 + 双向文件收发」。开启上方「启动时自动预热」可彻底消除脚本/连接器首次调用冷启动超时。",
-                  "Muse Switcher handles isolated multi-account containers, pre-warming, and local MCP; pair with Aenvo/MuseLink for official custom connector file/sandbox access without cold-start delays."
-                )}
-                ${boundCount > 0 ? ` · ${bi(`已登记 ${boundCount} 个账号的连接器备忘`, `${boundCount} account connector memo(s)`)}` : ""}
+                Muse Manager handles isolated multi-account containers, pre-warming, and local MCP; pair with Aenvo/MuseLink for official custom connector file/sandbox access without cold-start delays.
+                ${boundCount > 0 ? ` · ${`${boundCount} account connector memo(s)`}` : ""}
               </div>
               <div class="row" style="padding-top:8px;gap:6px;flex-wrap:wrap;align-items:center">
-                <button class="btn xs" id="btn-ml-refresh">${bi("刷新检测", "Re-check")}</button>
-                <button class="btn xs" id="btn-ml-open-repo">${bi("打开 MuseLink GitHub", "Open MuseLink GitHub")}</button>
+                <button class="btn xs" id="btn-ml-refresh">Re-check</button>
+                <button class="btn xs" id="btn-ml-open-repo">Open MuseLink GitHub</button>
                 <button class="btn xs" id="btn-ml-warmup-all" ${warmupInProgress ? "disabled" : ""}>
-                  ${warmupInProgress ? bi("预热中…", "Warming…") : bi("预热全部账号供连接器调用", "Warm Up Accounts for Connector")}
+                  ${warmupInProgress ? "Warming…" : "Warm Up Accounts for Connector"}
                 </button>
               </div>
               ${
                 accs.length > 0
                   ? `<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:6px">
-                      <div style="font-size:11.5px;color:var(--text-muted)">${bi("按账号管理 MuseLink 连接器地址与 Token 备忘（仅存本机，方便多号切换不串号）：", "Per-account MuseLink connector URL & token memo (local-only):")}</div>
+                      <div style="font-size:11.5px;color:var(--text-muted)">Per-account MuseLink connector URL & token memo (local-only):</div>
                       <div class="row" style="gap:6px;flex-wrap:wrap;align-items:center">
                         <select id="sel-ml-account" class="input" style="height:26px;font-size:11.5px;padding:0 6px;min-width:130px">
                           ${accs.map((a) => `<option value="${esc(a.id)}" ${a.id === museLinkSelectedAccountId ? "selected" : ""}>${esc(a.alias || a.email || a.id.slice(0, 6))}${mlBindings[a.id] ? " ✓" : ""}</option>`).join("")}
                         </select>
                         <input id="inp-ml-url" class="input mono" style="flex:1;min-width:170px;height:26px;font-size:11.5px;padding:0 8px" placeholder="https://xxx.ts.net/agent/v1" value="${esc(curBind?.connectorUrl || "")}" />
-                        <input id="inp-ml-token" class="input mono" style="width:150px;height:26px;font-size:11.5px;padding:0 8px" placeholder="${bi("Token 备注/片段", "Token memo")}" value="${esc(curBind?.tokenHint || "")}" />
-                        <button class="btn xs primary" id="btn-ml-save-bind">${bi("保存", "Save")}</button>
-                        ${curBind?.connectorUrl ? `<button class="btn xs" id="btn-ml-copy-url">${bi("复制地址", "Copy URL")}</button>` : ""}
-                        ${curBind?.tokenHint ? `<button class="btn xs" id="btn-ml-copy-token">${bi("复制 Token", "Copy Token")}</button>` : ""}
-                        ${curBind ? `<button class="btn xs ghost" id="btn-ml-del-bind">${bi("清除", "Clear")}</button>` : ""}
+                        <input id="inp-ml-token" class="input mono" style="width:150px;height:26px;font-size:11.5px;padding:0 8px" placeholder="Token memo" value="${esc(curBind?.tokenHint || "")}" />
+                        <button class="btn xs primary" id="btn-ml-save-bind">Save</button>
+                        ${curBind?.connectorUrl ? `<button class="btn xs" id="btn-ml-copy-url">Copy URL</button>` : ""}
+                        ${curBind?.tokenHint ? `<button class="btn xs" id="btn-ml-copy-token">Copy Token</button>` : ""}
+                        ${curBind ? `<button class="btn xs ghost" id="btn-ml-del-bind">Clear</button>` : ""}
                       </div>
                     </div>`
                   : ""
@@ -4566,21 +5204,18 @@ function renderMuseCodeStage(): string {
           <div class="card mc-status-card ui-accordion ${isAccordionOpen("auto-bridge", Boolean(snapshot?.settings.localBridge?.enabled)) ? "open" : ""}" data-accordion-box="auto-bridge">
             <button type="button" class="ui-acc-head" data-accordion-toggle="auto-bridge" aria-expanded="${isAccordionOpen("auto-bridge", Boolean(snapshot?.settings.localBridge?.enabled)) ? "true" : "false"}">
               <span class="ui-acc-head-left">
-                <span class="mc-status-label">${bi("本机电脑桥接（让 Muse 安全操作本机目录）", "Local Computer Bridge (Let Muse Access Whitelisted Folders)")}</span>
+                <span class="mc-status-label">Local Computer Bridge (Let Muse Access Whitelisted Folders)</span>
               </span>
               <span class="ui-acc-head-right">
                 <span class="pill ${snapshot?.settings.localBridge?.enabled ? "ok" : ""}">
-                  ${snapshot?.settings.localBridge?.enabled ? bi("● 已开启 · 沙箱保护", "● Active · Sandboxed") : bi("已关闭（按需开启）", "Off (Opt-in)")}
+                  ${snapshot?.settings.localBridge?.enabled ? "● Active · Sandboxed" : "Off (Opt-in)"}
                 </span>
                 <span class="ui-acc-chev">▾</span>
               </span>
             </button>
             <div class="ui-acc-body"><div class="ui-acc-inner">
             <div class="hint-text" style="font-size:12px;line-height:1.55">
-              ${bi(
-                "仅允许在下方白名单目录内执行（符号链接防逃逸校验）；写入文件与终端命令默认每次弹窗人工审批，执行结果自动回传给 Muse 对话。",
-                "Strictly sandboxed to whitelisted folders (symlink-checked); file writes and shell commands always require explicit confirmation before returning results to Muse."
-              )}
+              Strictly sandboxed to whitelisted folders (symlink-checked); file writes and shell commands always require explicit confirmation before returning results to Muse.
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
               ${
@@ -4589,31 +5224,31 @@ function renderMuseCodeStage(): string {
                       .map(
                         (dir) => `<span class="badge muted mono" style="display:inline-flex;align-items:center;gap:5px;padding:3px 8px">
                           <span>${esc(dir)}</span>
-                          <button type="button" data-lb-remove-dir="${esc(dir)}" style="border:0;background:transparent;color:inherit;cursor:pointer;padding:0;font-weight:700" title="${bi("移除目录", "Remove")}">×</button>
+                          <button type="button" data-lb-remove-dir="${esc(dir)}" style="border:0;background:transparent;color:inherit;cursor:pointer;padding:0;font-weight:700" title="Remove">×</button>
                         </span>`
                       )
                       .join("")
-                  : `<span class="hint-text">${bi("尚未添加白名单目录", "No whitelisted folder added yet")}</span>`
+                  : `<span class="hint-text">No whitelisted folder added yet</span>`
               }
             </div>
             <div class="row" style="padding-top:10px;gap:12px;flex-wrap:wrap;align-items:center">
               <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;margin:0;cursor:pointer">
                 <input type="checkbox" id="cb-lb-auto-read" ${snapshot?.settings.localBridge?.autoApproveReads ? "checked" : ""} />
-                <span>${bi("只读工具自动执行（列目录/读文件）", "Auto-run read-only tools")}</span>
+                <span>Auto-run read-only tools</span>
               </label>
               <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;margin:0;cursor:pointer">
                 <input type="checkbox" id="cb-lb-allow-shell" ${snapshot?.settings.localBridge?.allowShell ? "checked" : ""} />
-                <span>${bi("允许终端命令（shell_run，仍需每次人工审批）", "Allow shell_run (always prompts)")}</span>
+                <span>Allow shell_run (always prompts)</span>
               </label>
             </div>
             <div class="row" style="padding-top:10px;gap:6px;flex-wrap:wrap;align-items:center">
               <button class="btn xs ${snapshot?.settings.localBridge?.enabled ? "" : "primary"}" id="btn-lb-toggle">
-                ${snapshot?.settings.localBridge?.enabled ? bi("关闭本机桥接", "Disable Bridge") : bi("开启本机桥接", "Enable Bridge")}
+                ${snapshot?.settings.localBridge?.enabled ? "Disable Bridge" : "Enable Bridge"}
               </button>
-              <button class="btn xs" id="btn-lb-add-dir">${ICO.folder} ${bi("+ 添加白名单目录", "+ Add Folder")}</button>
+              <button class="btn xs" id="btn-lb-add-dir">${ICO.folder} + Add Folder</button>
               ${
                 snapshot?.settings.localBridge?.enabled && (snapshot?.settings.localBridge?.allowedDirs || []).length > 0
-                  ? `<button class="btn xs primary" id="btn-lb-mount-active">${ICO.send} ${bi("挂载到当前 Muse 对话", "Mount into Active Muse")}</button>`
+                  ? `<button class="btn xs primary" id="btn-lb-mount-active">${ICO.send} Mount into Active Muse</button>`
                   : ""
               }
             </div>
@@ -4624,8 +5259,8 @@ function renderMuseCodeStage(): string {
           <div class="mc-subtab-pane" style="${museCodeSubTab === "cli" ? "" : "display:none"}">
           <div class="mc-block">
             <div class="mc-block-head">
-              <h2>${bi("我的供应商", "My Providers")}</h2>
-              <span class="pill">${providers.length + 1} ${bi("个可用", "available")}</span>
+              <h2>My Providers</h2>
+              <span class="pill">${providers.length + 1} available</span>
             </div>
             <div class="section-grid">
               ${officialCard}
@@ -4634,8 +5269,8 @@ function renderMuseCodeStage(): string {
                   ? providerCards
                   : `<button class="mc-empty-add-card" data-mc-preset="openrouter">
                       ${ICO.plus}
-                      <strong>${bi("添加你的第一个第三方供应商", "Add Your First Custom Provider")}</strong>
-                      <span>${bi("支持 OpenRouter、Gemini、OpenAI、Claude 兼容网关、DeepSeek 或本地 Magpie", "Connect OpenRouter, Gemini, OpenAI, Claude gateways, DeepSeek, or local Magpie")}</span>
+                      <strong>Add Your First Custom Provider</strong>
+                      <span>Connect OpenRouter, Gemini, OpenAI, Claude gateways, DeepSeek, or local Magpie</span>
                     </button>`
               }
             </div>
@@ -4645,8 +5280,8 @@ function renderMuseCodeStage(): string {
           <div class="mc-subtab-pane" style="${museCodeSubTab === "cli" ? "" : "display:none"}">
           <div class="mc-block">
             <div class="mc-block-head">
-              <h2>${bi("一键添加常用预设", "Quick-Add Presets")}</h2>
-              <span class="hint-text" style="font-size:12px">${bi("点击任意平台自动填好接口地址与默认模型", "Click any provider to pre-fill endpoint & model")}</span>
+              <h2>Quick-Add Presets</h2>
+              <span class="hint-text" style="font-size:12px">Click any provider to pre-fill endpoint & model</span>
             </div>
             <div class="mc-preset-grid">${presetCards}</div>
           </div>
@@ -4658,27 +5293,11 @@ function renderMuseCodeStage(): string {
 }
 
 function formatHourAxisLabel(ms: number): string {
-  const d = new Date(ms);
-  const h = d.getHours();
-  const axisLang = resolvedUiLang();
-  if (axisLang === "en-US") {
-    if (h === 0) return "12 AM";
-    if (h < 12) return `${h} AM`;
-    if (h === 12) return "12 PM";
-    return `${h - 12} PM`;
-  }
-  if (axisLang === "ko-KR") {
-    if (h === 0) return "오전 12시";
-    if (h < 12) return `오전 ${h}시`;
-    if (h === 12) return "오후 12시";
-    return `오후 ${h - 12}시`;
-  }
-  if (h === 0) return "凌晨0时";
-  if (h < 6) return `凌晨${h}时`;
-  if (h < 12) return `上午${h}时`;
-  if (h === 12) return "中午12时";
-  if (h < 18) return `下午${h - 12}时`;
-  return `晚上${h - 12}时`;
+  const h = new Date(ms).getHours();
+  if (h === 0) return "12 AM";
+  if (h < 12) return `${h} AM`;
+  if (h === 12) return "12 PM";
+  return `${h - 12} PM`;
 }
 
 function niceChartMax(rawMax: number): number {
@@ -4857,16 +5476,16 @@ function renderUsageStage(): string {
   const noticeHtml = renderSubViewNotice();
   const is24h = usageRange === "24h" || usageRange === "today";
 
-  const ranges: Array<{ id: UsageRange; zh: string; en: string }> = [
-    { id: "24h", zh: "过去 24 小时", en: "24 Hours" },
-    { id: "7d", zh: "7 天", en: "7 Days" },
-    { id: "30d", zh: "30 天", en: "30 Days" },
-    { id: "all", zh: "全部", en: "All Time" },
+  const ranges: Array<{ id: UsageRange; label: string }> = [
+    { id: "24h", label: "24 Hours" },
+    { id: "7d", label: "7 Days" },
+    { id: "30d", label: "30 Days" },
+    { id: "all", label: "All Time" },
   ];
   const rangeBtns = ranges
     .map(
       (r) =>
-        `<button class="btn xs ${usageRange === r.id || (usageRange === "today" && r.id === "24h") ? "primary" : ""}" data-usage-range="${r.id}">${bi(r.zh, r.en)}</button>`
+        `<button class="btn xs ${usageRange === r.id || (usageRange === "today" && r.id === "24h") ? "primary" : ""}" data-usage-range="${r.id}">${r.label}</button>`
     )
     .join("");
 
@@ -4882,7 +5501,7 @@ function renderUsageStage(): string {
       const span = `${h.label}–${endLabel}`;
       return {
         axisLabel: formatHourAxisLabel(h.hourStartMs),
-        tooltip: `${span} · Muse ≈ ${formatCompactTokens(h.museEstimatedTokens)} (${h.museTurns}${bi("轮", "t")}) · BYOK ${formatCompactTokens(h.byokTokens)} (${h.byokRequests}${bi("次", " req")})`,
+        tooltip: `${span} · Muse ≈ ${formatCompactTokens(h.museEstimatedTokens)} (${h.museTurns}t) · BYOK ${formatCompactTokens(h.byokTokens)} (${h.byokRequests} req)`,
         museTokens: h.museEstimatedTokens,
         byokTokens: h.byokTokens,
       };
@@ -4893,7 +5512,7 @@ function renderUsageStage(): string {
     if (days.length >= 2) {
       const pts = days.map((d) => ({
         axisLabel: d.date.slice(5),
-        tooltip: `${d.date} · Muse ≈ ${formatCompactTokens(d.museEstimatedTokens)} (${d.museTurns}${bi("轮", "t")}) · BYOK ${formatCompactTokens(d.byokTokens)} (${d.byokRequests}${bi("次", " req")})`,
+        tooltip: `${d.date} · Muse ≈ ${formatCompactTokens(d.museEstimatedTokens)} (${d.museTurns}t) · BYOK ${formatCompactTokens(d.byokTokens)} (${d.byokRequests} req)`,
         museTokens: d.museEstimatedTokens,
         byokTokens: d.byokTokens,
       }));
@@ -4913,16 +5532,16 @@ function renderUsageStage(): string {
       ];
       chartHtml = renderSmoothUsageChart(pts, [1]);
     } else {
-      chartHtml = `<div class="hint-text" style="padding:48px 0;text-align:center">${bi("当前时间范围内暂无用量记录", "No usage recorded in this period yet")}</div>`;
+      chartHtml = `<div class="hint-text" style="padding:48px 0;text-align:center">No usage recorded in this period yet</div>`;
     }
   }
 
   // Proportional token-type bar (Muse In / Muse Out / BYOK In / BYOK Out)
   const typeParts = [
-    { label: bi("Muse 输入", "Muse In"), value: summary.museEstimatedInputTokens, color: "#6366f1" },
-    { label: bi("Muse 输出", "Muse Out"), value: summary.museEstimatedOutputTokens, color: "#a5b4fc" },
-    { label: bi("BYOK 输入", "BYOK In"), value: summary.byokInputTokens, color: "#10b981" },
-    { label: bi("BYOK 输出", "BYOK Out"), value: summary.byokOutputTokens, color: "#6ee7b7" },
+    { label: "Muse In", value: summary.museEstimatedInputTokens, color: "#6366f1" },
+    { label: "Muse Out", value: summary.museEstimatedOutputTokens, color: "#a5b4fc" },
+    { label: "BYOK In", value: summary.byokInputTokens, color: "#10b981" },
+    { label: "BYOK Out", value: summary.byokOutputTokens, color: "#6ee7b7" },
   ];
   const typeBarHtml =
     grandTotal > 0
@@ -4952,26 +5571,26 @@ function renderUsageStage(): string {
                   <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
                     <strong style="font-size:13.5px">${esc(acc?.alias || row.alias)}</strong>
                     <span class="hint-text" style="font-size:11.5px">
-                      ${curQuota ? esc(curQuota) : bi("站内账号", "Muse Account")}${usedPct !== null ? ` (${usedPct}%)` : ""}
+                      ${curQuota ? esc(curQuota) : "Muse Account"}${usedPct !== null ? ` (${usedPct}%)` : ""}
                     </span>
                   </div>
                   <div class="usage-mini-track"><div class="usage-mini-fill muse" style="width:${barW}%"></div></div>
                 </div>
                 <div class="row" style="gap:16px;align-items:center;flex-wrap:wrap;font-size:12.5px">
                   <div style="text-align:right">
-                    <div class="hint-text" style="font-size:11px">${bi("额度增量", "Quota Δ")}</div>
+                    <div class="hint-text" style="font-size:11px">Quota Δ</div>
                     <strong style="font-family:var(--mono)">${row.quotaDeltaPercent > 0 ? `+${row.quotaDeltaPercent}%` : "0%"}</strong>
                   </div>
                   <div style="text-align:right">
-                    <div class="hint-text" style="font-size:11px">${bi("对话轮次", "Turns")}</div>
+                    <div class="hint-text" style="font-size:11px">Turns</div>
                     <strong style="font-family:var(--mono)">${row.turns}</strong>
                   </div>
                   <div style="text-align:right;min-width:44px">
-                    <div class="hint-text" style="font-size:11px">${bi("占比", "Share")}</div>
+                    <div class="hint-text" style="font-size:11px">Share</div>
                     <span style="font-family:var(--mono)">${sharePct}%</span>
                   </div>
                   <div style="text-align:right;min-width:124px">
-                    <div class="hint-text" style="font-size:11px">${bi("估算 Token", "Est. Tokens")}</div>
+                    <div class="hint-text" style="font-size:11px">Est. Tokens</div>
                     <strong style="font-family:var(--mono)">≈ ${formatCompactTokens(row.estimatedTotalTokens)}</strong>
                     <span class="hint-text" style="font-family:var(--mono);font-size:11px"> (${formatCompactTokens(row.estimatedInputTokens)}/${formatCompactTokens(row.estimatedOutputTokens)})</span>
                   </div>
@@ -4980,7 +5599,7 @@ function renderUsageStage(): string {
             `;
           })
           .join("")
-      : `<div class="hint-text" style="padding:14px 0">${bi("暂无 Muse 站内用量记录。在工作台对话、群聊室或额度变化时会自动记录。", "No Muse account usage recorded yet. Chatting, group turns, and quota updates are tracked automatically.")}</div>`;
+      : `<div class="hint-text" style="padding:14px 0">No Muse account usage recorded yet. Chatting, group turns, and quota updates are tracked automatically.</div>`;
 
   const maxByokTok = Math.max(1, ...summary.byokRows.map((r) => r.totalTokens));
   const byokRowsHtml =
@@ -4989,14 +5608,14 @@ function renderUsageStage(): string {
           .map((row, idx) => {
             const accBadge =
               row.exactRequests === row.requests
-                ? `<span class="pill ok">${bi("精确", "Exact")}</span>`
+                ? `<span class="pill ok">Exact</span>`
                 : row.exactRequests > 0
-                  ? `<span class="pill">${bi("混合", "Mixed")}</span>`
-                  : `<span class="pill">${bi("估算", "Est.")}</span>`;
+                  ? `<span class="pill">Mixed</span>`
+                  : `<span class="pill">Est.</span>`;
             const srcBadge =
               row.source === "muse_code"
                 ? `<span class="pill">Muse Code</span>`
-                : `<span class="pill">${bi("群聊室", "Group Chat")}</span>`;
+                : `<span class="pill">Group Chat</span>`;
             const sharePct = grandTotal > 0 ? ((row.totalTokens / grandTotal) * 100).toFixed(1) : "0.0";
             const barW = Math.max(3, Math.round((row.totalTokens / maxByokTok) * 100));
             return `
@@ -5013,19 +5632,19 @@ function renderUsageStage(): string {
                 </div>
                 <div class="row" style="gap:16px;align-items:center;flex-wrap:wrap;font-size:12.5px">
                   <div style="text-align:right">
-                    <div class="hint-text" style="font-size:11px">${bi("请求数", "Requests")}</div>
+                    <div class="hint-text" style="font-size:11px">Requests</div>
                     <strong style="font-family:var(--mono)">${row.requests}</strong>
                   </div>
                   <div style="text-align:right">
-                    <div class="hint-text" style="font-size:11px">${bi("输入 / 输出", "In / Out")}</div>
+                    <div class="hint-text" style="font-size:11px">In / Out</div>
                     <span style="font-family:var(--mono)">${formatCompactTokens(row.inputTokens)} / ${formatCompactTokens(row.outputTokens)}</span>
                   </div>
                   <div style="text-align:right;min-width:44px">
-                    <div class="hint-text" style="font-size:11px">${bi("占比", "Share")}</div>
+                    <div class="hint-text" style="font-size:11px">Share</div>
                     <span style="font-family:var(--mono)">${sharePct}%</span>
                   </div>
                   <div style="text-align:right;min-width:78px">
-                    <div class="hint-text" style="font-size:11px">${bi("总 Token", "Total")}</div>
+                    <div class="hint-text" style="font-size:11px">Total</div>
                     <strong style="font-family:var(--mono);color:var(--accent)">${formatCompactTokens(row.totalTokens)}</strong>
                   </div>
                 </div>
@@ -5033,7 +5652,7 @@ function renderUsageStage(): string {
             `;
           })
           .join("")
-      : `<div class="hint-text" style="padding:14px 0">${bi("暂无站外 BYOK 用量记录。开启 Muse Code 本机回环代理或在群聊室调用外部 API 后会自动统计精确 Token。", "No external BYOK usage yet. Enable the Muse Code loopback proxy or use Group Chat API agents to track exact tokens.")}</div>`;
+      : `<div class="hint-text" style="padding:14px 0">No external BYOK usage yet. Enable the Muse Code loopback proxy or use Group Chat API agents to track exact tokens.</div>`;
 
   // Time breakdown table (Hourly when in 24h mode, Daily when in 7d/30d/all)
   let timeRowsHtml = "";
@@ -5066,19 +5685,19 @@ function renderUsageStage(): string {
                   </div>
                   <div class="row" style="gap:16px;align-items:center;flex-wrap:wrap;font-size:12.5px">
                     <div style="text-align:right">
-                      <div class="hint-text" style="font-size:11px">${bi("轮次 / 请求", "Turns / Reqs")}</div>
+                      <div class="hint-text" style="font-size:11px">Turns / Reqs</div>
                       <strong style="font-family:var(--mono)">${h.museTurns} / ${h.byokRequests}</strong>
                     </div>
                     <div style="text-align:right">
-                      <div class="hint-text" style="font-size:11px">${bi("额度增量", "Quota Δ")}</div>
+                      <div class="hint-text" style="font-size:11px">Quota Δ</div>
                       <strong style="font-family:var(--mono)">${h.museQuotaDeltaPercent > 0 ? `+${h.museQuotaDeltaPercent}%` : "0%"}</strong>
                     </div>
                     <div style="text-align:right;min-width:44px">
-                      <div class="hint-text" style="font-size:11px">${bi("占比", "Share")}</div>
+                      <div class="hint-text" style="font-size:11px">Share</div>
                       <span style="font-family:var(--mono)">${sharePct}%</span>
                     </div>
                     <div style="text-align:right;min-width:110px">
-                      <div class="hint-text" style="font-size:11px">${bi("总 Token", "Total")}</div>
+                      <div class="hint-text" style="font-size:11px">Total</div>
                       <strong style="font-family:var(--mono)">${formatCompactTokens(h.totalTokens)}</strong>
                       <span class="hint-text" style="font-family:var(--mono);font-size:11px"> (${formatCompactTokens(h.museInputTokens + h.byokInputTokens)}/${formatCompactTokens(h.museOutputTokens + h.byokOutputTokens)})</span>
                     </div>
@@ -5089,8 +5708,8 @@ function renderUsageStage(): string {
             .join("")
         : `<div class="hint-text" style="padding:16px 0;text-align:center">${
             summary.hourlyFallbackUsed
-              ? bi("当前仅含升级前的当日汇总记录，新产生的对话与 BYOK 请求将自动按小时细分展示。", "Only pre-upgrade daily totals exist so far; new conversations and BYOK requests will be tracked hourly.")
-              : bi("过去 24 小时暂无活跃小时记录。", "No hourly activity recorded in the last 24 hours yet.")
+              ? "Only pre-upgrade daily totals exist so far; new conversations and BYOK requests will be tracked hourly."
+              : "No hourly activity recorded in the last 24 hours yet."
           }</div>`;
   } else {
     const revDays = summary.dailySeries.slice().reverse();
@@ -5111,11 +5730,11 @@ function renderUsageStage(): string {
                   </div>
                   <div class="row" style="gap:16px;align-items:center;flex-wrap:wrap;font-size:12.5px">
                     <div style="text-align:right">
-                      <div class="hint-text" style="font-size:11px">${bi("对话 / 请求", "Turns / Reqs")}</div>
+                      <div class="hint-text" style="font-size:11px">Turns / Reqs</div>
                       <strong style="font-family:var(--mono)">${d.museTurns} / ${d.byokRequests}</strong>
                     </div>
                     <div style="text-align:right">
-                      <div class="hint-text" style="font-size:11px">${bi("Muse 估算", "Muse Est.")}</div>
+                      <div class="hint-text" style="font-size:11px">Muse Est.</div>
                       <span style="font-family:var(--mono)">≈ ${formatCompactTokens(d.museEstimatedTokens)}</span>
                     </div>
                     <div style="text-align:right">
@@ -5123,11 +5742,11 @@ function renderUsageStage(): string {
                       <span style="font-family:var(--mono)">${formatCompactTokens(d.byokTokens)}</span>
                     </div>
                     <div style="text-align:right;min-width:44px">
-                      <div class="hint-text" style="font-size:11px">${bi("占比", "Share")}</div>
+                      <div class="hint-text" style="font-size:11px">Share</div>
                       <span style="font-family:var(--mono)">${sharePct}%</span>
                     </div>
                     <div style="text-align:right;min-width:78px">
-                      <div class="hint-text" style="font-size:11px">${bi("总 Token", "Total")}</div>
+                      <div class="hint-text" style="font-size:11px">Total</div>
                       <strong style="font-family:var(--mono)">${formatCompactTokens(tot)}</strong>
                     </div>
                   </div>
@@ -5135,7 +5754,7 @@ function renderUsageStage(): string {
               `;
             })
             .join("")
-        : `<div class="hint-text" style="padding:16px 0;text-align:center">${bi("当前时间范围内暂无用量记录。", "No usage recorded in this period yet.")}</div>`;
+        : `<div class="hint-text" style="padding:16px 0;text-align:center">No usage recorded in this period yet.</div>`;
   }
 
   return `
@@ -5144,17 +5763,17 @@ function renderUsageStage(): string {
         <div class="centered-canvas">
           <div class="canvas-header">
             <div>
-              <h1>${ICO.chart} ${bi("用量统计看板", "Usage & Token Analytics")}</h1>
-              <p class="hint-text" style="margin:4px 0 0">${bi("按小时或按天查看多账号 Muse 额度消耗、对话轮次以及 Muse Code / 群聊室的精确 BYOK Token。", "Track hourly and daily Muse account turns & quota alongside exact BYOK API tokens.")}</p>
+              <h1>${ICO.chart} Usage & Token Analytics</h1>
+              <p class="hint-text" style="margin:4px 0 0">Track hourly and daily Muse account turns & quota alongside exact BYOK API tokens.</p>
             </div>
           </div>
 
           <div class="usage-toolbar">
             <div class="usage-range-seg">${rangeBtns}</div>
             <div class="row" style="gap:6px;flex-wrap:wrap">
-              <button class="btn xs" id="btn-usage-copy-csv">${ICO.download} ${bi("复制 CSV", "Copy CSV")}</button>
-              <button class="btn xs" id="btn-usage-copy-json">${ICO.copy} ${bi("复制 JSON", "Copy JSON")}</button>
-              <button class="btn xs danger" id="btn-usage-reset">${bi("清空统计", "Reset")}</button>
+              <button class="btn xs" id="btn-usage-copy-csv">${ICO.download} Copy CSV</button>
+              <button class="btn xs" id="btn-usage-copy-json">${ICO.copy} Copy JSON</button>
+              <button class="btn xs danger" id="btn-usage-reset">Reset</button>
             </div>
           </div>
 
@@ -5164,27 +5783,27 @@ function renderUsageStage(): string {
             <div class="usage-hero-left">
               <div class="usage-hero-total">${formatCompactTokens(grandTotal)}</div>
               <div class="hint-text" style="font-size:12px;margin-top:2px">
-                ${summary.museTotalTurns} ${bi("轮站内对话", "Muse turns")} · ${summary.byokTotalRequests} ${bi("次 BYOK 请求", "BYOK reqs")}
+                ${summary.museTotalTurns} Muse turns · ${summary.byokTotalRequests} BYOK reqs
               </div>
               <div class="usage-source-list">
                 <div class="usage-source-item">
                   <div class="usage-source-head">
                     <span class="usage-dot muse"></span>
-                    <strong>${bi("Muse 站内（估算）", "Muse Web (Est.)")}</strong>
+                    <strong>Muse Web (Est.)</strong>
                     <span class="usage-source-val">≈ ${formatCompactTokens(summary.museEstimatedTotalTokens)}</span>
                   </div>
                   <div class="hint-text" style="font-size:11.5px;padding-left:16px">
-                    ${bi(`占 Token 的 ${museShare}% · ${summary.museRows.length} 个账号 · 额度增量 +${summary.museTotalQuotaDeltaPercent}%`, `${museShare}% of tokens · ${summary.museRows.length} accounts · Quota +${summary.museTotalQuotaDeltaPercent}%`)}
+                    ${`${museShare}% of tokens · ${summary.museRows.length} accounts · Quota +${summary.museTotalQuotaDeltaPercent}%`}
                   </div>
                 </div>
                 <div class="usage-source-item">
                   <div class="usage-source-head">
                     <span class="usage-dot byok"></span>
-                    <strong>${bi("站外 BYOK", "External BYOK")}</strong>
+                    <strong>External BYOK</strong>
                     <span class="usage-source-val">${formatCompactTokens(summary.byokTotalTokens)}</span>
                   </div>
                   <div class="hint-text" style="font-size:11.5px;padding-left:16px">
-                    ${bi(`占 Token 的 ${byokShare}% · ${summary.byokExactRequests}/${summary.byokTotalRequests} 次精确`, `${byokShare}% of tokens · ${summary.byokExactRequests}/${summary.byokTotalRequests} exact`)}
+                    ${`${byokShare}% of tokens · ${summary.byokExactRequests}/${summary.byokTotalRequests} exact`}
                   </div>
                 </div>
               </div>
@@ -5192,17 +5811,17 @@ function renderUsageStage(): string {
             <div class="usage-hero-chart">
               <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap">
                 <div style="font-weight:650;font-size:13px">
-                  ${is24h ? bi("每小时处理的 Token（过去 24 小时）", "Hourly Tokens (Last 24 Hours)") : bi("每日处理的 Token 趋势", "Daily Token Trend")}
+                  ${is24h ? "Hourly Tokens (Last 24 Hours)" : "Daily Token Trend"}
                 </div>
                 <div class="row" style="gap:10px;font-size:11px;color:var(--text-muted)">
-                  <span><span class="usage-dot muse" style="display:inline-block;margin-right:4px"></span>${bi("Muse 估算", "Muse Est.")}</span>
+                  <span><span class="usage-dot muse" style="display:inline-block;margin-right:4px"></span>Muse Est.</span>
                   <span><span class="usage-dot byok" style="display:inline-block;margin-right:4px"></span>BYOK</span>
                 </div>
               </div>
               ${chartHtml}
               ${
                 summary.hourlyFallbackUsed
-                  ? `<div class="hint-text" style="font-size:11px;margin-top:4px">${bi("当前显示升级前的今日累计数据；接下来新产生的对话与 API 请求将按小时实时绘制曲线。", "Showing today's pre-upgrade total; new activity will populate the hourly curve automatically.")}</div>`
+                  ? `<div class="hint-text" style="font-size:11px;margin-top:4px">Showing today's pre-upgrade total; new activity will populate the hourly curve automatically.</div>`
                   : ""
               }
             </div>
@@ -5211,28 +5830,28 @@ function renderUsageStage(): string {
           <div class="card">
             <div class="usage-kpi-strip">
               <div>
-                <div class="hint-text" style="font-size:11.5px">${bi("总处理 Token", "Total Tokens")}</div>
+                <div class="hint-text" style="font-size:11.5px">Total Tokens</div>
                 <div class="usage-kpi-val">${formatCompactTokens(grandTotal)}</div>
               </div>
               <div>
-                <div class="hint-text" style="font-size:11.5px">${bi("Muse 估算输入", "Muse Est. In")}</div>
+                <div class="hint-text" style="font-size:11.5px">Muse Est. In</div>
                 <div class="usage-kpi-val">${formatCompactTokens(summary.museEstimatedInputTokens)}</div>
               </div>
               <div>
-                <div class="hint-text" style="font-size:11.5px">${bi("Muse 估算输出", "Muse Est. Out")}</div>
+                <div class="hint-text" style="font-size:11.5px">Muse Est. Out</div>
                 <div class="usage-kpi-val">${formatCompactTokens(summary.museEstimatedOutputTokens)}</div>
               </div>
               <div>
-                <div class="hint-text" style="font-size:11.5px">${bi("BYOK 输入 / 输出", "BYOK In / Out")}</div>
+                <div class="hint-text" style="font-size:11.5px">BYOK In / Out</div>
                 <div class="usage-kpi-val">${formatCompactTokens(summary.byokInputTokens)} / ${formatCompactTokens(summary.byokOutputTokens)}</div>
               </div>
               <div>
-                <div class="hint-text" style="font-size:11.5px">${bi("Muse 额度增量", "Quota Delta")}</div>
+                <div class="hint-text" style="font-size:11.5px">Quota Delta</div>
                 <div class="usage-kpi-val">+${summary.museTotalQuotaDeltaPercent}%</div>
               </div>
             </div>
             <div style="margin-top:14px">
-              <div class="hint-text" style="font-size:11.5px;margin-bottom:6px">${bi("按类型统计的 Token", "Tokens by Type")}</div>
+              <div class="hint-text" style="font-size:11.5px;margin-bottom:6px">Tokens by Type</div>
               <div class="usage-type-bar">${typeBarHtml}</div>
               <div class="row" style="gap:14px;flex-wrap:wrap;margin-top:8px;font-size:11.5px;color:var(--text-muted)">
                 ${typeParts
@@ -5247,10 +5866,10 @@ function renderUsageStage(): string {
 
           <div class="card">
             <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap">
-              <div style="font-weight:700;font-size:14px">${bi("用量明细", "Breakdown")}</div>
+              <div style="font-weight:700;font-size:14px">Breakdown</div>
               <div class="usage-range-seg">
-                <button class="btn xs ${usageDetailTab === "breakdown" ? "primary" : ""}" data-usage-detail-tab="breakdown">${bi("账号 / 模型", "Accounts & Models")}</button>
-                <button class="btn xs ${usageDetailTab === "time" ? "primary" : ""}" data-usage-detail-tab="time">${is24h ? bi("小时", "Hourly") : bi("每日", "Daily")}</button>
+                <button class="btn xs ${usageDetailTab === "breakdown" ? "primary" : ""}" data-usage-detail-tab="breakdown">Accounts & Models</button>
+                <button class="btn xs ${usageDetailTab === "time" ? "primary" : ""}" data-usage-detail-tab="time">${is24h ? "Hourly" : "Daily"}</button>
               </div>
             </div>
             ${
@@ -5259,18 +5878,18 @@ function renderUsageStage(): string {
                 : `
                   <div style="margin-bottom:14px">
                     <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:4px">
-                      <div style="font-weight:650;font-size:13px">${bi("Muse 站内分账号统计", "Muse Per-Account Usage")}</div>
-                      <span class="pill">${summary.museRows.length} ${bi("个账号", "accounts")}</span>
+                      <div style="font-weight:650;font-size:13px">Muse Per-Account Usage</div>
+                      <span class="pill">${summary.museRows.length} accounts</span>
                     </div>
                     <div class="hint-text" style="font-size:11.5px;margin-bottom:6px">
-                      ${bi("注：Meta 官方网页端仅返回额度百分比，不公开单次推理 Token；此处额度增量与对话轮次为实测值，Token 数为基于对话文本长度的近似估算。", "Note: Meta web only exposes quota %, not raw inference tokens. Quota delta and turns are exact; Muse token counts are text-based estimates.")}
+                      Note: Meta web only exposes quota %, not raw inference tokens. Quota delta and turns are exact; Muse token counts are text-based estimates.
                     </div>
                     ${museRowsHtml}
                   </div>
                   <div>
                     <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:4px">
-                      <div style="font-weight:650;font-size:13px">${bi("站外 BYOK 用量（按供应商 / 模型）", "External BYOK Usage (By Provider & Model)")}</div>
-                      <span class="pill ok">${summary.byokExactRequests}/${summary.byokTotalRequests} ${bi("精确", "exact")}</span>
+                      <div style="font-weight:650;font-size:13px">External BYOK Usage (By Provider & Model)</div>
+                      <span class="pill ok">${summary.byokExactRequests}/${summary.byokTotalRequests} exact</span>
                     </div>
                     ${byokRowsHtml}
                   </div>
@@ -5310,11 +5929,11 @@ function renderSyncStage(): string {
   const tabsHtml = `
     <div class="sync-subtabs" role="tablist">
       <button class="sync-subtab ${syncSubTab === "backup" ? "active" : ""}" data-sync-subtab="backup" role="tab">
-        ${ICO.lock} ${bi("加密备份与云同步", "Encrypted Backup & WebDAV")}
+        ${ICO.lock} Encrypted Backup & WebDAV
       </button>
       <button class="sync-subtab ${syncSubTab === "relay_vault" ? "active" : ""}" data-sync-subtab="relay_vault" role="tab">
-        ${ICO.sync} ${bi("共享记忆库与自动接力", "Shared Vault & Auto-Relay")}
-        ${rv.enabled ? `<span class="badge ok">${bi("运行中", "Active")}</span>` : ""}
+        ${ICO.sync} Shared Vault & Auto-Relay
+        ${rv.enabled ? `<span class="badge ok">Active</span>` : ""}
       </button>
     </div>
   `;
@@ -5345,7 +5964,7 @@ function renderSyncStage(): string {
       return `<option value="${h}" ${rv.dailyBackupHour === h ? "selected" : ""}>${label}</option>`;
     }).join("");
     const fmtTs = (ms: number | null | undefined) =>
-      ms ? new Date(ms).toLocaleString() : bi("尚未执行", "Never");
+      ms ? new Date(ms).toLocaleString("en-US") : "Never";
 
     return `
       <main class="stage">
@@ -5353,8 +5972,8 @@ function renderSyncStage(): string {
           <div class="centered-canvas">
             <div class="canvas-header">
               <div>
-                <h1>${bi("多号共享记忆库 & 限额自动接力链", "Multi-Account Shared Vault & Auto-Relay")}</h1>
-                <p>${bi("把多账号接入同一个网盘或 WebDAV：每日备份 soul.md / skills / agents / tasks，支持指定账号互读与限额自动接棒。", "Connect accounts to one shared drive or WebDAV: daily backups of soul.md/skills/agents/tasks, peer reading, and automatic quota-limit handoff.")}</p>
+                <h1>Multi-Account Shared Vault & Auto-Relay</h1>
+                <p>Connect accounts to one shared drive or WebDAV: daily backups of soul.md/skills/agents/tasks, peer reading, and automatic quota-limit handoff.</p>
               </div>
             </div>
             ${tabsHtml}
@@ -5363,27 +5982,27 @@ function renderSyncStage(): string {
             <div class="panel-card">
               <div class="panel-card-head">
                 <div>
-                  <div class="panel-card-title">${ICO.folder} ${bi("1. 共享存储位置（Google Drive / WebDAV 任选）", "1. Shared Storage Backend")}</div>
-                  <div class="panel-card-desc">${bi("每个账号自动写入 profiles/<账号>/（含 soul.md、skills.md、agents.md、tasks.md），限额应急任务写入 emergency-handoff/pending/。", "Each account writes to profiles/<account>/{soul,skills,agents,tasks}.md; emergency handoffs use emergency-handoff/pending/.")}</div>
+                  <div class="panel-card-title">${ICO.folder} 1. Shared Storage Backend</div>
+                  <div class="panel-card-desc">Each account writes to profiles/<account>/{soul,skills,agents,tasks}.md; emergency handoffs use emergency-handoff/pending/.</div>
                 </div>
                 <label class="rv-inline-toggle">
-                  <span>${bi("启用自动备份与接力", "Enable Automation")}</span>
+                  <span>Enable Automation</span>
                   <input type="checkbox" class="switch" id="rv-enabled" ${rv.enabled ? "checked" : ""} />
                 </label>
               </div>
 
               <div class="rv-mode-grid">
                 <button class="rv-mode-btn ${rv.storageMode === "local_folder" ? "active" : ""}" data-rv-mode="local_folder">
-                  <strong>${bi("本地同步目录（推荐）", "Local Sync Folder")}</strong>
-                  <small>${bi("直接指向 Google Drive / iCloud / OneDrive 桌面同步文件夹，零 Token 过期", "Point directly to Google Drive / iCloud / OneDrive desktop folder")}</small>
+                  <strong>Local Sync Folder</strong>
+                  <small>Point directly to Google Drive / iCloud / OneDrive desktop folder</small>
                 </button>
                 <button class="rv-mode-btn ${rv.storageMode === "webdav" ? "active" : ""}" data-rv-mode="webdav">
-                  <strong>${bi("WebDAV 私有网盘", "Private WebDAV")}</strong>
-                  <small>${bi("复用「加密备份」页的 WebDAV 地址与密码，更重隐私可控", "Reuses your WebDAV server for maximum self-hosted privacy")}</small>
+                  <strong>Private WebDAV</strong>
+                  <small>Reuses your WebDAV server for maximum self-hosted privacy</small>
                 </button>
                 <button class="rv-mode-btn ${rv.storageMode === "google_drive" ? "active" : ""}" data-rv-mode="google_drive">
-                  <strong>${bi("Google Drive API 直连", "Google Drive Direct API")}</strong>
-                  <small>${bi("无需桌面客户端，直接通过 Google Drive v3 API 读写共享目录", "Direct read/write via official Google Drive v3 API")}</small>
+                  <strong>Google Drive Direct API</strong>
+                  <small>Direct read/write via official Google Drive v3 API</small>
                 </button>
               </div>
 
@@ -5391,110 +6010,110 @@ function renderSyncStage(): string {
                 rv.storageMode === "local_folder"
                   ? `
                     <div class="field">
-                      <label>${bi("共享同步目录路径", "Local Sync Folder Path")}</label>
+                      <label>Local Sync Folder Path</label>
                       <div class="field-row">
-                        <input id="rv-local-path" class="input" style="flex:1" placeholder="${bi("例如 ~/Google Drive/My Drive/Muse-Relay-Vault", "e.g. ~/Google Drive/My Drive/Muse-Relay-Vault")}" value="${esc(rv.localFolderPath)}" />
-                        <button class="btn" id="btn-rv-pick-folder">${ICO.folder} ${bi("选择文件夹…", "Browse…")}</button>
+                        <input id="rv-local-path" class="input" style="flex:1" placeholder="e.g. ~/Google Drive/My Drive/Muse-Relay-Vault" value="${esc(rv.localFolderPath)}" />
+                        <button class="btn" id="btn-rv-pick-folder">${ICO.folder} Browse…</button>
                       </div>
                     </div>
                   `
                   : rv.storageMode === "webdav"
                     ? `
                       <div class="field">
-                        <label>${bi("WebDAV 子目录名", "WebDAV Subfolder")}</label>
+                        <label>WebDAV Subfolder</label>
                         <input id="rv-webdav-subdir" class="input" placeholder="Muse-Relay-Vault" value="${esc(rv.webdavSubdir)}" />
                         <div class="hint-text" style="margin-top:4px">${
                           wd.url
-                            ? bi(`当前复用 WebDAV：${esc(wd.url)}`, `Using WebDAV: ${esc(wd.url)}`)
-                            : bi("尚未配置 WebDAV 地址，请先切到左侧「加密备份与云同步」填写 WebDAV 连接信息。", "No WebDAV URL configured yet — set it in the Encrypted Backup tab first.")
+                            ? `Using WebDAV: ${esc(wd.url)}`
+                            : "No WebDAV URL configured yet — set it in the Encrypted Backup tab first."
                         }</div>
                       </div>
                     `
                     : `
                       <div class="field-row">
                         <div class="field" style="flex:1">
-                          <label>${bi("Google Drive 根目录名", "Drive Root Folder Name")}</label>
+                          <label>Drive Root Folder Name</label>
                           <input id="rv-gd-name" class="input" value="${esc(rv.googleDriveFolderName)}" placeholder="Muse-Relay-Vault" />
                         </div>
                         <div class="field" style="flex:1">
-                          <label>${bi("指定 Folder ID（可选）", "Explicit Folder ID (Optional)")}</label>
-                          <input id="rv-gd-id" class="input" value="${esc(rv.googleDriveFolderId)}" placeholder="${bi("留空则自动查找或创建", "Leave empty to auto-create")}" />
+                          <label>Explicit Folder ID (Optional)</label>
+                          <input id="rv-gd-id" class="input" value="${esc(rv.googleDriveFolderId)}" placeholder="Leave empty to auto-create" />
                         </div>
                       </div>
                       <div class="field">
-                        <label>${bi("Google Drive OAuth Access Token", "Google Drive OAuth Access Token")}</label>
+                        <label>Google Drive OAuth Access Token</label>
                         <input id="rv-gd-token" class="input" type="password" value="${esc(rv.googleDriveAccessToken)}" placeholder="ya29.a0..." />
-                        <div class="hint-text" style="margin-top:4px">${bi("Token 仅存本地并仅请求 www.googleapis.com；若不希望手动续期 Token，推荐改用「本地同步目录」直接选择 Google Drive 桌面盘。", "Stored locally and pinned strictly to www.googleapis.com. For zero token expiry, use Local Sync Folder with Google Drive Desktop.")}</div>
+                        <div class="hint-text" style="margin-top:4px">Stored locally and pinned strictly to www.googleapis.com. For zero token expiry, use Local Sync Folder with Google Drive Desktop.</div>
                       </div>
                     `
               }
 
               <div class="field-row" style="justify-content:space-between;align-items:center">
-                <span class="hint-text">${bi(`上次备份：${fmtTs(rvStatus?.lastBackupAtMs)} · 上次扫描：${fmtTs(rvStatus?.lastScanAtMs)}`, `Last backup: ${fmtTs(rvStatus?.lastBackupAtMs)} · Last scan: ${fmtTs(rvStatus?.lastScanAtMs)}`)}</span>
-                <button class="btn primary" id="btn-rv-save">${ICO.shield} ${bi("保存共享库配置", "Save Vault Settings")}</button>
+                <span class="hint-text">${`Last backup: ${fmtTs(rvStatus?.lastBackupAtMs)} · Last scan: ${fmtTs(rvStatus?.lastScanAtMs)}`}</span>
+                <button class="btn primary" id="btn-rv-save">${ICO.shield} Save Vault Settings</button>
               </div>
             </div>
 
             <div class="panel-card">
               <div class="panel-card-head">
                 <div>
-                  <div class="panel-card-title">${ICO.fileText} ${bi("2. 每日全号备份 & 各账号 soul.md 人设档案", "2. Daily Backup & Account soul.md")}</div>
-                  <div class="panel-card-desc">${bi("按账号单独维护 soul.md 人设/记忆原则，并自动打包当前会话进度、启用技能与外部 Agent 清单。", "Maintain a dedicated soul.md per account and automatically bundle tasks, enabled skills, and agents.")}</div>
+                  <div class="panel-card-title">${ICO.fileText} 2. Daily Backup & Account soul.md</div>
+                  <div class="panel-card-desc">Maintain a dedicated soul.md per account and automatically bundle tasks, enabled skills, and agents.</div>
                 </div>
-                <button class="btn primary sm" id="btn-rv-backup-all" ${accounts.length === 0 ? "disabled" : ""}>${ICO.upload} ${bi("立即备份全部账号", "Backup All Now")}</button>
+                <button class="btn primary sm" id="btn-rv-backup-all" ${accounts.length === 0 ? "disabled" : ""}>${ICO.upload} Backup All Now</button>
               </div>
 
               <div class="field-row" style="align-items:center">
                 <label class="rv-inline-toggle" style="margin-right:12px">
                   <input type="checkbox" class="switch" id="rv-daily-enabled" ${rv.dailyBackupEnabled ? "checked" : ""} />
-                  <span>${bi("每日自动定时备份", "Daily Auto Backup")}</span>
+                  <span>Daily Auto Backup</span>
                 </label>
-                <span class="hint-text">${bi("每日触发时间：", "Run daily after:")}</span>
+                <span class="hint-text">Run daily after:</span>
                 <select id="rv-daily-hour" class="input" style="width:110px">${hourOpts}</select>
-                ${rv.lastDailyBackupDate ? `<span class="badge muted">${bi(`已备 ${esc(rv.lastDailyBackupDate)}`, `Done ${esc(rv.lastDailyBackupDate)}`)}</span>` : ""}
+                ${rv.lastDailyBackupDate ? `<span class="badge muted">${`Done ${esc(rv.lastDailyBackupDate)}`}</span>` : ""}
               </div>
 
               ${
                 accounts.length === 0
-                  ? `<div class="hint-text">${bi("请先在工作台添加至少一个 Muse 账号。", "Add at least one Muse account first.")}</div>`
+                  ? `<div class="hint-text">Add at least one Muse account first.</div>`
                   : `
                     <div class="field" style="margin-top:6px">
                       <div class="field-row" style="justify-content:space-between;align-items:center;margin-bottom:4px">
-                        <label style="margin:0">${bi("编辑账号的 soul.md", "Edit Account soul.md")}</label>
+                        <label style="margin:0">Edit Account soul.md</label>
                         <div class="field-row">
                           <select id="rv-soul-account" class="input" style="width:190px">
                             ${accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === relayVaultSoulAccountId ? "selected" : ""}>${esc(a.alias)}</option>`).join("")}
                           </select>
-                          <button class="btn sm" id="btn-rv-backup-one">${ICO.upload} ${bi("仅备份此号", "Backup This")}</button>
+                          <button class="btn sm" id="btn-rv-backup-one">${ICO.upload} Backup This</button>
                         </div>
                       </div>
-                      <textarea id="rv-soul-text" class="input rv-textarea" rows="5" data-no-i18n="1" placeholder="${bi("# Soul&#10;- 擅长领域：全栈审计 / 架构设计&#10;- 输出风格：先给结论再给步骤&#10;- 长期偏好：...", "# Soul&#10;- Role &amp; strengths&#10;- Preferred tone &amp; constraints")}">${esc(activeSoulText)}</textarea>
+                      <textarea id="rv-soul-text" class="input rv-textarea" rows="5" placeholder="# Soul&#10;- Role &amp; strengths&#10;- Preferred tone &amp; constraints">${esc(activeSoulText)}</textarea>
                     </div>
                   `
               }
             </div>
 
             <div class="panel-card">
-              <div class="panel-card-title">${ICO.link} ${bi("3. 指定账号互相读取共享档案", "3. Cross-Account Peer Sharing Rules")}</div>
-              <div class="panel-card-desc">${bi("配置「账号 A 读取账号 B 的共享备份」，随时一键将 B 的 soul.md / skills / agents / tasks 注入到 A 的当前会话继续协作。", "Configure Account A to read Account B's vault backup and inject it into A's composer with one click.")}</div>
+              <div class="panel-card-title">${ICO.link} 3. Cross-Account Peer Sharing Rules</div>
+              <div class="panel-card-desc">Configure Account A to read Account B's vault backup and inject it into A's composer with one click.</div>
 
               ${
                 accounts.length < 2
-                  ? `<div class="hint-text">${bi("添加至少 2 个 Muse 账号后即可配置互读规则。", "Add at least 2 Muse accounts to create peer sharing rules.")}</div>`
+                  ? `<div class="hint-text">Add at least 2 Muse accounts to create peer sharing rules.</div>`
                   : `
                     <div class="rv-peer-adder">
                       <select id="rv-peer-reader" class="input">
-                        ${accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === relayVaultPeerReaderId ? "selected" : ""}>${bi("接收号：", "Reader: ")}${esc(a.alias)}</option>`).join("")}
+                        ${accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === relayVaultPeerReaderId ? "selected" : ""}>Reader: ${esc(a.alias)}</option>`).join("")}
                       </select>
                       <span class="rv-arrow">←</span>
                       <select id="rv-peer-source" class="input">
-                        ${accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === relayVaultPeerSourceId ? "selected" : ""}>${bi("读取：", "From: ")}${esc(a.alias)}</option>`).join("")}
+                        ${accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === relayVaultPeerSourceId ? "selected" : ""}>From: ${esc(a.alias)}</option>`).join("")}
                       </select>
                       <label class="rv-chk"><input type="checkbox" id="rv-chk-soul" checked /> soul</label>
                       <label class="rv-chk"><input type="checkbox" id="rv-chk-skills" checked /> skills</label>
                       <label class="rv-chk"><input type="checkbox" id="rv-chk-agents" checked /> agents</label>
                       <label class="rv-chk"><input type="checkbox" id="rv-chk-tasks" checked /> tasks</label>
-                      <button class="btn sm primary" id="btn-rv-add-peer">${ICO.plus} ${bi("添加规则", "Add Rule")}</button>
+                      <button class="btn sm primary" id="btn-rv-add-peer">${ICO.plus} Add Rule</button>
                     </div>
                   `
               }
@@ -5502,7 +6121,7 @@ function renderSyncStage(): string {
               <div class="rv-list">
                 ${
                   rv.peerRules.length === 0
-                    ? `<div class="hint-text">${bi("暂无互读规则。添加后支持一键读取并注入协作上下文。", "No peer rules yet.")}</div>`
+                    ? `<div class="hint-text">No peer rules yet.</div>`
                     : rv.peerRules
                         .map((rule) => {
                           const readerName = accById.get(rule.readerAccountId)?.alias || rule.readerAccountId;
@@ -5516,14 +6135,14 @@ function renderSyncStage(): string {
                           return `
                             <div class="rv-row">
                               <div class="rv-row-main">
-                                <strong data-no-i18n="1">${esc(readerName)}</strong>
+                                <strong>${esc(readerName)}</strong>
                                 <span class="rv-arrow">←</span>
-                                <span data-no-i18n="1">${esc(sourceName)}</span>
+                                <span>${esc(sourceName)}</span>
                                 <span class="rv-tags">${tags.map((tg) => `<span class="badge muted">${tg}</span>`).join("")}</span>
                               </div>
                               <div class="rv-row-ops">
-                                <button class="btn xs" data-rv-peer-inject="${esc(rule.id)}" data-auto="0">${bi("读取到输入框", "Load Draft")}</button>
-                                <button class="btn xs primary" data-rv-peer-inject="${esc(rule.id)}" data-auto="1">${ICO.send} ${bi("读取并发送", "Inject & Send")}</button>
+                                <button class="btn xs" data-rv-peer-inject="${esc(rule.id)}" data-auto="0">Load Draft</button>
+                                <button class="btn xs primary" data-rv-peer-inject="${esc(rule.id)}" data-auto="1">${ICO.send} Inject & Send</button>
                                 <button class="btn xs danger-ghost" data-rv-peer-del="${esc(rule.id)}">${ICO.trash}</button>
                               </div>
                             </div>
@@ -5537,33 +6156,33 @@ function renderSyncStage(): string {
             <div class="panel-card">
               <div class="panel-card-head">
                 <div>
-                  <div class="panel-card-title">${ICO.zap} ${bi("4. 限额应急自动接力链（多号串联接棒）", "4. Quota-Limit Emergency Relay Chain")}</div>
-                  <div class="panel-card-desc">${bi("当接力链中某账号剩余额度触达阈值时，自动打包 soul.md + 技能 + 当前进度写入 emergency-handoff/pending/，并立刻唤醒下一棒健康账号接力；后台按设定周期扫描紧急目录，自动认领来自其他设备的应急任务。", "When an account hits the quota threshold, automatically saves a handoff packet to emergency-handoff/pending/ and wakes the next healthy account in order.")}</div>
+                  <div class="panel-card-title">${ICO.zap} 4. Quota-Limit Emergency Relay Chain</div>
+                  <div class="panel-card-desc">When an account hits the quota threshold, automatically saves a handoff packet to emergency-handoff/pending/ and wakes the next healthy account in order.</div>
                 </div>
                 <label class="rv-inline-toggle">
-                  <span>${bi("开启自动接力", "Auto-Relay")}</span>
+                  <span>Auto-Relay</span>
                   <input type="checkbox" class="switch" id="rv-auto-relay" ${rv.autoRelayEnabled ? "checked" : ""} />
                 </label>
               </div>
 
               <div class="field-row">
                 <div class="field" style="flex:1">
-                  <label>${bi("自动触发阈值（剩余额度 ≤）", "Trigger Threshold (Remaining ≤)")}</label>
+                  <label>Trigger Threshold (Remaining ≤)</label>
                   <select id="rv-threshold" class="input">
                     ${[0, 5, 10, 15, 20].map((v) => `<option value="${v}" ${rv.relayThresholdRemainingPct === v ? "selected" : ""}>${v}%</option>`).join("")}
                   </select>
                 </div>
                 <div class="field" style="flex:1">
-                  <label>${bi("扫描 emergency-handoff 周期", "Emergency Folder Scan Interval")}</label>
+                  <label>Emergency Folder Scan Interval</label>
                   <select id="rv-scan-interval" class="input">
-                    ${[15, 30, 60, 120].map((v) => `<option value="${v}" ${rv.emergencyScanIntervalMins === v ? "selected" : ""}>${bi(`每 ${v} 分钟`, `Every ${v} min`)}</option>`).join("")}
+                    ${[15, 30, 60, 120].map((v) => `<option value="${v}" ${rv.emergencyScanIntervalMins === v ? "selected" : ""}>${`Every ${v} min`}</option>`).join("")}
                   </select>
                 </div>
               </div>
 
               <div class="rv-chain-box">
                 <div class="rv-chain-head">
-                  <strong>${bi("接力链顺序（从第 1 棒依次向后接力，末尾自动循环）", "Relay Chain Order (1 → 2 → 3 → …)")}</strong>
+                  <strong>Relay Chain Order (1 → 2 → 3 → …)</strong>
                   ${
                     availableForChain.length > 0
                       ? `
@@ -5571,7 +6190,7 @@ function renderSyncStage(): string {
                           <select id="rv-chain-add-select" class="input" style="width:180px">
                             ${availableForChain.map((a) => `<option value="${esc(a.id)}">${esc(a.alias)}</option>`).join("")}
                           </select>
-                          <button class="btn sm" id="btn-rv-chain-add">${ICO.plus} ${bi("加入链条", "Add to Chain")}</button>
+                          <button class="btn sm" id="btn-rv-chain-add">${ICO.plus} Add to Chain</button>
                         </div>
                       `
                       : ""
@@ -5579,7 +6198,7 @@ function renderSyncStage(): string {
                 </div>
                 ${
                   chainAccounts.length === 0
-                    ? `<div class="hint-text">${bi("尚未添加接力链账号；留空时手动接力将按账号列表顺序挑选健康账号。", "No accounts in chain yet.")}</div>`
+                    ? `<div class="hint-text">No accounts in chain yet.</div>`
                     : `
                       <div class="rv-list">
                         ${chainAccounts
@@ -5593,15 +6212,15 @@ function renderSyncStage(): string {
                                   : "ok";
                             const badgeTxt =
                               acc.authState === "logged_out"
-                                ? bi("未登录", "Logged Out")
+                                ? "Logged Out"
                                 : rem !== null
-                                  ? bi(`剩余 ${rem}%`, `${rem}% left`)
-                                  : bi("待同步", "Pending");
+                                  ? `${rem}% left`
+                                  : "Pending";
                             return `
                               <div class="rv-row">
                                 <div class="rv-row-main">
                                   <span class="rv-step-num">#${idx + 1}</span>
-                                  <strong data-no-i18n="1">${esc(acc.alias)}</strong>
+                                  <strong>${esc(acc.alias)}</strong>
                                   <span class="badge ${badgeCls}">${badgeTxt}</span>
                                 </div>
                                 <div class="rv-row-ops">
@@ -5623,27 +6242,27 @@ function renderSyncStage(): string {
                   accounts.length >= 2
                     ? `
                       <select id="rv-manual-source" class="input" style="width:180px">
-                        ${accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === relayVaultManualSourceId ? "selected" : ""}>${bi("从：", "From: ")}${esc(a.alias)}</option>`).join("")}
+                        ${accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === relayVaultManualSourceId ? "selected" : ""}>From: ${esc(a.alias)}</option>`).join("")}
                       </select>
-                      <button class="btn primary" id="btn-rv-trigger-handoff">${ICO.zap} ${bi("立即接力给下一棒", "Handoff Now")}</button>
+                      <button class="btn primary" id="btn-rv-trigger-handoff">${ICO.zap} Handoff Now</button>
                     `
                     : ""
                 }
-                <button class="btn" id="btn-rv-scan-now">${ICO.refresh} ${bi("立即扫描紧急目录并认领", "Scan Emergency Folder")}</button>
+                <button class="btn" id="btn-rv-scan-now">${ICO.refresh} Scan Emergency Folder</button>
               </div>
 
               <div class="rv-pending-box">
                 <div class="rv-pending-head">
-                  <span>${bi("紧急待认领队列", "Pending Emergency Handoffs")} (<code>emergency-handoff/pending/</code>)</span>
+                  <span>Pending Emergency Handoffs (<code>emergency-handoff/pending/</code>)</span>
                   <span class="badge ${(rvStatus?.pendingEmergencyCount || 0) > 0 ? "warn" : "muted"}">${rvStatus?.pendingEmergencyCount || 0}</span>
                 </div>
                 ${
                   (rvStatus?.pendingTasks || []).length === 0
-                    ? `<div class="hint-text">${esc(rvStatus?.lastMessage || bi("当前无待认领任务。若其他设备向该目录投递 .md 任务包，将在下次扫描时自动唤醒可用账号接手。", "No pending handoff tasks."))}</div>`
+                    ? `<div class="hint-text">${esc(rvStatus?.lastMessage || "No pending handoff tasks.")}</div>`
                     : (rvStatus?.pendingTasks || [])
                         .map(
                           (task) => `
-                            <div class="rv-pending-item" data-no-i18n="1">
+                            <div class="rv-pending-item">
                               <div><strong>${esc(task.title)}</strong> <span class="badge muted">${esc(task.sourceAccountAlias)}</span></div>
                               <div class="hint-text">${esc(task.preview || task.fileName)}</div>
                             </div>
@@ -5665,60 +6284,60 @@ function renderSyncStage(): string {
         <div class="centered-canvas">
           <div class="canvas-header">
             <div>
-              <h1>${bi("跨设备迁移与加密备份", "Cross-Device Migration & Encrypted Backup")}</h1>
-              <p>${bi("把本机全部账号登录态、代理配置、群聊与插件打包为一份加密文件，一键迁移到另一台电脑，或通过 WebDAV 云同步。", "Export all accounts, proxies, group chats & plugins as one AES-256-GCM encrypted file to move to another computer, or sync via WebDAV.")}</p>
+              <h1>Cross-Device Migration & Encrypted Backup</h1>
+              <p>Export all accounts, proxies, group chats & plugins as one AES-256-GCM encrypted file to move to another computer, or sync via WebDAV.</p>
             </div>
           </div>
           ${tabsHtml}
           ${noticeHtml}
 
           <div class="panel-card">
-            <div class="panel-card-title">${ICO.lock} ${bi("一键跨设备迁移（.musebackup 加密备份）", "One-Click Cross-Device Backup (.musebackup)")}</div>
-            <div class="panel-card-desc">${bi("在旧电脑点「导出全部账号备份」→ 把文件传到新电脑 → 在新电脑点「导入并增量合并」即可完整迁移。口令仅在本地加解密，绝不上传。", "Export on your old computer → transfer the .musebackup file → import & merge on the new computer. Passphrase stays local.")}</div>
+            <div class="panel-card-title">${ICO.lock} One-Click Cross-Device Backup (.musebackup)</div>
+            <div class="panel-card-desc">Export on your old computer → transfer the .musebackup file → import & merge on the new computer. Passphrase stays local.</div>
             <div class="field">
-              <label>加密 / 解密口令（至少 4 位）</label>
-              <input id="sync-passphrase" class="input" type="password" placeholder="输入自定义口令…" value="${esc(syncPassphrase)}" />
+              <label>Encryption / Decryption Passphrase (min 4 chars)</label>
+              <input id="sync-passphrase" class="input" type="password" placeholder="Enter custom passphrase…" value="${esc(syncPassphrase)}" />
             </div>
             <div class="field-row">
-              <button class="btn primary" id="btn-export-backup">${ICO.download} ${bi("一键导出全部账号备份", "Export All Accounts Backup")}</button>
-              <button class="btn" id="btn-import-backup">${ICO.upload} ${bi("导入备份并增量合并", "Import & Merge Backup")}</button>
+              <button class="btn primary" id="btn-export-backup">${ICO.download} Export All Accounts Backup</button>
+              <button class="btn" id="btn-import-backup">${ICO.upload} Import & Merge Backup</button>
             </div>
           </div>
 
           <div class="panel-card ui-accordion ${isAccordionOpen("sync-webdav", Boolean(wd.url)) ? "open" : ""}" data-accordion-box="sync-webdav">
             <button type="button" class="ui-acc-head" data-accordion-toggle="sync-webdav" aria-expanded="${isAccordionOpen("sync-webdav", Boolean(wd.url)) ? "true" : "false"}">
               <span class="ui-acc-head-left">
-                <span class="panel-card-title" style="margin:0">${ICO.sync} WebDAV 端到端加密云同步</span>
+                <span class="panel-card-title" style="margin:0">${ICO.sync} WebDAV E2EE Cloud Sync</span>
               </span>
               <span class="ui-acc-head-right">
-                <span class="pill ${wd.url ? "ok" : ""}">${wd.url ? bi("已配置", "Configured") : bi("展开配置", "Expand")}</span>
+                <span class="pill ${wd.url ? "ok" : ""}">${wd.url ? "Configured" : "Expand"}</span>
                 <span class="ui-acc-chev">▾</span>
               </span>
             </button>
             <div class="ui-acc-body"><div class="ui-acc-inner">
-            <div class="panel-card-desc">兼容坚果云、Nextcloud、AList / OpenList、NAS 等标准 WebDAV 服务（公网强制 HTTPS，局域网支持 HTTP）。</div>
+            <div class="panel-card-desc">Compatible with Nextcloud, Jianguoyun, AList/OpenList, and NAS WebDAV (HTTPS required for public endpoints).</div>
             <div class="field">
-              <label>WebDAV 目录地址</label>
-              <input id="wd-url" class="input" placeholder="例如 https://dav.jianguoyun.com/dav/muse-switcher/" value="${esc(wd.url)}" />
+              <label>WebDAV Directory URL</label>
+              <input id="wd-url" class="input" placeholder="e.g. https://dav.example.com/dav/muse-manager/" value="${esc(wd.url)}" />
             </div>
             <div class="field-row">
               <div class="field" style="flex:1">
-                <label>用户名</label>
+                <label>Username</label>
                 <input id="wd-user" class="input" value="${esc(wd.username)}" />
               </div>
               <div class="field" style="flex:1">
-                <label>应用密码</label>
+                <label>App Password</label>
                 <input id="wd-pass" class="input" type="password" value="${esc(wd.password)}" />
               </div>
               <div class="field" style="flex:1">
-                <label>同步文件名</label>
+                <label>Sync Filename</label>
                 <input id="wd-file" class="input" value="${esc(wd.filename)}" />
               </div>
             </div>
             <div class="field-row">
-              <button class="btn" id="btn-wd-test">测试连接</button>
-              <button class="btn primary" id="btn-wd-push">${ICO.upload} 加密上传</button>
-              <button class="btn" id="btn-wd-pull">${ICO.download} 拉取合并</button>
+              <button class="btn" id="btn-wd-test">Test Connection</button>
+              <button class="btn primary" id="btn-wd-push">${ICO.upload} Encrypt & Upload</button>
+              <button class="btn" id="btn-wd-pull">${ICO.download} Pull & Merge</button>
             </div>
             </div></div>
           </div>
@@ -5726,16 +6345,16 @@ function renderSyncStage(): string {
           <div class="panel-card ui-accordion ${isAccordionOpen("sync-legacy", false) ? "open" : ""}" data-accordion-box="sync-legacy">
             <button type="button" class="ui-acc-head" data-accordion-toggle="sync-legacy" aria-expanded="${isAccordionOpen("sync-legacy", false) ? "true" : "false"}">
               <span class="ui-acc-head-left">
-                <span class="panel-card-title" style="margin:0">${ICO.puzzle} 从旧版 Chrome 扩展迁移</span>
+                <span class="panel-card-title" style="margin:0">${ICO.puzzle} Migrate from Legacy Chrome Extension</span>
               </span>
               <span class="ui-acc-head-right">
-                <span class="pill">${bi("可选迁移", "Optional")}</span>
+                <span class="pill">Optional</span>
                 <span class="ui-acc-chev">▾</span>
               </span>
             </button>
             <div class="ui-acc-body"><div class="ui-acc-inner">
-            <div class="panel-card-desc">选择旧版扩展导出的 <code>muse-accounts-YYYY-MM-DD.json</code>，一键迁移全部账号与登录态到独立桌面容器。</div>
-            <div><button class="btn" id="btn-import-legacy-chrome">${ICO.upload} 导入旧版扩展 JSON</button></div>
+            <div class="panel-card-desc">Select legacy extension export <code>muse-accounts-YYYY-MM-DD.json</code>to migrate all accounts and sessions in one click.</div>
+            <div><button class="btn" id="btn-import-legacy-chrome">${ICO.upload} Import Legacy JSON</button></div>
             </div></div>
           </div>
         </div>
@@ -5759,17 +6378,17 @@ function renderSettingsStage(): string {
         <div class="centered-canvas">
           <div class="canvas-header">
             <div>
-              <h1>${t("settingsTitle", languagePref)}</h1>
-              <p>Muse Switcher v${esc(snapshot.appVersion)} · ${isWinPlatform() ? "Native Windows Tauri + WebView2" : "Native macOS AppKit + WKWebView"}</p>
+              <h1>${t("settingsTitle")}</h1>
+              <p>Muse Manager v${esc(snapshot.appVersion)} · ${isWinPlatform() ? "Native Windows Tauri + WebView2" : "Native macOS AppKit + WKWebView"}</p>
             </div>
             <div class="field-row">
               <button class="btn sm ${upd?.hasUpdate || isUpdating ? "primary" : ""}" id="btn-open-update-modal-settings">
                 ${
                   isUpdating
-                    ? `${ICO.download} ${bi(`更新中 ${pct}%`, `Updating ${pct}%`)}`
+                    ? `${ICO.download} ${`Updating ${pct}%`}`
                     : upd?.hasUpdate
-                      ? `${ICO.download} ${bi(`升级 v${esc(upd.latestVersion || "")}`, `Update v${esc(upd.latestVersion || "")}`)}`
-                      : `${ICO.sparkles} ${bi("版本与更新中心", "Updates")}`
+                      ? `${ICO.download} ${`Update v${esc(upd.latestVersion || "")}`}`
+                      : `${ICO.sparkles} Updates`
                 }
               </button>
             </div>
@@ -5787,14 +6406,14 @@ function renderSettingsStage(): string {
             });
             const findingsHtml =
               findings.length === 0
-                ? `<div class="hygiene-ok">${bi("✅ 当前本地配置卫生良好，未发现同出口 IP、时区冲突或高频预热隐患。", "✅ Local account hygiene looks healthy — no shared exit IP, timezone mismatch, or high-concurrency risks detected.")}</div>`
+                ? `<div class="hygiene-ok">✅ Local account hygiene looks healthy — no shared exit IP, timezone mismatch, or high-concurrency risks detected.</div>`
                 : `<div class="hygiene-list">
                     ${findings
                       .map(
                         (f) => `
                           <div class="hygiene-item sev-${f.severity}">
-                            <div class="hygiene-item-title">${esc(bi(f.titleZh, f.titleEn))}</div>
-                            <div class="hygiene-item-detail">${esc(bi(f.detailZh, f.detailEn))}</div>
+                            <div class="hygiene-item-title">${esc(f.title)}</div>
+                            <div class="hygiene-item-detail">${esc(f.detail)}</div>
                           </div>
                         `
                       )
@@ -5802,20 +6421,20 @@ function renderSettingsStage(): string {
                   </div>`;
             return `
               <div class="panel-card">
-                <div class="panel-card-title">${bi("界面精简（极简视图）", "Compact UI & Navigation")}</div>
+                <div class="panel-card-title">Compact UI & Navigation</div>
                 <div class="toggle-row">
                   <div>
-                    <strong>${bi("极简模式（纯切号视图）", "Minimal Mode (Pure Switcher)")}</strong>
-                    <small>${bi("一键隐藏顶栏的「AI 群聊」「Skill 与插件」「Muse Code」，只保留干净的工作台与设置入口，随时可恢复。", "Hide Groups, Skills/Plugins, and Muse Code from the top bar for a distraction-free switcher.")}</small>
+                    <strong>Minimal Mode (Accounts Only)</strong>
+                    <small>Hide Groups, Skills/Plugins, and Muse Code from the top bar for a distraction-free account view.</small>
                   </div>
                   <input type="checkbox" class="switch" id="set-minimal-mode" ${navPrefs.minimalMode ? "checked" : ""} />
                 </div>
                 ${
                   !navPrefs.minimalMode
                     ? `<div class="compact-nav-checks">
-                        <span class="compact-nav-label">${bi("按需显示顶栏模块：", "Visible topbar modules:")}</span>
-                        <label class="compact-nav-check"><input type="checkbox" id="set-show-groups" ${!navPrefs.hideGroups ? "checked" : ""} /> ${bi("AI 群聊", "Groups")}</label>
-                        <label class="compact-nav-check"><input type="checkbox" id="set-show-skills" ${!navPrefs.hideSkillsPlugins ? "checked" : ""} /> ${bi("Skill 与插件", "Skills & Plugins")}</label>
+                        <span class="compact-nav-label">Visible topbar modules:</span>
+                        <label class="compact-nav-check"><input type="checkbox" id="set-show-groups" ${!navPrefs.hideGroups ? "checked" : ""} /> Groups</label>
+                        <label class="compact-nav-check"><input type="checkbox" id="set-show-skills" ${!navPrefs.hideSkillsPlugins ? "checked" : ""} /> Skills & Plugins</label>
                         <label class="compact-nav-check"><input type="checkbox" id="set-show-muse-code" ${!navPrefs.hideMuseCode ? "checked" : ""} /> Muse Code</label>
                       </div>`
                     : ""
@@ -5823,13 +6442,13 @@ function renderSettingsStage(): string {
               </div>
 
               <div class="panel-card">
-                <div class="panel-card-title">${bi("账号安全卫生与防误伤（纯本地只读体检）", "Account Safety & Hygiene (Local Read-Only)")}</div>
+                <div class="panel-card-title">Account Safety & Hygiene (Local Read-Only)</div>
                 <div class="toggle-row">
                   <div>
-                    <strong>${bi("一键「稳妥低频」保护预设", "One-Click Safe Low-Freq Preset")} ${safeActive ? `<span class="badge ok">${bi("已启用", "Active")}</span>` : ""}</strong>
-                    <small>${bi("设为同网络仅预热 1 个、开启后台休眠、关闭定时静默轮询并开启同 IP 强警示，模拟正常单人使用节奏以降低误伤风险。", "Sets warm limit to 1, enables background sleep, disables periodic polling, and turns on strict IP alerts.")}</small>
+                    <strong>One-Click Safe Low-Freq Preset ${safeActive ? `<span class="badge ok">Active</span>` : ""}</strong>
+                    <small>Sets warm limit to 1, enables background sleep, disables periodic polling, and turns on strict IP alerts.</small>
                   </div>
-                  <button class="btn sm ${safeActive ? "" : "primary"}" id="btn-apply-safe-preset" type="button" ${safeActive ? "disabled" : ""}>${safeActive ? bi("已是稳妥档", "Already Safe") : bi("一键应用稳妥档", "Apply Safe Preset")}</button>
+                  <button class="btn sm ${safeActive ? "" : "primary"}" id="btn-apply-safe-preset" type="button" ${safeActive ? "disabled" : ""}>${safeActive ? "Already Safe" : "Apply Safe Preset"}</button>
                 </div>
                 ${findingsHtml}
               </div>
@@ -5837,11 +6456,11 @@ function renderSettingsStage(): string {
           })()}
 
           <div class="panel-card">
-            <div class="panel-card-title">常规与保活</div>
+            <div class="panel-card-title">General & Memory</div>
             <div class="toggle-row">
               <div>
-                <strong>工具权限自动审批（Muse 前台与后台保活账号）</strong>
-                <small>自动点击授权按钮，严格拦截删除、退出、支付、改密等高危操作。</small>
+                <strong>Auto-Approve Tool Permissions (Active & Warm Accounts)</strong>
+                <small>Automatically click allow buttons while strictly blocking destructive, sign-out, payment, and password actions.</small>
               </div>
               <input type="checkbox" class="switch" id="set-auto-approve" ${st.autoApprove ? "checked" : ""} />
             </div>
@@ -5851,27 +6470,27 @@ function renderSettingsStage(): string {
               return `
                 <div class="toggle-row">
                   <div>
-                    <strong>${bi("自动审批策略", "Auto-Approve Strategy")}</strong>
-                    <small>${bi("默认优先点击「允许一次」；也可切换为优先点击「总是允许 / 始终允许」（仍严格拦截高危操作）。", "Defaults to clicking Allow Once; can switch to prefer Always Allow (high-risk actions remain blocked).")}</small>
+                    <strong>Auto-Approve Strategy</strong>
+                    <small>Defaults to clicking Allow Once; can switch to prefer Always Allow (high-risk actions remain blocked).</small>
                   </div>
                   <select id="set-auto-approve-mode" class="select" style="min-width:205px">
-                    <option value="single" ${preferSingle ? "selected" : ""}>${bi("优先「允许一次」（推荐）", "Prefer Allow Once (Recommended)")}</option>
-                    <option value="always" ${!preferSingle ? "selected" : ""}>${bi("优先「总是允许」", "Prefer Always Allow")}</option>
+                    <option value="single" ${preferSingle ? "selected" : ""}>Prefer Allow Once (Recommended)</option>
+                    <option value="always" ${!preferSingle ? "selected" : ""}>Prefer Always Allow</option>
                   </select>
                 </div>
               `;
             })()}
             <div class="toggle-row">
               <div>
-                <strong>同网络最大预热账号数</strong>
-                <small>未单独配置代理的账号共用同一网络出口；默认最多预热 2 个最近使用的账号，兼顾秒切与账号安全。配置了独立代理的账号不受此上限限制。</small>
+                <strong>Max Warm Accounts on Same Network</strong>
+                <small>Accounts without dedicated proxies share one network exit. Default keeps at most 2 recent accounts warm; accounts with custom proxies are unaffected.</small>
               </div>
               <select id="set-same-proxy-limit" class="select" style="min-width:205px">
                 ${[
-                  { v: 1, label: "仅当前 1 个（最稳妥）" },
-                  { v: 2, label: "最多 2 个（推荐）" },
-                  { v: 3, label: "最多 3 个（更流畅）" },
-                  { v: 8, label: "最多 8 个（全预热）" },
+                  { v: 1, label: "Active only (1 · Lowest RAM)" },
+                  { v: 2, label: "Up to 2 (Recommended)" },
+                  { v: 3, label: "Up to 3 (Faster Switch)" },
+                  { v: 8, label: "Up to 8 (Keep All Warm)" },
                 ]
                   .map((opt) => {
                     const cur = st.isolateSameProxyKeepAlive ? 1 : (st.sameProxyWarmLimit ?? 2);
@@ -5883,14 +6502,14 @@ function renderSettingsStage(): string {
             </div>
             <div class="toggle-row">
               <div>
-                <strong>${bi("同出口 IP / 同代理告警级别", "Same Exit IP / Proxy Alert Level")}</strong>
-                <small>${bi("检测多个账号共用相同代理或相同出口 IP 时的提醒策略；若使用动态住宅代理或本地同端口分流，可切为「关闭」。", "Controls warnings when multiple accounts share the same proxy or exit IP. Set to Off for rotating residential proxies.")}</small>
+                <strong>Same Exit IP / Proxy Alert Level</strong>
+                <small>Controls warnings when multiple accounts share the same proxy or exit IP. Set to Off for rotating residential proxies.</small>
               </div>
               <select id="set-proxy-conflict-mode" class="select" style="min-width:205px">
                 ${([
-                  { v: "soft", label: bi("软提醒（推荐：徽标 + 轻提示）", "Soft (Badge + Toast)") },
-                  { v: "strict", label: bi("强警示（标红 + 保存确认）", "Strict (Red Badge + Confirm)") },
-                  { v: "off", label: bi("关闭（不提示）", "Off (Silent)") },
+                  { v: "soft", label: "Soft (Badge + Toast)" },
+                  { v: "strict", label: "Strict (Red Badge + Confirm)" },
+                  { v: "off", label: "Off (Silent)" },
                 ] as const)
                   .map((opt) => {
                     const cur = st.proxyConflictAlertMode ?? "soft";
@@ -5901,39 +6520,39 @@ function renderSettingsStage(): string {
             </div>
             <div class="toggle-row">
               <div>
-                <strong>后台账号静默休眠（降低同 IP 风控）</strong>
-                <small>切走后自动暂停隐藏账号的后台长连接与心跳请求，减少同网络下的并发活动并节省内存与电量；切回时自动无感恢复。</small>
+                <strong>Hibernate & Auto-Reclaim Idle Background Accounts</strong>
+                <small>Suspends background connections after switching away and automatically unloads idle WebViews after 4 min to save RAM and battery (sessions stay saved on disk).</small>
               </div>
               <input type="checkbox" class="switch" id="set-pause-bg-conns" ${st.pauseBackgroundConnections !== false ? "checked" : ""} />
             </div>
             <div class="toggle-row">
               <div>
-                <strong>立即释放后台内存</strong>
-                <small>立即卸载所有非当前展示的后台 WebView 进程以释放内存（账号登录态与 Cookie 会完整保留在本地磁盘）。</small>
+                <strong>Free Background Memory</strong>
+                <small>Immediately unload all hidden background WebView processes to reclaim RAM (login sessions & cookies remain persisted on disk).</small>
               </div>
-              <button class="btn sm" id="btn-free-bg-memory">${ICO.zap} 释放内存</button>
+              <button class="btn sm" id="btn-free-bg-memory">${ICO.zap} Free RAM</button>
             </div>
             <div class="toggle-row">
               <div>
-                <strong>${bi("后台任务完成与授权提醒（系统桌面通知）", "Background Completion & Approval Alerts (Desktop Notification)")}</strong>
-                <small>${bi("当后台或最小化的 Muse 账号完成回复，或等待授权确认时，发送系统原生通知（支持 macOS 与 Windows）。", "Send native macOS / Windows desktop notifications when a background or minimized Muse account finishes replying or waits for approval.")}</small>
+                <strong>Background Completion & Approval Alerts (Desktop Notification)</strong>
+                <small>Send native macOS / Windows desktop notifications when a background or minimized Muse account finishes replying or waits for approval.</small>
               </div>
               <div style="display:flex;align-items:center;gap:8px">
-                <button class="btn xs ghost" id="btn-test-desktop-notify" type="button">${bi("测试通知", "Test")}</button>
+                <button class="btn xs ghost" id="btn-test-desktop-notify" type="button">Test</button>
                 <input type="checkbox" class="switch" id="set-desktop-notify" ${st.desktopNotifications !== false ? "checked" : ""} />
               </div>
             </div>
             <div class="toggle-row">
               <div>
-                <strong>关闭窗口时最小化到系统托盘</strong>
-                <small>保留菜单栏快捷入口与后台保活状态。</small>
+                <strong>Minimize to System Tray on Close</strong>
+                <small>Keep menu bar / tray shortcut active when closing the window.</small>
               </div>
               <input type="checkbox" class="switch" id="set-tray" ${st.minimizeToTray ? "checked" : ""} />
             </div>
             <div class="toggle-row">
               <div>
-                <strong>${bi("全局快发快捷键（系统级）", "Global Quick-Send Hotkey")}</strong>
-                <small>${bi("点击右侧输入框后按下组合键即可自定义（需含 Ctrl/Alt/⌘ + 按键，避开系统保留键）。", "Click input and press a modifier+key combo to customize.")}</small>
+                <strong>Global Quick-Send Hotkey</strong>
+                <small>Click input and press a modifier+key combo to customize.</small>
               </div>
               <div style="display:flex;align-items:center;gap:6px">
                 <input
@@ -5944,99 +6563,87 @@ function renderSettingsStage(): string {
                   value="${esc(formatHotkeyDisplay(st.quickSendHotkey, IS_MAC))}"
                   title="${esc(st.quickSendHotkey || DEFAULT_QUICK_SEND_HOTKEY)}"
                 />
-                <button class="btn xs ghost" id="btn-reset-quick-send-hotkey" type="button">${bi("默认", "Reset")}</button>
+                <button class="btn xs ghost" id="btn-reset-quick-send-hotkey" type="button">Reset</button>
               </div>
             </div>
             <div class="toggle-row">
               <div>
-                <strong>后台静默保活 / 额度巡检间隔</strong>
-                <small>设为 0 表示仅手动刷新。</small>
+                <strong>Background Quota & Keep-Alive Interval</strong>
+                <small>Set to 0 for manual refresh only.</small>
               </div>
               <select id="set-sync-interval" class="select" style="width:140px">
                 ${[0, 5, 15, 30, 60]
                   .map(
                     (m) =>
-                      `<option value="${m}" ${st.silentSyncIntervalMins === m ? "selected" : ""}>${m === 0 ? "仅手动 (0)" : `每 ${m} 分钟`}</option>`
+                      `<option value="${m}" ${st.silentSyncIntervalMins === m ? "selected" : ""}>${m === 0 ? "Manual only (0)" : `Every ${m} min`}</option>`
                   )
                   .join("")}
               </select>
             </div>
             <div class="toggle-row">
               <div>
-                <strong>${t("settingsLangTitle", languagePref)}</strong>
-                <small>${t("settingsLangDesc", languagePref)}</small>
-              </div>
-              <select id="set-language" class="select" style="width:140px">
-                <option value="auto" ${languagePref === "auto" ? "selected" : ""}>${t("settingsLangAuto", languagePref)}</option>
-                <option value="zh-CN" ${languagePref === "zh-CN" ? "selected" : ""}>简体中文</option>
-                <option value="en-US" ${languagePref === "en-US" ? "selected" : ""}>English</option>
-                <option value="ko-KR" ${languagePref === "ko-KR" ? "selected" : ""}>한국어</option>
-              </select>
-            </div>
-            <div class="toggle-row">
-              <div>
-                <strong>${t("settingsThemeTitle", languagePref)}</strong>
-                <small>${t("settingsThemeDesc", languagePref)}</small>
+                <strong>${t("settingsThemeTitle")}</strong>
+                <small>${t("settingsThemeDesc")}</small>
               </div>
               <select id="set-theme" class="select" style="width:140px">
-                <option value="system" ${st.theme === "system" ? "selected" : ""}>${t("settingsThemeAuto", languagePref)}</option>
-                <option value="light" ${st.theme === "light" ? "selected" : ""}>${t("settingsThemeLight", languagePref)}</option>
-                <option value="dark" ${st.theme === "dark" ? "selected" : ""}>${t("settingsThemeDark", languagePref)}</option>
+                <option value="system" ${st.theme === "system" ? "selected" : ""}>${t("settingsThemeAuto")}</option>
+                <option value="light" ${st.theme === "light" ? "selected" : ""}>${t("settingsThemeLight")}</option>
+                <option value="dark" ${st.theme === "dark" ? "selected" : ""}>${t("settingsThemeDark")}</option>
               </select>
             </div>
             <div class="toggle-row">
               <div>
-                <strong>${bi("随头像动态强调色（可选）", "Dynamic Avatar Accent (Optional)")}</strong>
-                <small>${bi("开启后自动提取当前 Muse 头像主色调微调界面强调色；关闭则保持默认主题色。", "Subtly adapts accent color from active Muse avatar; off keeps default accent.")}</small>
+                <strong>Dynamic Avatar Accent (Optional)</strong>
+                <small>Subtly adapts accent color from active Muse avatar; off keeps default accent.</small>
               </div>
               <input type="checkbox" class="switch" id="set-dynamic-accent" ${dynamicAvatarAccent ? "checked" : ""} />
             </div>
             <div class="toggle-row">
               <div>
-                <strong>${bi("下载保存目录", "Download Folder")}</strong>
-                <small>${bi("留空则使用系统默认「下载」目录；支持自定义绝对路径（Windows 亦支持 UNC 路径）。", "Leave blank to use system Downloads; supports absolute paths (and UNC paths on Windows).")}</small>
+                <strong>Download Folder</strong>
+                <small>Leave blank to use system Downloads; supports absolute paths (and UNC paths on Windows).</small>
                 <div class="field-row" style="margin-top:8px;gap:6px">
-                  <input id="set-download-dir" class="input mono" style="flex:1;min-width:220px" value="${esc(st.downloadDir || "")}" placeholder="${esc(bi("默认系统下载目录", "System Downloads folder"))}" />
-                  ${api.pickDownloadDir ? `<button class="btn sm" id="btn-pick-download-dir">${bi("选择目录", "Browse")}</button>` : ""}
-                  <button class="btn sm primary" id="btn-save-download-dir">${bi("保存", "Save")}</button>
-                  ${st.downloadDir ? `<button class="btn sm ghost" id="btn-reset-download-dir">${bi("恢复默认", "Reset")}</button>` : ""}
+                  <input id="set-download-dir" class="input mono" style="flex:1;min-width:220px" value="${esc(st.downloadDir || "")}" placeholder="${esc("System Downloads folder")}" />
+                  ${api.pickDownloadDir ? `<button class="btn sm" id="btn-pick-download-dir">Browse</button>` : ""}
+                  <button class="btn sm primary" id="btn-save-download-dir">Save</button>
+                  ${st.downloadDir ? `<button class="btn sm ghost" id="btn-reset-download-dir">Reset</button>` : ""}
                 </div>
               </div>
             </div>
             <div class="toggle-row">
               <div>
-                <strong>${t("settingsPinTitle", languagePref)}</strong>
-                <small>${t("settingsPinDesc", languagePref)}</small>
+                <strong>${t("settingsPinTitle")}</strong>
+                <small>${t("settingsPinDesc")}</small>
               </div>
               <div class="field-row" style="gap:6px">
-                <button class="btn sm" id="btn-open-pin-setup">${ICO.lock} ${privacyPin ? t("settingsPinChange", languagePref) : t("settingsPinSet", languagePref)}</button>
-                ${privacyPin ? `<button class="btn sm" id="btn-settings-lock-now">${t("settingsPinLockNow", languagePref)}</button>` : ""}
-                ${privacyPin ? `<button class="btn sm danger" id="btn-clear-pin">${t("settingsPinClear", languagePref)}</button>` : ""}
+                <button class="btn sm" id="btn-open-pin-setup">${ICO.lock} ${privacyPin ? t("settingsPinChange") : t("settingsPinSet")}</button>
+                ${privacyPin ? `<button class="btn sm" id="btn-settings-lock-now">${t("settingsPinLockNow")}</button>` : ""}
+                ${privacyPin ? `<button class="btn sm danger" id="btn-clear-pin">${t("settingsPinClear")}</button>` : ""}
               </div>
             </div>
           </div>
 
           <div class="panel-card">
-            <div class="panel-card-title">Muse 站点选择器适配器覆盖（高级）</div>
-            <div class="panel-card-desc">当 muse.ai 前端 DOM 更新导致群聊无法定位输入框或回复区域时，可在此覆盖选择器配置（JSON 数组）。</div>
-            <textarea id="site-adapters-json" class="textarea mono" rows="8" placeholder="留空表示使用内置 Muse 适配规则…">${esc(snapshot.siteAdapters.overrideJson || JSON.stringify(snapshot.siteAdapters.adapters[0], null, 2))}</textarea>
+            <div class="panel-card-title">Muse Site Selector Adapter Overrides (Advanced)</div>
+            <div class="panel-card-desc">Override DOM selectors (JSON arrays) if muse.ai frontend updates break composer or reply detection in group chat.</div>
+            <textarea id="site-adapters-json" class="textarea mono" rows="8" placeholder="Leave blank to use built-in Muse selectors…">${esc(snapshot.siteAdapters.overrideJson || JSON.stringify(snapshot.siteAdapters.adapters[0], null, 2))}</textarea>
             <div class="field-row">
-              <button class="btn primary" id="btn-save-adapters">保存适配覆盖</button>
-              <button class="btn" id="btn-reset-adapters">恢复默认</button>
+              <button class="btn primary" id="btn-save-adapters">Save Overrides</button>
+              <button class="btn" id="btn-reset-adapters">Reset Defaults</button>
             </div>
           </div>
 
           <div class="panel-card">
             <div class="panel-card-head">
               <div>
-                <div class="panel-card-title">${ICO.github} 开源仓库与反馈</div>
-                <div class="panel-card-desc">喜欢欢迎点个 Star 支持，有新需求或问题欢迎提交 Issue。</div>
+                <div class="panel-card-title">${ICO.github} Open Source & Feedback</div>
+                <div class="panel-card-desc">Star on GitHub if you like Muse Manager, or open an Issue for feedback & feature requests.</div>
               </div>
               <div class="field-row">
                 <button class="btn sm primary" data-open-url="${GITHUB_REPO_URL}">${ICO.github} Star</button>
-                <button class="btn sm" data-open-url="${resolvedUiLang() === "zh-CN" ? COMMUNITY_URL_ZH : COMMUNITY_URL_EN}">${ICO.accounts} ${bi("交流群", "Community")}</button>
-                <button class="btn sm" data-open-url="${GITHUB_ISSUE_URL}">${ICO.messageCircle} ${bi("提 Issue", "Issue")}</button>
-                <button class="btn sm" id="btn-export-diagnostics" title="${bi("导出脱敏后的版本、缩放、代理结构与近期错误，便于提 Issue 排障", "Export redacted version, scaling, proxy shapes (no credentials), and recent errors")}">${ICO.download} ${bi("导出脱敏诊断", "Export Diagnostics")}</button>
+                <button class="btn sm" data-open-url="${COMMUNITY_URL}">${ICO.accounts} Community</button>
+                <button class="btn sm" data-open-url="${GITHUB_ISSUE_URL}">${ICO.messageCircle} Issue</button>
+                <button class="btn sm" id="btn-export-diagnostics" title="Export redacted version, scaling, proxy shapes (no credentials), and recent errors">${ICO.download} Export Diagnostics</button>
               </div>
             </div>
           </div>
@@ -6044,10 +6651,10 @@ function renderSettingsStage(): string {
           <div class="panel-card">
             <div class="panel-card-head">
               <div>
-                <div class="panel-card-title">${bi("本地数据目录", "Local Data Folder")}</div>
-                <div class="hint-text">数据目录：<code>${esc(snapshot.userDataDir)}</code><br/>Skills 目录：<code>${esc(snapshot.skillsDir)}</code></div>
+                <div class="panel-card-title">Local Data Folder</div>
+                <div class="hint-text">Data Dir:<code>${esc(snapshot.userDataDir)}</code><br/>Skills Dir:<code>${esc(snapshot.skillsDir)}</code></div>
               </div>
-              ${api.openDataDir ? `<button class="btn sm" id="btn-open-data-dir">${ICO.folder} ${bi("打开数据目录", "Open Folder")}</button>` : ""}
+              ${api.openDataDir ? `<button class="btn sm" id="btn-open-data-dir">${ICO.folder} Open Folder</button>` : ""}
             </div>
           </div>
         </div>
@@ -6083,37 +6690,37 @@ function renderModal(): string {
     const remotePairUrl = st?.remotePairUrl || "";
 
     const statusBadge = !cfg.enabled
-      ? `<span class="relay-status-pill">未开启</span>`
+      ? `<span class="relay-status-pill">Off</span>`
       : rm.tab === "remote"
         ? st?.remoteConnected
-          ? `<span class="relay-status-pill ok">● 公网加密中继已连接${st.connectedPeers > 0 ? ` · ${st.connectedPeers} 台手机在线` : ""}</span>`
-          : `<span class="relay-status-pill">${cfg.relayUrl ? "正在连接公网中继…" : "未填写中继地址"}</span>`
+          ? `<span class="relay-status-pill ok">● Public E2EE Relay Connected${st.connectedPeers > 0 ? ` · ${st.connectedPeers} phone(s) online` : ""}</span>`
+          : `<span class="relay-status-pill">${cfg.relayUrl ? "Connecting to public relay…" : "Relay URL not configured"}</span>`
         : st?.running
-          ? `<span class="relay-status-pill ok">● 局域网服务运行中 (端口 ${st.port})</span>`
-          : `<span class="relay-status-pill">正在启动局域网服务…</span>`;
+          ? `<span class="relay-status-pill ok">● LAN Relay Running (Port ${st.port})</span>`
+          : `<span class="relay-status-pill">Starting LAN relay server…</span>`;
 
     return `
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="${modalBoxCls}" style="max-width:560px">
           <div class="modal-head">
-            <span>${ICO.phone} 手机互联 · Muse Relay</span>
+            <span>${ICO.phone} Mobile Relay · Muse Relay</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body" style="gap:14px">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
               <div>
-                <div style="font-weight:650;font-size:14px">启用手机端远程连接</div>
-                <div class="hint-text">电脑保持开机时，手机浏览器扫码即可像 App 一样控制所有 Muse 账号与群聊</div>
+                <div style="font-weight:650;font-size:14px">Enable Mobile Remote Connection</div>
+                <div class="hint-text">Scan the QR code on your phone to control all desktop Muse accounts and group chats over E2EE.</div>
               </div>
               <button class="btn sm ${cfg.enabled ? "primary" : ""}" id="btn-relay-toggle">
-                ${cfg.enabled ? "已开启 · 点击关闭" : "立即开启"}
+                ${cfg.enabled ? "Running · Click to stop" : "Enable Now"}
               </button>
             </div>
 
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
               <div class="seg-group">
-                <button class="seg-btn ${rm.tab === "lan" ? "active" : ""}" id="btn-relay-tab-lan">局域网 / Tailscale 直连</button>
-                <button class="seg-btn ${rm.tab === "remote" ? "active" : ""}" id="btn-relay-tab-remote">公网加密中继 (4G/5G)</button>
+                <button class="seg-btn ${rm.tab === "lan" ? "active" : ""}" id="btn-relay-tab-lan">LAN / Tailscale Direct</button>
+                <button class="seg-btn ${rm.tab === "remote" ? "active" : ""}" id="btn-relay-tab-remote">Public E2EE Relay (4G/5G)</button>
               </div>
               ${statusBadge}
             </div>
@@ -6129,7 +6736,7 @@ function renderModal(): string {
                 <div class="relay-qr-wrap">
                   <div class="relay-qr-box">${makeQrSvg(activeLanPairUrl)}</div>
                   <div class="relay-qr-info">
-                    <div style="font-weight:650;font-size:13.5px">手机相机扫码即用（可添加到主屏幕）</div>
+                    <div style="font-weight:650;font-size:13.5px">Scan with phone camera (Add to Home Screen for PWA)</div>
                     ${
                       lanUrls.length > 1
                         ? `<div class="field" style="margin:0">
@@ -6146,32 +6753,32 @@ function renderModal(): string {
                     }
                     <div class="relay-url-box">${esc(activeLanPairUrl)}</div>
                     <div style="display:flex;gap:8px;flex-wrap:wrap">
-                      <button class="btn sm primary" id="btn-copy-lan-pair">复制配对链接</button>
-                      <button class="btn sm" id="btn-open-lan-preview">本机浏览器预览</button>
+                      <button class="btn sm primary" id="btn-copy-lan-pair">Copy Pairing URL</button>
+                      <button class="btn sm" id="btn-open-lan-preview">Preview in Browser</button>
                     </div>
                   </div>
                 </div>
               `
-                  : `<div class="hint-text" style="padding:18px;text-align:center;background:var(--panel-subtle);border-radius:12px">点击上方「立即开启」后，将自动生成局域网 / Tailscale 扫码配对二维码。</div>`
+                  : `<div class="hint-text" style="padding:18px;text-align:center;background:var(--panel-subtle);border-radius:12px">Enable the toggle above to generate a LAN / Tailscale pairing QR code.</div>`
               }
               <div class="field" style="display:flex;flex-direction:row;align-items:center;gap:10px;margin:0">
-                <label style="margin:0;white-space:nowrap">监听端口</label>
+                <label style="margin:0;white-space:nowrap">Listen Port</label>
                 <input id="m-relay-port" class="input" type="number" min="1024" max="65535" value="${esc(rm.portInput)}" style="width:110px" />
-                <button class="btn sm" id="btn-save-relay-port">应用端口</button>
-                <span class="hint-text">手机需与电脑在同一 Wi-Fi 或 Tailscale 虚拟局域网</span>
+                <button class="btn sm" id="btn-save-relay-port">Apply Port</button>
+                <span class="hint-text">Phone and computer must be on the same Wi-Fi or Tailscale network</span>
               </div>
             `
                 : `
               <div class="field" style="margin:0">
-                <label>Cloudflare Worker 中继地址（AES-256-GCM 端到端加密，服务器看不到明文）</label>
+                <label>Cloudflare Worker Relay URL (AES-256-GCM E2EE; server never sees plaintext)</label>
                 <div style="display:flex;gap:8px;flex-wrap:wrap">
-                  <input id="m-relay-url" class="input mono" value="${esc(rm.relayUrlInput)}" placeholder="例如：wss://muse-switcher-relay.your-name.workers.dev" style="flex:1;min-width:220px" />
-                  <button class="btn sm" id="btn-test-relay-url" ${rm.testing ? "disabled" : ""}>${rm.testing ? "检测中…" : "测试中继"}</button>
-                  <button class="btn sm primary" id="btn-save-relay-url" ${rm.testing ? "disabled" : ""}>保存并连接</button>
+                  <input id="m-relay-url" class="input mono" value="${esc(rm.relayUrlInput)}" placeholder="e.g. wss://muse-manager-relay.your-name.workers.dev" style="flex:1;min-width:220px" />
+                  <button class="btn sm" id="btn-test-relay-url" ${rm.testing ? "disabled" : ""}>${rm.testing ? "Testing…" : "Test Relay"}</button>
+                  <button class="btn sm primary" id="btn-save-relay-url" ${rm.testing ? "disabled" : ""}>Save & Connect</button>
                 </div>
                 <div class="hint-text">
-                  免费自建（每天 10 万次免费请求，支持直接粘贴 https:// 或 wss://）：
-                  <a href="#" data-open-url="https://github.com/lucaisgrowing/muse-switcher/tree/main/relay-worker">查看 1 分钟部署说明</a>
+                  Free self-hosted relay (100K free requests/day; paste an https:// or wss:// URL):
+                  <a href="#" data-open-url="https://github.com/shantoaitoolsforsmartwork/muse-manager/tree/main/relay-worker">View 1-min Deploy Guide</a>
                 </div>
               </div>
 
@@ -6200,16 +6807,16 @@ function renderModal(): string {
 
               <div class="relay-trouble-box">
                 <button class="relay-trouble-toggle" id="btn-toggle-troubleshoot" type="button">
-                  <span>🔧 部署报错 / 不确定好没好？粘贴终端输出一键排障</span>
+                  <span>🔧 Deploy issue? Paste terminal output for instant diagnosis</span>
                   <span>${rm.troubleshootOpen ? "▴" : "▾"}</span>
                 </button>
                 ${
                   rm.troubleshootOpen
                     ? `<div class="relay-trouble-body">
-                        <textarea id="m-relay-troubleshoot" class="input textarea mono" rows="3" placeholder="把终端的报错信息（如 ✘ [ERROR] ...）或部署后打印的网址整段粘贴到这里…">${esc(rm.troubleshootInput || "")}</textarea>
+                        <textarea id="m-relay-troubleshoot" class="input textarea mono" rows="3" placeholder="Paste terminal error output or deployed Worker URL here…">${esc(rm.troubleshootInput || "")}</textarea>
                         <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap">
-                          <span class="hint-text">自动识别常见部署报错，或自动提取网址并实测连通性</span>
-                          <button class="btn sm primary" id="btn-run-troubleshoot" ${rm.testing ? "disabled" : ""}>立即诊断</button>
+                          <span class="hint-text">Automatically detects common deploy errors or extracts URL and tests connectivity</span>
+                          <button class="btn sm primary" id="btn-run-troubleshoot" ${rm.testing ? "disabled" : ""}>Diagnose</button>
                         </div>
                         ${
                           rm.troubleshootOutcome
@@ -6221,13 +6828,13 @@ function renderModal(): string {
                                       ? "⚠️"
                                       : "❌"
                                 } ${esc(rm.troubleshootOutcome.title)}</div>
-                                <div class="relay-diag-hint" style="margin-top:4px"><strong>原因：</strong>${esc(rm.troubleshootOutcome.reason)}</div>
-                                <div class="relay-diag-hint" style="margin-top:4px"><strong>解决：</strong>${esc(rm.troubleshootOutcome.solution)}</div>
+                                <div class="relay-diag-hint" style="margin-top:4px"><strong>Cause:</strong>${esc(rm.troubleshootOutcome.reason)}</div>
+                                <div class="relay-diag-hint" style="margin-top:4px"><strong>Fix:</strong>${esc(rm.troubleshootOutcome.solution)}</div>
                                 ${
                                   rm.troubleshootOutcome.fixCommand
                                     ? `<div class="relay-cmd-row">
                                         <code>${esc(rm.troubleshootOutcome.fixCommand)}</code>
-                                        <button class="btn sm" id="btn-copy-fix-cmd" data-cmd="${esc(rm.troubleshootOutcome.fixCommand)}">复制命令</button>
+                                        <button class="btn sm" id="btn-copy-fix-cmd" data-cmd="${esc(rm.troubleshootOutcome.fixCommand)}">Copy Command</button>
                                       </div>`
                                     : ""
                                 }
@@ -6244,24 +6851,24 @@ function renderModal(): string {
                 <div class="relay-qr-wrap">
                   <div class="relay-qr-box">${makeQrSvg(remotePairUrl)}</div>
                   <div class="relay-qr-info">
-                    <div style="font-weight:650;font-size:13.5px">4G / 5G 外网端到端加密配对码</div>
-                    <div class="hint-text">加密密钥仅保存在二维码与本地设备中，中继服务器仅转发密文。</div>
+                    <div style="font-weight:650;font-size:13.5px">4G / 5G Public E2EE Pairing QR</div>
+                    <div class="hint-text">Encryption keys stay only in the QR code and your devices; relay only forwards ciphertext.</div>
                     <div class="relay-url-box">${esc(remotePairUrl)}</div>
                     <div style="display:flex;gap:8px;flex-wrap:wrap">
-                      <button class="btn sm primary" id="btn-copy-remote-pair">复制外网配对链接</button>
+                      <button class="btn sm primary" id="btn-copy-remote-pair">Copy Public Pairing URL</button>
                     </div>
                   </div>
                 </div>
               `
-                  : `<div class="hint-text" style="padding:16px;text-align:center;background:var(--panel-subtle);border-radius:12px">填入你的 Cloudflare Worker 中继地址并开启服务后，这里会生成外网端到端加密配对二维码。</div>`
+                  : `<div class="hint-text" style="padding:16px;text-align:center;background:var(--panel-subtle);border-radius:12px">Enter your Cloudflare Worker URL and enable relay to generate the public E2EE QR code.</div>`
               }
             `
             }
-            <div class="hint-text" style="margin-top:10px;font-size:11.5px;opacity:.85">安全提示：配对凭证保存在二维码链接与手机本地存储中，共享屏幕或更换设备后建议点击下方「重置配对密钥」立即作废旧令牌。</div>
+            <div class="hint-text" style="margin-top:10px;font-size:11.5px;opacity:.85">Security note: pairing credentials are stored in the QR link and on your phone. After screen-sharing or changing devices, click Reset Pairing Secret below to revoke the old token.</div>
           </div>
           <div class="modal-foot" style="justify-content:space-between">
-            <button class="btn sm" id="btn-reset-relay-secrets" title="立即作废旧二维码与已配对手机">重置配对密钥</button>
-            <button class="btn primary" id="btn-cancel-modal">完成</button>
+            <button class="btn sm" id="btn-reset-relay-secrets" title="Immediately revoke old QR codes and paired phones">Reset Pairing Secret</button>
+            <button class="btn primary" id="btn-cancel-modal">Done</button>
           </div>
         </div>
       </div>
@@ -6273,7 +6880,7 @@ function renderModal(): string {
     const hasFinished = items.some((d) => d.status !== "downloading");
     const rowsHtml =
       items.length === 0
-        ? `<div class="hint-text" style="padding:20px 0;text-align:center">当前没有下载记录</div>`
+        ? `<div class="hint-text" style="padding:20px 0;text-align:center">No downloads yet</div>`
         : items
             .map((d) => {
               const isDl = d.status === "downloading";
@@ -6284,12 +6891,12 @@ function renderModal(): string {
               const meta = isDl
                 ? hasTot
                   ? `${formatDownloadSize(d.receivedBytes)} / ${formatDownloadSize(d.totalBytes)} (${pct}%)`
-                  : `${formatDownloadSize(d.receivedBytes)} · 下载中…`
+                  : `${formatDownloadSize(d.receivedBytes)} · Downloading…`
                 : isDone
-                  ? `已保存 · ${formatDownloadSize(d.totalBytes || d.receivedBytes)}`
+                  ? `Saved · ${formatDownloadSize(d.totalBytes || d.receivedBytes)}`
                   : isErr
-                    ? `下载失败：${d.error || "未知错误"}`
-                    : "已取消";
+                    ? `Download failed: ${d.error || "Unknown error"}`
+                    : "Cancelled";
               return `
                 <div class="dl-modal-item" data-dl-item-id="${esc(d.id)}">
                   <div class="dl-modal-item-top">
@@ -6300,7 +6907,7 @@ function renderModal(): string {
                     <div class="dl-modal-item-ops">
                       ${
                         isDl
-                          ? `<button class="btn xs" data-cancel-download="${esc(d.id)}">取消</button>`
+                          ? `<button class="btn xs" data-cancel-download="${esc(d.id)}">Cancel</button>`
                           : isDone
                             ? `<button class="btn xs primary" data-reveal-download="${esc(d.path)}">${revealInFolderLabel()}</button>`
                             : ""
@@ -6321,16 +6928,16 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="${modalBoxCls}">
           <div class="modal-head">
-            <span>下载管理 · 保存至「下载」文件夹</span>
+            <span>Downloads · Saved to Downloads folder</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
             <div class="dl-modal-list">${rowsHtml}</div>
           </div>
           <div class="modal-foot">
-            ${hasFinished ? `<button class="btn" id="btn-clear-downloads">清空已完成</button>` : ""}
-            <button class="btn" id="btn-open-downloads-dir">打开下载文件夹</button>
-            <button class="btn primary" id="btn-cancel-modal">关闭</button>
+            ${hasFinished ? `<button class="btn" id="btn-clear-downloads">Clear Finished</button>` : ""}
+            <button class="btn" id="btn-open-downloads-dir">Open Downloads Folder</button>
+            <button class="btn primary" id="btn-cancel-modal">Close</button>
           </div>
         </div>
       </div>
@@ -6345,74 +6952,74 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="${modalBoxCls}">
           <div class="modal-head">
-            <span>${bi("版本与更新中心 · Muse Switcher", "Updates · Muse Switcher")}</span>
+            <span>Updates · Muse Manager</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
             <div class="field-row" style="flex-wrap:wrap;justify-content:space-between">
               <div class="field-row" style="flex-wrap:wrap">
-                <span class="badge muted">${bi("当前", "Current")} v${esc(snapshot.appVersion)}</span>
+                <span class="badge muted">Current v${esc(snapshot.appVersion)}</span>
                 ${
                   upd?.latestVersion
-                    ? `${ICO.arrowRight}<span class="badge ${upd.hasUpdate ? "" : "ok"}">${upd.hasUpdate ? bi("发现新版本", "New") : bi("已是最新", "Latest")} v${esc(upd.latestVersion)}</span>`
+                    ? `${ICO.arrowRight}<span class="badge ${upd.hasUpdate ? "" : "ok"}">${upd.hasUpdate ? "New" : "Latest"} v${esc(upd.latestVersion)}</span>`
                     : upd?.status === "up_to_date"
-                      ? `<span class="badge ok">${bi("已是最新", "Up to date")}</span>`
+                      ? `<span class="badge ok">Up to date</span>`
                       : ""
                 }
-                ${upd?.assetSize ? `<span class="hint-text">${bi("安装包约", "Size")} ${esc(formatBytes(upd.assetSize))}</span>` : ""}
+                ${upd?.assetSize ? `<span class="hint-text">Size ${esc(formatBytes(upd.assetSize))}</span>` : ""}
               </div>
-              <button class="btn xs ghost" id="btn-open-whats-new">${ICO.sparkles} ${bi("本版新功能", "What's New")}</button>
+              <button class="btn xs ghost" id="btn-open-whats-new">${ICO.sparkles} What's New</button>
             </div>
             ${upd?.releaseTitle ? `<div style="font-weight:700;font-size:14px">${esc(upd.releaseTitle)}</div>` : ""}
             ${
               upd?.status === "downloading" || upd?.status === "installing"
                 ? `<div class="update-banner">
-                    <div class="quota-row"><strong data-upd-progress-msg="1">${esc(upd.message || "正在自动更新…")}</strong><span data-upd-progress-pct="1">${pct}%</span></div>
+                    <div class="quota-row"><strong data-upd-progress-msg="1">${esc(upd.message || "Auto-updating…")}</strong><span data-upd-progress-pct="1">${pct}%</span></div>
                     <div class="quota-bar"><div class="quota-fill" data-upd-progress-bar="1" style="width:${pct}%"></div></div>
                   </div>`
                 : upd?.status === "error"
                   ? `<div class="update-error-banner">
-                      <strong>⚠️ 自动更新失败（未重启）</strong>
-                      <div>${esc(upd.message || "网络连接中断，下载未完成")}</div>
-                      <div class="err-tip">点击下方「重试自动更新」将自动启用兼容通道重试；若网络仍受限，可点「前往 GitHub」手动下载安装包覆盖安装。</div>
+                      <strong>⚠️ Auto-update failed (not restarted)</strong>
+                      <div>${esc(upd.message || "Network interrupted; download incomplete")}</div>
+                      <div class="err-tip">Click "Retry Update" below, or open GitHub Releases to download and install manually.</div>
                     </div>`
-                  : `<div class="hint-text">${esc(upd?.message || bi("点击下方「重新检查」即可从 GitHub Releases 获取最新版本。", "Click Check for Updates to fetch the latest GitHub Release."))}</div>`
+                  : `<div class="hint-text">${esc(upd?.message || "Click Check for Updates to fetch the latest GitHub Release.")}</div>`
             }
             ${
               upd?.releaseNotes
-                ? `<div class="release-notes-box" data-no-i18n="1">${renderReleaseNotesMarkdown(pickLocalizedReleaseNotes(upd.releaseNotes, resolveLang(languagePref)))}</div>`
+                ? `<div class="release-notes-box">${renderReleaseNotesMarkdown(pickLocalizedReleaseNotes(upd.releaseNotes))}</div>`
                 : ""
             }
             <div class="toggle-row" style="border-top:1px solid var(--border);padding-top:10px;margin-top:4px">
               <div>
-                <strong>${bi("启动时自动检查更新", "Auto-check updates on launch")}</strong>
-                <small>${bi("有新版本时在左上角版本号处自动高亮提示", "Highlights the top-left version badge when a new release is ready")}</small>
+                <strong>Auto-check updates on launch</strong>
+                <small>Highlights the top-left version badge when a new release is ready</small>
               </div>
               <input type="checkbox" class="switch" id="set-auto-updates" ${snapshot.settings.autoCheckUpdates !== false ? "checked" : ""} />
             </div>
             <div class="update-star-card">
               <div class="update-star-copy">
-                <strong>${ICO.github} ${bi("Muse Switcher 完全免费开源", "Muse Switcher is Free & Open Source")}</strong>
-                <span>${bi("如果多号切换、群聊协作或自动审批帮到了你，欢迎顺手去 GitHub 点个 Star，这是我们持续迭代的最大动力。", "If Muse Switcher saves you time, a GitHub Star helps more people discover it and keeps updates coming.")}</span>
+                <strong>${ICO.github} Muse Manager is Free & Open Source</strong>
+                <span>If Muse Manager saves you time, a GitHub Star helps more people discover it and keeps updates coming.</span>
               </div>
               <div class="update-star-actions">
-                <button class="btn sm update-star-btn" data-open-url="${GITHUB_REPO_URL}">★ ${bi("去 GitHub 点个 Star", "Star on GitHub")}</button>
-                <button class="btn xs ghost" data-open-url="${GITHUB_ISSUE_URL}">${bi("提建议 / 报 Bug", "Feedback")}</button>
+                <button class="btn sm update-star-btn" data-open-url="${GITHUB_REPO_URL}">★ Star on GitHub</button>
+                <button class="btn xs ghost" data-open-url="${GITHUB_ISSUE_URL}">Feedback</button>
               </div>
             </div>
           </div>
           <div class="modal-foot">
             ${
               upd?.releaseUrl
-                ? `<button class="btn" id="btn-open-release-url">${bi("查看 Release", "View Release")}</button>`
+                ? `<button class="btn" id="btn-open-release-url">View Release</button>`
                 : ""
             }
             ${
               upd?.hasUpdate && upd.downloadUrl
-                ? `<button class="btn" id="btn-dismiss-update-later" ${isBusy ? "disabled" : ""}>稍后再说</button>
-                   <button class="btn primary" id="btn-install-update-now" ${isBusy ? "disabled" : ""}>${ICO.download} ${isBusy ? "正在更新…" : upd.status === "error" ? "重试自动更新" : "立即自动更新并重启"}</button>`
-                : `<button class="btn" id="btn-modal-recheck" ${isBusy ? "disabled" : ""}>${ICO.refresh} ${bi("检查更新", "Check Updates")}</button>
-                   <button class="btn primary" id="btn-cancel-modal">${bi("关闭", "Close")}</button>`
+                ? `<button class="btn" id="btn-dismiss-update-later" ${isBusy ? "disabled" : ""}>Later</button>
+                   <button class="btn primary" id="btn-install-update-now" ${isBusy ? "disabled" : ""}>${ICO.download} ${isBusy ? "Updating…" : upd.status === "error" ? "Retry Auto-Update" : "Update & Restart Now"}</button>`
+                : `<button class="btn" id="btn-modal-recheck" ${isBusy ? "disabled" : ""}>${ICO.refresh} Check Updates</button>
+                   <button class="btn primary" id="btn-cancel-modal">Close</button>`
             }
           </div>
         </div>
@@ -6425,29 +7032,29 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box">
           <div class="modal-head">
-            <span>${modal.editingId ? "账号设置与 Cookie 导入" : "新增 Muse 账号"}</span>
+            <span>${modal.editingId ? "Account Settings & Cookie Import" : "Add Muse Account"}</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
             <div class="field">
-              <label>账号名称 / 备注名（留空则自动识别邮箱）</label>
-              <input id="m-acc-alias" class="input" placeholder="例如 Muse 主号 / work@gmail.com" value="${esc(modal.alias)}" />
+              <label>Account Alias (leave blank to auto-detect email)</label>
+              <input id="m-acc-alias" class="input" placeholder="e.g. Primary Muse / work@gmail.com" value="${esc(modal.alias)}" />
             </div>
             ${modal.editingId ? `
             <div class="field">
-              <label>登录关联邮箱（修改后自动锁定，不会被 Muse 内绑定的收发信邮箱覆盖）</label>
-              <input id="m-acc-email" class="input" placeholder="留空则重新从 Meta 账户中心自动识别" value="${esc(modal.email)}" />
+              <label>Login Email (locked once edited; won't be overwritten by in-app mail)</label>
+              <input id="m-acc-email" class="input" placeholder="Leave blank to auto-detect from Meta Account Center" value="${esc(modal.email)}" />
             </div>` : ""}
             <div class="field">
-              <label>备注说明（选填）</label>
-              <input id="m-acc-note" class="input" placeholder="如：Plus 订阅 / 备用号" value="${esc(modal.note)}" />
+              <label>Notes (optional)</label>
+              <input id="m-acc-note" class="input" placeholder="e.g. Pro account / backup" value="${esc(modal.note)}" />
             </div>
             <div class="field">
-              <label>分组标签（选填，多个标签用逗号分隔）</label>
-              <input id="m-acc-tags" class="input" placeholder="例如：主力, 调研, 免费备用" value="${esc(modal.tags)}" />
+              <label>Tags (optional, comma-separated)</label>
+              <input id="m-acc-tags" class="input" placeholder="e.g. primary, research, backup" value="${esc(modal.tags)}" />
             </div>
             <div class="field">
-              <label>${bi("独立代理 / 本地 VPN 节点（选填，支持 HTTP / SOCKS5 或粘贴 ip:port:user:pass）", "Per-Account Proxy / Local VPN (optional; supports HTTP / SOCKS5 or ip:port:user:pass)")}</label>
+              <label>Per-Account Proxy / Local VPN (optional; supports HTTP / SOCKS5 or ip:port:user:pass)</label>
               ${(() => {
                 const reused: string[] = [];
                 const seen = new Set<string>(LOCAL_PROXY_PRESETS.map((p) => p.url));
@@ -6466,10 +7073,10 @@ function renderModal(): string {
                 const selectedVal = inPresets ? curPx : "__custom__";
                 return `
                   <select id="m-acc-proxy-select" class="input" style="margin-bottom:6px">
-                    <option value="" ${selectedVal === "" ? "selected" : ""}>${bi("跟随系统代理 / VPN（默认）", "Follow System Proxy / VPN (Default)")}</option>
+                    <option value="" ${selectedVal === "" ? "selected" : ""}>Follow System Proxy / VPN (Default)</option>
                     ${
                       reused.length > 0
-                        ? `<optgroup label="${bi("复用已有账号代理", "Reuse Existing Account Proxy")}">
+                        ? `<optgroup label="Reuse Existing Account Proxy">
                              ${reused
                                .map(
                                  (p) =>
@@ -6479,24 +7086,24 @@ function renderModal(): string {
                            </optgroup>`
                         : ""
                     }
-                    <optgroup label="${bi("常用本地代理 / VPN 端口", "Common Local VPN / Proxy Ports")}">
+                    <optgroup label="Common Local VPN / Proxy Ports">
                       ${LOCAL_PROXY_PRESETS.map(
                         (p) =>
-                          `<option value="${esc(p.url)}" ${selectedVal === p.url ? "selected" : ""}>${esc(pickLocaleField(p.labelZh, p.labelEn))}</option>`
+                          `<option value="${esc(p.url)}" ${selectedVal === p.url ? "selected" : ""}>${esc(p.label)}</option>`
                       ).join("")}
                     </optgroup>
-                    <option value="__custom__" ${selectedVal === "__custom__" ? "selected" : ""}>${bi("自定义代理地址…", "Custom Proxy URL…")}</option>
+                    <option value="__custom__" ${selectedVal === "__custom__" ? "selected" : ""}>Custom Proxy URL…</option>
                   </select>
                 `;
               })()}
               <div class="field-row">
-                <input id="m-acc-proxy" class="input" placeholder="${bi("留空跟随系统，或填 socks5://user:pass@host:port / host:port:user:pass", "Leave blank for system, or paste socks5://user:pass@host:port / host:port:user:pass")}" value="${esc(modal.proxyUrl)}" />
-                <button class="btn sm" id="btn-test-proxy">${bi("测试连接", "Test")}</button>
+                <input id="m-acc-proxy" class="input" placeholder="Leave blank for system, or paste socks5://user:pass@host:port / host:port:user:pass" value="${esc(modal.proxyUrl)}" />
+                <button class="btn sm" id="btn-test-proxy">Test</button>
               </div>
               ${modal.proxyTestMsg ? `<div class="hint-text">${esc(modal.proxyTestMsg)}</div>` : ""}
             </div>
             <div class="field">
-              <label>${bi("锁定时区（选填，建议与代理/VPN 所在地区一致）", "Lock Time Zone (optional, match your VPN/proxy region)")}</label>
+              <label>Lock Time Zone (optional, match your VPN/proxy region)</label>
               ${(() => {
                 const curTz = (modal.timezone || "").trim();
                 const inTzPresets = COMMON_TIMEZONE_PRESETS.some((z) => z.value === curTz);
@@ -6505,23 +7112,23 @@ function renderModal(): string {
                   <select id="m-acc-tz-select" class="input" style="margin-bottom:${selectedTz === "__custom__" ? "6px" : "0"}">
                     ${COMMON_TIMEZONE_PRESETS.map(
                       (z) =>
-                        `<option value="${esc(z.value)}" ${selectedTz === z.value ? "selected" : ""}>${esc(pickLocaleField(z.labelZh, z.labelEn))}</option>`
+                        `<option value="${esc(z.value)}" ${selectedTz === z.value ? "selected" : ""}>${esc(z.label)}</option>`
                     ).join("")}
-                    <option value="__custom__" ${selectedTz === "__custom__" ? "selected" : ""}>${bi("自定义 IANA 时区…", "Custom IANA Time Zone…")}</option>
+                    <option value="__custom__" ${selectedTz === "__custom__" ? "selected" : ""}>Custom IANA Time Zone…</option>
                   </select>
-                  <input id="m-acc-tz" class="input" style="display:${selectedTz === "__custom__" ? "block" : "none"}" placeholder="${bi("输入 IANA 时区，如 America/Los_Angeles", "Enter IANA time zone, e.g. America/Los_Angeles")}" value="${esc(modal.timezone)}" />
+                  <input id="m-acc-tz" class="input" style="display:${selectedTz === "__custom__" ? "block" : "none"}" placeholder="Enter IANA time zone, e.g. America/Los_Angeles" value="${esc(modal.timezone)}" />
                 `;
               })()}
             </div>
             <div class="field">
-              <label>导入 Cookie（可选，支持 JSON 数组 / Netscape cookies.txt / HTTP Cookie 请求头）</label>
-              <textarea id="m-acc-cookie" class="textarea mono" rows="4" placeholder="粘贴 muse.ai（及可选 meta.com）Cookie，系统自动过滤其他域名…">${esc(modal.cookieText)}</textarea>
-              <div class="hint-text">提示：同时包含 .muse.ai 与 .meta.com Cookie 时，可自动识别真实邮箱。</div>
+              <label>Import Cookies (optional: JSON array / Netscape cookies.txt / HTTP Cookie header)</label>
+              <textarea id="m-acc-cookie" class="textarea mono" rows="4" placeholder="Paste muse.ai (and optional meta.com) cookies; other domains are filtered out…">${esc(modal.cookieText)}</textarea>
+              <div class="hint-text">Tip: Include both .muse.ai and .meta.com cookies to auto-detect account email.</div>
             </div>
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-cancel-modal">取消</button>
-            <button class="btn primary" id="btn-submit-account">${modal.editingId ? "保存修改" : "创建并打开"}</button>
+            <button class="btn" id="btn-cancel-modal">Cancel</button>
+            <button class="btn primary" id="btn-submit-account">${modal.editingId ? "Save Changes" : "Create & Open"}</button>
           </div>
         </div>
       </div>
@@ -6534,14 +7141,14 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box">
           <div class="modal-head">
-            <span>管理常用 Prompt 快捷指令</span>
+            <span>Manage Quick Prompts</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
             <div class="prompt-manage-list">
               ${
                 prompts.length === 0
-                  ? `<div class="hint-text">暂无常用指令，可在下方新增。</div>`
+                  ? `<div class="hint-text">No quick prompts yet. Add one below.</div>`
                   : prompts
                       .map(
                         (qp) => `
@@ -6550,8 +7157,8 @@ function renderModal(): string {
                               <strong style="font-size:12.5px">${esc(qp.label)}</strong>
                               <div class="hint-text" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(qp.content)}</div>
                             </div>
-                            <button class="icon-op" data-edit-prompt="${esc(qp.id)}" title="编辑">${ICO.edit}</button>
-                            <button class="icon-op danger" data-delete-prompt="${esc(qp.id)}" title="删除">${ICO.trash}</button>
+                            <button class="icon-op" data-edit-prompt="${esc(qp.id)}" title="Edit">${ICO.edit}</button>
+                            <button class="icon-op danger" data-delete-prompt="${esc(qp.id)}" title="Delete">${ICO.trash}</button>
                           </div>
                         `
                       )
@@ -6560,17 +7167,129 @@ function renderModal(): string {
             </div>
             <div class="divider-h"></div>
             <div class="field">
-              <label>${modal.editingId ? "编辑指令名称" : "新增指令名称"}</label>
-              <input id="m-qp-label" class="input" placeholder="例如：翻译成英文 / 生成周报" value="${esc(modal.label)}" />
+              <label>${modal.editingId ? "Edit Prompt Name" : "New Prompt Name"}</label>
+              <input id="m-qp-label" class="input" placeholder="e.g. Translate to English / Weekly Summary" value="${esc(modal.label)}" />
             </div>
             <div class="field">
-              <label>指令内容（点击胶囊填入 Muse 输入框，Shift+点击直接发送）</label>
-              <textarea id="m-qp-content" class="textarea" rows="3" placeholder="输入完整提示词…">${esc(modal.content)}</textarea>
+              <label>Prompt Content (click pill to insert, Shift+Click to send immediately)</label>
+              <textarea id="m-qp-content" class="textarea" rows="3" placeholder="Enter full prompt text…">${esc(modal.content)}</textarea>
             </div>
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-cancel-modal">关闭</button>
-            <button class="btn primary" id="btn-submit-prompt">${modal.editingId ? "保存修改" : "添加指令"}</button>
+            <button class="btn" id="btn-cancel-modal">Close</button>
+            <button class="btn primary" id="btn-submit-prompt">${modal.editingId ? "Save Changes" : "Add Prompt"}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "transfer") {
+    const sourceAlias = getActiveAccount()?.alias || "the current account";
+    const targets = listTransferTargets(snapshot.accounts, snapshot.activeAccountId);
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box" style="max-width:480px">
+          <div class="modal-head">
+            <span>${ICO.swap} Transfer Chat to Another Account</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="hint-text">
+              Choose the target account. Muse Manager will ask Muse in "${esc(sourceAlias)}" to
+              create one complete export file of only this chat, download it, switch to the target
+              account, and import the file into a new chat there so work continues from exactly
+              where this chat left off. This can take a while.
+            </div>
+            <div class="cmd-list">
+              ${
+                targets.length === 0
+                  ? `<div class="hint-text" style="padding:18px 8px;text-align:center">No other signed-in account is available. Sign in to another account first.</div>`
+                  : targets
+                      .map((a) => {
+                        const rem = getAccountRemainingPercent(a);
+                        const quota =
+                          rem !== null
+                            ? `Quota remaining ~${Math.round(rem)}%`
+                            : a.quotaText || "";
+                        const sub = [quota, a.authState === "unknown" ? "Sign-in status unknown" : ""]
+                          .filter(Boolean)
+                          .join(" · ");
+                        return `
+                        <button class="cmd-item" data-transfer-target="${esc(a.id)}" ${transferInFlight ? "disabled" : ""}>
+                          <span>${esc(a.alias)}</span>
+                          <span class="cmd-item-sub">${esc(sub)}</span>
+                        </button>
+                      `;
+                      })
+                      .join("")
+              }
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">Cancel</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "skill_picker") {
+    const picker = modal;
+    const visibleSkills = filterSkillsForAttach(snapshot.skills, picker.query);
+    const selectedIds = normalizeSkillAttachSelection(snapshot.skills, picker.selectedIds);
+    const selectedCount = selectedIds.length;
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="modal-box" style="max-width:520px">
+          <div class="modal-head">
+            <span>${ICO.sparkles} Attach Skills to Chat</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="hint-text">
+              Pick up to ${MAX_SKILL_ATTACH} skills from your library. Each selected skill is attached
+              to this chat as a SKILL.md file with a training prompt, so Muse learns it and keeps
+              applying it. Disabled skills are shown but cannot be selected; enable them in
+              Skills &amp; Plugins first.
+            </div>
+            <input id="skill-picker-search" class="input" placeholder="Search skills by name, description, category, or slug…" value="${esc(picker.query)}" />
+            <div class="cmd-list">
+              ${
+                visibleSkills.length === 0
+                  ? `<div class="hint-text" style="padding:18px 8px;text-align:center">${
+                      snapshot.skills.length === 0
+                        ? "No skills in your library yet. Import a SKILL.md file to get started."
+                        : "No skills match your search."
+                    }</div>`
+                  : visibleSkills
+                      .map((s) => {
+                        const selectable = isSkillAttachSelectable(s);
+                        const checked = selectedIds.includes(s.id);
+                        const sub = [`/${s.slug}`, s.description].filter(Boolean).join(" · ");
+                        return `
+                        <label class="cmd-item" style="justify-content:flex-start;${selectable ? "" : "opacity:0.55;cursor:not-allowed"}">
+                          <input type="checkbox" data-skill-attach-id="${esc(s.id)}" ${checked ? "checked" : ""} ${selectable ? "" : "disabled"} />
+                          <span style="flex:1;min-width:0">
+                            <span>${esc(s.name)}</span>
+                            ${s.category ? `<span class="badge muted">${esc(s.category)}</span>` : ""}
+                            ${selectable ? "" : `<span class="badge muted">Disabled</span>`}
+                            ${sub ? `<div class="cmd-item-sub">${esc(sub)}</div>` : ""}
+                          </span>
+                        </label>
+                      `;
+                      })
+                      .join("")
+              }
+            </div>
+          </div>
+          <div class="modal-foot" style="justify-content:space-between">
+            <button class="btn" id="btn-import-skill-picker" ${picker.importing ? "disabled" : ""}>${ICO.upload} ${picker.importing ? "Importing…" : "Import skill file"}</button>
+            <div style="display:flex;align-items:center;gap:10px">
+              <span class="hint-text">${selectedCount} selected (max ${MAX_SKILL_ATTACH})</span>
+              <button class="btn" id="btn-cancel-modal">Cancel</button>
+              <button class="btn primary" id="btn-attach-skills" ${selectedCount === 0 || picker.importing || skillAttachInFlight ? "disabled" : ""}>Attach to Chat</button>
+            </div>
           </div>
         </div>
       </div>
@@ -6585,40 +7304,40 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box" style="width:620px">
           <div class="modal-head">
-            <span>${modal.groupId ? bi("群聊共享 Space 白板与跨号接力", "Group Shared Space & Account Handoff") : bi("Shared Spaces 跨号接力与收藏", "Shared Spaces Cross-Account Handoff")}</span>
+            <span>${modal.groupId ? "Group Shared Space & Account Handoff" : "Shared Spaces Cross-Account Handoff"}</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
             <div class="space-safety-note">
-              ${ICO.shield} ${bi("直接通过 Shared Space 链接在目标账号独立容器内打开，无需通过官方 Muse Network 互加好友，避免多号社交图谱关联。", "Opens Shared Space links directly inside any account's isolated container—no Muse Network friend linking required.")}
+              ${ICO.shield} Opens Shared Space links directly inside any account's isolated container—no Muse Network friend linking required.
             </div>
             <div class="field">
-              <label>${bi("Muse Space / 页面链接（仅支持 https://muse.ai）", "Muse Space / Page URL (https://muse.ai only)")}</label>
+              <label>Muse Space / Page URL (https://muse.ai only)</label>
               <input id="m-space-url" class="input" placeholder="https://muse.ai/spaces/..." value="${esc(modal.urlDraft)}" />
             </div>
             <div class="field">
-              <label>${bi("空间备注名（可选）", "Space Label (optional)")}</label>
+              <label>Space Label (optional)</label>
               <div style="display:flex;gap:8px">
-                <input id="m-space-title" class="input" style="flex:1" placeholder="${bi("例如：产品发布看板 / 旅行行程 Space", "e.g. Launch Roadmap / Trip Space")}" value="${esc(modal.titleDraft)}" />
-                <button class="btn sm" id="btn-save-space-bookmark">${ICO.pin} ${bi("收藏空间", "Bookmark")}</button>
+                <input id="m-space-title" class="input" style="flex:1" placeholder="e.g. Launch Roadmap / Trip Space" value="${esc(modal.titleDraft)}" />
+                <button class="btn sm" id="btn-save-space-bookmark">${ICO.pin} Bookmark</button>
                 ${
                   modal.groupId
-                    ? `<button class="btn sm primary" id="btn-bind-group-space">${bi("钉到本群", "Pin to Group")}</button>`
+                    ? `<button class="btn sm primary" id="btn-bind-group-space">Pin to Group</button>`
                     : ""
                 }
                 ${
                   modal.groupId && boundForGroup
-                    ? `<button class="btn sm danger-btn" id="btn-unbind-group-space">${bi("解绑", "Unpin")}</button>`
+                    ? `<button class="btn sm danger-btn" id="btn-unbind-group-space">Unpin</button>`
                     : ""
                 }
               </div>
             </div>
             <div class="field">
-              <label>${bi("一键在以下账号的隔离容器内打开上方链接", "Open the URL above in any account container")}</label>
+              <label>Open the URL above in any account container</label>
               <div class="space-acc-chips">
                 ${
                   accounts.length === 0
-                    ? `<span class="hint-text">${bi("暂无账号", "No accounts yet")}</span>`
+                    ? `<span class="hint-text">No accounts yet</span>`
                     : accounts
                         .map((a) => {
                           const rem = a.quotaPercent != null ? ` · ${a.quotaPercent}%` : "";
@@ -6629,11 +7348,11 @@ function renderModal(): string {
               </div>
             </div>
             <div class="field">
-              <label>${bi(`已收藏的共享空间（${bookmarks.length}）`, `Saved Shared Spaces (${bookmarks.length})`)}</label>
+              <label>${`Saved Shared Spaces (${bookmarks.length})`}</label>
               <div class="space-bookmark-list">
                 ${
                   bookmarks.length === 0
-                    ? `<div class="hint-text">${bi("暂无收藏。打开任意 Muse Shared Space 后点顶栏「空间接力」即可一键收藏并跨号切换。", "No saved spaces yet. Open any Muse Shared Space and click Space Handoff to bookmark it.")}</div>`
+                    ? `<div class="hint-text">No saved spaces yet. Open any Muse Shared Space and click Space Handoff to bookmark it.</div>`
                     : bookmarks
                         .map(
                           (bm) => `
@@ -6641,7 +7360,7 @@ function renderModal(): string {
                               <div class="space-bookmark-head">
                                 <strong class="space-bookmark-title">${esc(bm.title)}</strong>
                                 <span class="space-bookmark-url">${esc(bm.url.replace(/^https?:\/\//, ""))}</span>
-                                <button type="button" class="icon-op" data-del-space-id="${esc(bm.id)}" title="${bi("移除收藏", "Remove")}">${ICO.close}</button>
+                                <button type="button" class="icon-op" data-del-space-id="${esc(bm.id)}" title="Remove">${ICO.close}</button>
                               </div>
                               <div class="space-acc-chips">
                                 ${accounts
@@ -6652,7 +7371,7 @@ function renderModal(): string {
                                   .join("")}
                                 ${
                                   modal!.kind === "shared_spaces" && modal!.groupId
-                                    ? `<button type="button" class="chip xs active" data-pick-group-space-url="${esc(bm.url)}" data-pick-group-space-title="${esc(bm.title)}">${ICO.pin} ${bi("钉到本群", "Pin")}</button>`
+                                    ? `<button type="button" class="chip xs active" data-pick-group-space-url="${esc(bm.url)}" data-pick-group-space-title="${esc(bm.title)}">${ICO.pin} Pin</button>`
                                     : ""
                                 }
                               </div>
@@ -6665,7 +7384,7 @@ function renderModal(): string {
             </div>
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-cancel-modal">${bi("关闭", "Close")}</button>
+            <button class="btn" id="btn-cancel-modal">Close</button>
           </div>
         </div>
       </div>
@@ -6694,38 +7413,38 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box" style="width:560px">
           <div class="modal-head">
-            <span>${modal.editingId ? bi("编辑群聊", "Edit Group") : bi("新建群聊", "Create Group")}</span>
+            <span>${modal.editingId ? "Edit Group" : "Create Group"}</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
             ${
               !modal.editingId
                 ? `<div class="field">
-                     <label>${bi("一键套用场景模板（自动配置指挥官模式、角色分工与共享原则）", "Scenario Templates (auto-sets Commander mode, roles & context)")}</label>
+                     <label>Scenario Templates (auto-sets Commander mode, roles & context)</label>
                      <div class="grp-tpl-pills">
                        ${GROUP_SCENARIO_TEMPLATES.map(
                          (tpl) =>
-                           `<button class="chip ${modal!.kind === "group" && modal!.templateId === tpl.id ? "active" : ""}" data-modal-tpl="${esc(tpl.id)}">${esc(pickLocaleField(tpl.nameZh, tpl.nameEn))}</button>`
+                           `<button class="chip ${modal!.kind === "group" && modal!.templateId === tpl.id ? "active" : ""}" data-modal-tpl="${esc(tpl.id)}">${esc(tpl.name)}</button>`
                        ).join("")}
                      </div>
                      ${
                        activeTpl
-                         ? `<div class="grp-tpl-preview">${esc(pickLocaleField(activeTpl.descZh, activeTpl.descEn))}</div>`
+                         ? `<div class="grp-tpl-preview">${esc(activeTpl.desc)}</div>`
                          : ""
                      }
                    </div>`
                 : ""
             }
             <div class="field">
-              <label>${bi("群聊名称", "Group Name")}</label>
-              <input id="m-grp-name" class="input" placeholder="${bi("例如：代码评审团 / Muse 讨论群", "e.g. Code Review Squad / Muse Room")}" value="${esc(modal.name)}" />
+              <label>Group Name</label>
+              <input id="m-grp-name" class="input" placeholder="e.g. Code Review Squad / Muse Room" value="${esc(modal.name)}" />
             </div>
             <div class="field">
-              <label>${bi("选择群成员（按勾选先后排序，#1 成员在指挥官模式下担任总指挥）", "Select Members (ordered by check sequence; #1 acts as Commander)")}</label>
+              <label>Select Members (ordered by check sequence; #1 acts as Commander)</label>
               <div class="member-check-list">
                 ${
                   allCandidates.length === 0
-                    ? `<div class="hint-text">${bi("暂无可选账号或外部 Agent，请先添加。", "No accounts or external agents available yet.")}</div>`
+                    ? `<div class="hint-text">No accounts or external agents available yet.</div>`
                     : allCandidates
                         .map((c) => {
                           const mid = memberId(c.key);
@@ -6740,10 +7459,10 @@ function renderModal(): string {
                                 <span class="badge muted">${c.tag}</span>
                                 ${
                                   orderIdx === 0
-                                    ? `<span class="badge member-order-badge">#1 ${bi("指挥官", "Commander")}</span>`
+                                    ? `<span class="badge member-order-badge">#1 Commander</span>`
                                     : checked
                                       ? `<span class="badge muted member-order-badge">#${orderIdx + 1}</span>
-                                         <button type="button" class="btn xs ghost member-promote-btn" data-promote-member="${esc(mid)}" title="${bi("设为第 1 位（总指挥官）", "Set as #1 Commander")}">${bi("设为指挥", "Make #1")}</button>`
+                                         <button type="button" class="btn xs ghost member-promote-btn" data-promote-member="${esc(mid)}" title="Set as #1 Commander">Make #1</button>`
                                       : ""
                                 }
                               </label>
@@ -6752,7 +7471,7 @@ function renderModal(): string {
                                   ? `<div class="member-quick-roles">
                                        ${QUICK_GROUP_ROLES.map((qr) => {
                                          const active = qr.prompt === "" ? curRole.trim() === "" : curRole.trim() === qr.prompt;
-                                         return `<button type="button" class="chip xs ${active ? "active" : ""}" data-quick-role="${esc(mid)}" data-role-val="${esc(qr.prompt)}">${esc(pickLocaleField(qr.labelZh, qr.labelEn))}</button>`;
+                                         return `<button type="button" class="chip xs ${active ? "active" : ""}" data-quick-role="${esc(mid)}" data-role-val="${esc(qr.prompt)}">${esc(qr.label)}</button>`;
                                        }).join("")}
                                      </div>`
                                   : ""
@@ -6766,8 +7485,8 @@ function renderModal(): string {
             </div>
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-cancel-modal">${bi("取消", "Cancel")}</button>
-            <button class="btn primary" id="btn-submit-group">${bi("保存群聊", "Save Group")}</button>
+            <button class="btn" id="btn-cancel-modal">Cancel</button>
+            <button class="btn primary" id="btn-submit-group">Save Group</button>
           </div>
         </div>
       </div>
@@ -6782,18 +7501,18 @@ function renderModal(): string {
       : 0;
     const allScopeLabel =
       totalEligible > MAX_SHARE_MESSAGES_ALL
-        ? bi(`最近 ${MAX_SHARE_MESSAGES_ALL} 条（共 ${totalEligible} 条）`, `Recent ${MAX_SHARE_MESSAGES_ALL} (of ${totalEligible})`)
-        : bi(`全部消息（${totalEligible}）`, `All Messages (${totalEligible})`);
+        ? `Recent ${MAX_SHARE_MESSAGES_ALL} (of ${totalEligible})`
+        : `All Messages (${totalEligible})`;
     const stats = modal.stats;
     const truncReasons: string[] = [];
     if (stats && stats.omittedEarlierCount > 0) {
       truncReasons.push(
-        bi(`已省略更早的 ${stats.omittedEarlierCount} 条`, `${stats.omittedEarlierCount} earlier omitted`)
+        `${stats.omittedEarlierCount} earlier omitted`
       );
     }
     if (stats && stats.omittedOverflowCount > 0) {
       truncReasons.push(
-        bi(`受 10,000px 高度上限限制省略后续 ${stats.omittedOverflowCount} 条`, `${stats.omittedOverflowCount} omitted by 10,000px height cap`)
+        `${stats.omittedOverflowCount} omitted by 10,000px height cap`
       );
     }
     const shareReady = !modal.rendering && Boolean(modal.previewDataUrl);
@@ -6801,22 +7520,22 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box" style="width:680px;max-height:88vh">
           <div class="modal-head">
-            <span>${ICO.share} ${bi("导出分享长图", "Export Shareable Long Image")}</span>
+            <span>${ICO.share} Export Shareable Long Image</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
             <div class="share-opts-bar">
               <div class="seg-group">
-                <button class="seg-btn ${modal.scope === "latest_round" ? "active" : ""}" data-share-scope="latest_round">${bi("仅最后一轮", "Latest Round")}</button>
+                <button class="seg-btn ${modal.scope === "latest_round" ? "active" : ""}" data-share-scope="latest_round">Latest Round</button>
                 <button class="seg-btn ${modal.scope === "all" ? "active" : ""}" data-share-scope="all">${allScopeLabel}</button>
               </div>
               <div class="seg-group">
-                <button class="seg-btn ${modal.theme === "light" ? "active" : ""}" data-share-theme="light">${bi("浅色卡片", "Light")}</button>
-                <button class="seg-btn ${modal.theme === "dark" ? "active" : ""}" data-share-theme="dark">${bi("深色卡片", "Dark")}</button>
+                <button class="seg-btn ${modal.theme === "light" ? "active" : ""}" data-share-theme="light">Light</button>
+                <button class="seg-btn ${modal.theme === "dark" ? "active" : ""}" data-share-theme="dark">Dark</button>
               </div>
               <label class="share-redact-toggle">
                 <input type="checkbox" id="share-redact-cb" ${modal.redactEmails ? "checked" : ""} />
-                <span>${bi("自动隐藏邮箱与密钥", "Redact emails & keys")}</span>
+                <span>Redact emails & keys</span>
               </label>
             </div>
             ${
@@ -6824,14 +7543,8 @@ function renderModal(): string {
                 ? `<div class="share-status-banner ${stats.truncated ? "warn" : ""}">
                      ${
                        stats.truncated
-                         ? bi(
-                             `实际导出 ${stats.renderedCount} / ${stats.totalEligibleCount} 条消息（${truncReasons.join("，")}），长图内已标注截断说明。`,
-                             `Exported ${stats.renderedCount} of ${stats.totalEligibleCount} messages (${truncReasons.join("; ")}). Truncation is noted on the image.`
-                           )
-                         : bi(
-                             `完整包含 ${stats.renderedCount} 条消息（${modal.redactEmails ? "已隐藏邮箱与密钥" : "未脱敏"}）`,
-                             `Includes all ${stats.renderedCount} messages (${modal.redactEmails ? "redaction on" : "redaction off"})`
-                           )
+                         ? `Exported ${stats.renderedCount} of ${stats.totalEligibleCount} messages (${truncReasons.join("; ")}). Truncation is noted on the image.`
+                         : `Includes all ${stats.renderedCount} messages (${modal.redactEmails ? "redaction on" : "redaction off"})`
                      }
                    </div>`
                 : ""
@@ -6839,7 +7552,7 @@ function renderModal(): string {
             <div class="share-preview-frame">
               ${
                 modal.rendering
-                  ? `<div class="hint-text" style="padding:40px 0;text-align:center">${bi("正在渲染高清长图…", "Rendering 2x Retina card…")}</div>`
+                  ? `<div class="hint-text" style="padding:40px 0;text-align:center">Rendering 2x Retina card…</div>`
                   : modal.error
                     ? `<div class="msg-err">${esc(modal.error)}</div>`
                     : modal.previewDataUrl
@@ -6849,9 +7562,9 @@ function renderModal(): string {
             </div>
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-cancel-modal">${bi("关闭", "Close")}</button>
-            <button class="btn" id="btn-share-copy-img" ${!shareReady ? "disabled" : ""}>${ICO.copy} ${bi("复制图片", "Copy Image")}</button>
-            <button class="btn primary" id="btn-share-save-img" ${!shareReady ? "disabled" : ""}>${ICO.download} ${bi("保存 PNG", "Save PNG")}</button>
+            <button class="btn" id="btn-cancel-modal">Close</button>
+            <button class="btn" id="btn-share-copy-img" ${!shareReady ? "disabled" : ""}>${ICO.copy} Copy Image</button>
+            <button class="btn primary" id="btn-share-save-img" ${!shareReady ? "disabled" : ""}>${ICO.download} Save PNG</button>
           </div>
         </div>
       </div>
@@ -6863,15 +7576,15 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box" style="width:min(820px, 92vw);max-height:90vh">
           <div class="modal-head">
-            <span>${ICO.image} ${esc(modal.name || bi("图片预览", "Image Preview"))}</span>
+            <span>${ICO.image} ${esc(modal.name || "Image Preview")}</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body" style="display:flex;justify-content:center;align-items:center;background:var(--panel-subtle)">
             <img src="${esc(modal.src)}" alt="${esc(modal.name)}" class="lightbox-img" />
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-cancel-modal">${bi("关闭", "Close")}</button>
-            <button class="btn primary" id="btn-lightbox-save">${ICO.download} ${bi("保存图片", "Save PNG")}</button>
+            <button class="btn" id="btn-cancel-modal">Close</button>
+            <button class="btn primary" id="btn-lightbox-save">${ICO.download} Save PNG</button>
           </div>
         </div>
       </div>
@@ -6881,7 +7594,7 @@ function renderModal(): string {
   if (modal.kind === "external_agents") {
     const existingHtml =
       snapshot.externalAgents.length === 0
-        ? `<div class="hint-text">尚未添加外部 API 或 CLI Agent。</div>`
+        ? `<div class="hint-text">No external API or CLI agents added yet.</div>`
         : snapshot.externalAgents
             .map(
               (e) => `
@@ -6889,7 +7602,7 @@ function renderModal(): string {
               <span class="badge">${e.kind === "openai_api" ? "API" : "CLI"}</span>
               <strong style="flex:1">${esc(e.name)}</strong>
               <span class="hint-text">${esc(e.kind === "openai_api" ? e.model : `${e.command} ${e.args.join(" ")}`)}</span>
-              <button class="icon-op danger" data-del-ext="${esc(e.id)}" title="删除">${ICO.trash}</button>
+              <button class="icon-op danger" data-del-ext="${esc(e.id)}" title="Delete">${ICO.trash}</button>
             </div>
           `
             )
@@ -6899,31 +7612,31 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box">
           <div class="modal-head">
-            <span>外部 API / 本地 CLI Agent 管理</span>
+            <span>External API / Local CLI Agents</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
             <div style="display:flex;flex-direction:column;gap:6px">${existingHtml}</div>
             <div class="divider-h"></div>
             <div class="field-row" style="flex-wrap:wrap">
-              <span style="font-size:12px;font-weight:600">快速填充：</span>
+              <span style="font-size:12px;font-weight:600">Quick Fill:</span>
               <button class="btn xs" data-ext-preset="openai">OpenAI</button>
               <button class="btn xs" data-ext-preset="deepseek">DeepSeek</button>
-              <button class="btn xs" data-ext-preset="ollama">Ollama 本地</button>
+              <button class="btn xs" data-ext-preset="ollama">Ollama Local</button>
               <button class="btn xs" data-ext-preset="claude">Claude CLI</button>
               <button class="btn xs" data-ext-preset="codex">Codex CLI</button>
             </div>
             <div class="field-row">
               <div class="field" style="flex:1">
-                <label>类型</label>
+                <label>Type</label>
                 <select id="m-ext-kind" class="select">
-                  <option value="openai_api" ${modal.agentKind === "openai_api" ? "selected" : ""}>OpenAI 兼容 API</option>
-                  <option value="local_cli" ${modal.agentKind === "local_cli" ? "selected" : ""}>本地 CLI 工具</option>
+                  <option value="openai_api" ${modal.agentKind === "openai_api" ? "selected" : ""}>OpenAI-Compatible API</option>
+                  <option value="local_cli" ${modal.agentKind === "local_cli" ? "selected" : ""}>Local CLI Tool</option>
                 </select>
               </div>
               <div class="field" style="flex:1">
-                <label>成员名称</label>
-                <input id="m-ext-name" class="input" value="${esc(modal.name)}" placeholder="如 DeepSeek / Claude-Code" />
+                <label>Member Name</label>
+                <input id="m-ext-name" class="input" value="${esc(modal.name)}" placeholder="e.g. DeepSeek / Claude Code" />
               </div>
             </div>
             ${
@@ -6947,24 +7660,24 @@ function renderModal(): string {
                 : `
               <div class="field-row">
                 <div class="field" style="flex:1">
-                  <label>CLI 命令</label>
+                  <label>CLI Command</label>
                   <input id="m-ext-cmd" class="input" value="${esc(modal.command)}" placeholder="claude / codex" />
                 </div>
                 <div class="field" style="flex:1">
-                  <label>参数（空格分隔，可用 {prompt}）</label>
-                  <input id="m-ext-args" class="input" value="${esc(modal.args)}" placeholder="-p 或 exec {prompt}" />
+                  <label>Arguments (space-separated; {prompt} supported)</label>
+                  <input id="m-ext-args" class="input" value="${esc(modal.args)}" placeholder="-p or exec {prompt}" />
                 </div>
               </div>
               <div class="field">
-                <label>工作目录（选填）</label>
+                <label>Working Directory (optional)</label>
                 <input id="m-ext-workdir" class="input" value="${esc(modal.workdir)}" placeholder="/path/to/project" />
               </div>
             `
             }
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-cancel-modal">关闭</button>
-            <button class="btn primary" id="btn-submit-ext">${ICO.plus} 添加成员</button>
+            <button class="btn" id="btn-cancel-modal">Close</button>
+            <button class="btn primary" id="btn-submit-ext">${ICO.plus} Add Member</button>
           </div>
         </div>
       </div>
@@ -6978,14 +7691,14 @@ function renderModal(): string {
       gkModal.tab === "context"
         ? `
           <div class="field">
-            <label>共享背景上下文（自动同步给所有群成员）</label>
-            <textarea id="m-gk-ctx" class="textarea" rows="8" placeholder="输入项目背景、目标约束或已沉淀的讨论结论…">${esc(gkModal.sharedContext)}</textarea>
+            <label>Shared Background Context (synced to all members)</label>
+            <textarea id="m-gk-ctx" class="textarea" rows="8" placeholder="Enter project context, constraints, or pinned conclusions…">${esc(gkModal.sharedContext)}</textarea>
           </div>
         `
         : gkModal.tab === "skills"
           ? `
             <div class="field-row" style="flex-wrap:wrap">
-              <span style="font-size:12px;font-weight:600">从全局 Skill 库一键引入：</span>
+              <span style="font-size:12px;font-weight:600">Attach from Global Skill Library:</span>
               ${snapshot.skills
                 .map((sk) => {
                   const added = gkModal.sharedSkills.some((s) => s.name === sk.name);
@@ -6996,7 +7709,7 @@ function renderModal(): string {
             <div style="display:flex;flex-direction:column;gap:8px">
               ${
                 gkModal.sharedSkills.length === 0
-                  ? `<div class="hint-text">当前群聊暂未挂载技能，点击上方按钮从 Skill 库引入。</div>`
+                  ? `<div class="hint-text">No skills attached to this group yet. Pick one above.</div>`
                   : gkModal.sharedSkills
                       .map(
                         (s, idx) => `
@@ -7006,7 +7719,7 @@ function renderModal(): string {
                             <input type="checkbox" class="switch" data-gk-toggle-skill="${idx}" ${s.enabled ? "checked" : ""} />
                             <strong>${esc(s.name)}</strong>
                           </label>
-                          <button class="icon-op danger" data-gk-del-skill="${idx}" title="移除">${ICO.trash}</button>
+                          <button class="icon-op danger" data-gk-del-skill="${idx}" title="Remove">${ICO.trash}</button>
                         </div>
                         <div class="hint-text">${esc(s.content.slice(0, 140))}</div>
                       </div>
@@ -7024,7 +7737,7 @@ function renderModal(): string {
                   return `
                     <div class="field">
                       <label>${esc(resolveMemberName(m))}</label>
-                      <input class="input" data-gk-role="${esc(mid)}" placeholder="例如：资深架构师 / 安全审计官 / 产品经理" value="${esc(gkModal.memberRoles[mid] || "")}" />
+                      <input class="input" data-gk-role="${esc(mid)}" placeholder="e.g. Principal Architect / Security Auditor / PM" value="${esc(gkModal.memberRoles[mid] || "")}" />
                     </div>
                   `;
                 })
@@ -7036,20 +7749,20 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box">
           <div class="modal-head">
-            <span>群聊知识库、技能与角色</span>
+            <span>Group Knowledge, Skills & Roles</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
             <div class="tabs-row">
-              <button class="btn sm ${gkModal.tab === "context" ? "primary" : ""}" data-gk-tab="context">共享上下文</button>
-              <button class="btn sm ${gkModal.tab === "skills" ? "primary" : ""}" data-gk-tab="skills">群聊技能 (${gkModal.sharedSkills.filter((s) => s.enabled).length})</button>
-              <button class="btn sm ${gkModal.tab === "roles" ? "primary" : ""}" data-gk-tab="roles">成员角色</button>
+              <button class="btn sm ${gkModal.tab === "context" ? "primary" : ""}" data-gk-tab="context">Shared Context</button>
+              <button class="btn sm ${gkModal.tab === "skills" ? "primary" : ""}" data-gk-tab="skills">Group Skills (${gkModal.sharedSkills.filter((s) => s.enabled).length})</button>
+              <button class="btn sm ${gkModal.tab === "roles" ? "primary" : ""}" data-gk-tab="roles">Member Roles</button>
             </div>
             ${tabContent}
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-cancel-modal">取消</button>
-            <button class="btn primary" id="btn-submit-gk">保存配置</button>
+            <button class="btn" id="btn-cancel-modal">Cancel</button>
+            <button class="btn primary" id="btn-submit-gk">Save Config</button>
           </div>
         </div>
       </div>
@@ -7061,46 +7774,46 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box">
           <div class="modal-head">
-            <span>${modal.editingId ? "编辑 Skill" : "新建自定义 Skill"}</span>
+            <span>${modal.editingId ? "Edit Skill" : "New Custom Skill"}</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
             <div class="field-row">
               <div class="field" style="flex:1">
-                <label>技能名称</label>
-                <input id="m-sk-name" class="input" placeholder="如：代码安全审查" value="${esc(modal.name)}" />
+                <label>Skill Name</label>
+                <input id="m-sk-name" class="input" placeholder="e.g. Code Security Review" value="${esc(modal.name)}" />
               </div>
               <div class="field" style="flex:1">
-                <label>Slash 触发词 (/slug)</label>
-                <input id="m-sk-slug" class="input" placeholder="如：sec-review" value="${esc(modal.slug)}" />
+                <label>Slash Trigger (/slug)</label>
+                <input id="m-sk-slug" class="input" placeholder="e.g. sec-review" value="${esc(modal.slug)}" />
               </div>
             </div>
             <div class="field-row">
               <div class="field" style="flex:1">
-                <label>分类</label>
-                <input id="m-sk-cat" class="input" placeholder="工程 / 调研 / 写作" value="${esc(modal.category)}" />
+                <label>Category</label>
+                <input id="m-sk-cat" class="input" placeholder="Engineering / Research / Writing" value="${esc(modal.category)}" />
               </div>
               <div class="field" style="flex:1">
-                <label>生效范围</label>
+                <label>Scope</label>
                 <select id="m-sk-scope" class="select">
-                  <option value="global" ${modal.scope === "global" ? "selected" : ""}>全局（Muse 对话 + 群聊）</option>
-                  <option value="muse_chat" ${modal.scope === "muse_chat" ? "selected" : ""}>仅 Muse 对话</option>
-                  <option value="group_chat" ${modal.scope === "group_chat" ? "selected" : ""}>仅群聊</option>
+                  <option value="global" ${modal.scope === "global" ? "selected" : ""}>Global (Muse + Group Chat)</option>
+                  <option value="muse_chat" ${modal.scope === "muse_chat" ? "selected" : ""}>Muse Chat Only</option>
+                  <option value="group_chat" ${modal.scope === "group_chat" ? "selected" : ""}>Group Chat Only</option>
                 </select>
               </div>
             </div>
             <div class="field">
-              <label>简短描述</label>
-              <input id="m-sk-desc" class="input" value="${esc(modal.description)}" placeholder="一句话说明这个技能做什么" />
+              <label>Short Description</label>
+              <input id="m-sk-desc" class="input" value="${esc(modal.description)}" placeholder="One-line summary of what this skill does" />
             </div>
             <div class="field">
-              <label>技能指令正文（支持 {{input}} 占位符）</label>
-              <textarea id="m-sk-content" class="textarea" rows="6" placeholder="输入详细的提示词或工作流指令…">${esc(modal.content)}</textarea>
+              <label>Skill instruction body ({{input}} placeholder supported)</label>
+              <textarea id="m-sk-content" class="textarea" rows="6" placeholder="Enter detailed prompt or workflow instructions…">${esc(modal.content)}</textarea>
             </div>
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-cancel-modal">取消</button>
-            <button class="btn primary" id="btn-submit-skill">保存 Skill</button>
+            <button class="btn" id="btn-cancel-modal">Cancel</button>
+            <button class="btn primary" id="btn-submit-skill">Save Skill</button>
           </div>
         </div>
       </div>
@@ -7112,19 +7825,19 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box">
           <div class="modal-head">
-            <span>安装自定义 Muse 插件（JSON 清单）</span>
+            <span>Install Custom Muse Plugin (JSON Manifest)</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
             <div class="field-row">
-              <span class="hint-text" style="flex:1">支持声明 <code>customCss</code>、<code>slashCommands</code>、<code>webhooks</code> 与 <code>bundledSkills</code>。</span>
-              <button class="btn xs" id="btn-fill-sample-plugin">填入示例插件</button>
+              <span class="hint-text" style="flex:1">Supports declaring <code>customCss</code>, <code>slashCommands</code>, <code>webhooks</code>, and <code>bundledSkills</code>.</span>
+              <button class="btn xs" id="btn-fill-sample-plugin">Fill Example Plugin</button>
             </div>
-            <textarea id="m-pl-json" class="textarea mono" rows="13" placeholder="粘贴插件清单 JSON…">${esc(modal.rawJson)}</textarea>
+            <textarea id="m-pl-json" class="textarea mono" rows="13" placeholder="Paste plugin manifest JSON…">${esc(modal.rawJson)}</textarea>
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-cancel-modal">取消</button>
-            <button class="btn primary" id="btn-submit-plugin">验证并安装</button>
+            <button class="btn" id="btn-cancel-modal">Cancel</button>
+            <button class="btn primary" id="btn-submit-plugin">Validate & Install</button>
           </div>
         </div>
       </div>
@@ -7138,7 +7851,7 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box">
           <div class="modal-head">
-            <span>配置插件：${esc(pl?.name || pcModal.pluginId)}</span>
+            <span>Configure Plugin: ${esc(pl?.name || pcModal.pluginId)}</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
@@ -7148,8 +7861,8 @@ function renderModal(): string {
               <div class="field">
                 <label class="field-row" style="justify-content:space-between;cursor:pointer">
                   <span>
-                    <strong>${bi("优先点击「总是允许 / 始终允许」", "Prefer 'Always Allow'")}</strong>
-                    <span class="hint-text" style="display:block;font-weight:400">${bi("如弹窗同时出现「允许一次」与「总是允许此站点」，优先点「总是允许」避免反复弹窗", "Click 'Always allow this site' instead of 'Allow once' when available")}</span>
+                    <strong>Prefer 'Always Allow'</strong>
+                    <span class="hint-text" style="display:block;font-weight:400">Click 'Always allow this site' instead of 'Allow once' when available</span>
                   </span>
                   <input type="checkbox" class="switch" id="m-pc-prefer-always" ${pcModal.preferAlwaysAllow ? "checked" : ""} />
                 </label>
@@ -7157,39 +7870,39 @@ function renderModal(): string {
               <div class="field">
                 <label class="field-row" style="justify-content:space-between;cursor:pointer">
                   <span>
-                    <strong>${bi("自动允许全部工具与联网权限", "Auto-allow all tool & connection permissions")}</strong>
-                    <span class="hint-text" style="display:block;font-weight:400">${bi("跳过常规关键词过滤（适合直接连接、工具执行等全自动场景；仍保留账号登出/支付/改密底线）", "Skip generic keyword filter for tool/connection prompts (keeps logout/payment/password guard)")}</span>
+                    <strong>Auto-allow all tool & connection permissions</strong>
+                    <span class="hint-text" style="display:block;font-weight:400">Skip generic keyword filter for tool/connection prompts (keeps logout/payment/password guard)</span>
                   </span>
                   <input type="checkbox" class="switch" id="m-pc-allow-all" ${pcModal.allowAllPermissions ? "checked" : ""} />
                 </label>
               </div>
               <div class="field">
-                <label>点击冷却时间（毫秒）</label>
+                <label>Click Cooldown (ms)</label>
                 <input id="m-pc-cooldown" class="input" type="number" value="${pcModal.cooldownMs}" />
               </div>
               <div class="field">
-                <label>额外拦截高危关键词（逗号分隔，命中则绝不自动点击）</label>
-                <input id="m-pc-danger" class="input" value="${esc(pcModal.extraDanger)}" placeholder="例如：drop table, 生产环境, 格式化" />
+                <label>Extra Dangerous Keywords (comma-separated, never auto-clicked)</label>
+                <input id="m-pc-danger" class="input" value="${esc(pcModal.extraDanger)}" placeholder="e.g. drop table, production, format" />
               </div>
             `
                 : pcModal.pluginId === "builtin-quota-keepalive"
                   ? `
               <div class="field">
-                <label>后台巡检间隔（分钟，0 为仅手动）</label>
+                <label>Background Check Interval (minutes, 0 = manual)</label>
                 <input id="m-pc-interval" class="input" type="number" min="0" max="120" value="${pcModal.intervalMins}" />
               </div>
             `
                   : `
               <div class="field">
-                <label>注入到 Muse 页面的自定义 CSS</label>
+                <label>Custom CSS Injected into Muse Pages</label>
                 <textarea id="m-pc-css" class="textarea mono" rows="8">${esc(pcModal.customCss)}</textarea>
               </div>
             `
             }
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-cancel-modal">取消</button>
-            <button class="btn primary" id="btn-submit-plugin-cfg">保存配置</button>
+            <button class="btn" id="btn-cancel-modal">Cancel</button>
+            <button class="btn primary" id="btn-submit-plugin-cfg">Save Config</button>
           </div>
         </div>
       </div>
@@ -7202,9 +7915,9 @@ function renderModal(): string {
     const coldAccounts = snapshot.accounts.filter((a) => !warmSet.has(a.id) && a.id !== snapshot?.activeAccountId);
     const rows = modal.items
       .map((it) => {
-        const paused = /暂停|paused|disabled|inactive/i.test(it.status || "");
+        const paused = /paused|disabled|inactive/i.test(it.status || "");
         const statusCls = paused ? "pill" : "pill ok";
-        const nextRunHtml = it.nextRun ? ` · ${bi("下次", "Next")} ${esc(it.nextRun)}` : "";
+        const nextRunHtml = it.nextRun ? ` · Next ${esc(it.nextRun)}` : "";
         return `
           <div class="panel-card" style="padding:10px 12px;margin-bottom:8px">
             <div class="panel-card-head" style="margin-bottom:0;gap:10px">
@@ -7215,10 +7928,10 @@ function renderModal(): string {
                 </div>
                 <div class="panel-card-desc" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                   <span>${esc(it.schedule)}${nextRunHtml}</span>
-                  <span class="${statusCls}" style="font-size:10.5px;padding:1px 6px">${esc(it.status || bi("已启用", "Active"))}</span>
+                  <span class="${statusCls}" style="font-size:10.5px;padding:1px 6px">${esc(it.status || "Active")}</span>
                 </div>
               </div>
-              <button class="btn xs" data-task-open-acc="${esc(it.accountId)}">${t("tasksOpenAccount", languagePref)}</button>
+              <button class="btn xs" data-task-open-acc="${esc(it.accountId)}">${t("tasksOpenAccount")}</button>
             </div>
           </div>
         `;
@@ -7228,7 +7941,7 @@ function renderModal(): string {
       coldAccounts.length > 0
         ? `
           <div class="hint-text" style="margin-top:10px;padding:8px 10px;border-radius:8px;background:var(--seg-track);font-size:11.5px">
-            <div style="margin-bottom:6px">${bi(`还有 ${coldAccounts.length} 个账号尚未打开，打开后即可纳入扫描：`, `${coldAccounts.length} account(s) not opened yet — open to include in scans:`)}</div>
+            <div style="margin-bottom:6px">${`${coldAccounts.length} account(s) not opened yet — open to include in scans:`}</div>
             <div class="row" style="gap:6px;flex-wrap:wrap">
               ${coldAccounts
                 .map((a) => `<button class="btn xs" data-task-open-acc="${esc(a.id)}">${esc(a.alias)}</button>`)
@@ -7241,27 +7954,27 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box" style="max-width:600px">
           <div class="modal-head">
-            <span>${ICO.calendar} ${t("tasksTitle", languagePref)}</span>
+            <span>${ICO.calendar} ${t("tasksTitle")}</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body" style="max-height:440px;overflow-y:auto">
             <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;font-size:12px;color:var(--text-muted)">
-              <span>${bi(`已扫描 ${warmAccounts.length} / ${snapshot.accounts.length} 个账号`, `Scanned ${warmAccounts.length} / ${snapshot.accounts.length} accounts`)}</span>
-              <span>${bi(`检测到 ${modal.items.length} 条定时任务`, `${modal.items.length} task(s) detected`)}</span>
+              <span>${`Scanned ${warmAccounts.length} / ${snapshot.accounts.length} accounts`}</span>
+              <span>${`${modal.items.length} task(s) detected`}</span>
             </div>
             ${
               modal.loading
-                ? `<div class="hint-text" style="padding:20px 0;text-align:center">${bi("正在扫描已打开账号的定时任务（网络缓存 / 页面状态 / 面板）…", "Scanning open accounts for scheduled tasks…")}</div>`
+                ? `<div class="hint-text" style="padding:20px 0;text-align:center">Scanning open accounts for scheduled tasks…</div>`
                 : rows ||
                   `<div class="hint-text" style="padding:18px 8px;text-align:center;line-height:1.6">
-                    ${bi("暂未在已打开账号中检测到定时/预定任务。<br>如果该账号里建有定时任务，请在 Muse 侧栏点开一次「即将执行 / Scheduled Tasks」面板后再点「重新扫描」，之后会自动实时缓存同步。", "No scheduled tasks detected yet.<br>If this account has scheduled tasks, open Muse's Upcoming / Scheduled Tasks panel once and click Rescan — tasks will sync and cache automatically thereafter.")}
+                    No scheduled tasks detected yet.<br>If this account has scheduled tasks, open Muse's Upcoming / Scheduled Tasks panel once and click Rescan — tasks will sync and cache automatically thereafter.
                   </div>`
             }
             ${coldBarHtml}
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-tasks-rescan" ${modal.loading ? "disabled" : ""}>${ICO.refresh} ${t("tasksRefresh", languagePref)}</button>
-            <button class="btn primary" id="btn-cancel-modal">${bi("关闭", "Close")}</button>
+            <button class="btn" id="btn-tasks-rescan" ${modal.loading ? "disabled" : ""}>${ICO.refresh} ${t("tasksRefresh")}</button>
+            <button class="btn primary" id="btn-cancel-modal">Close</button>
           </div>
         </div>
       </div>
@@ -7274,17 +7987,18 @@ function renderModal(): string {
       (a) => !q || a.alias.toLowerCase().includes(q) || (a.email || "").toLowerCase().includes(q)
     );
     const actions: Array<{ id: string; label: string; hint: string }> = [
-      { id: "mini", label: t("cmdMiniToggle", languagePref), hint: `${modKeyLabel()}M` },
-      { id: "tasks", label: t("cmdTasksOpen", languagePref), hint: "" },
-      { id: "best", label: t("cmdBestQuota", languagePref), hint: "" },
-      { id: "handoff", label: t("cmdHandoff", languagePref), hint: "" },
-      { id: "relay", label: t("cmdRelay", languagePref), hint: "" },
-      { id: "zoom_in", label: t("cmdZoomIn", languagePref), hint: `${modKeyLabel()}+` },
-      { id: "zoom_out", label: t("cmdZoomOut", languagePref), hint: `${modKeyLabel()}-` },
-      { id: "zoom_reset", label: t("cmdZoomReset", languagePref), hint: `${modKeyLabel()}0` },
-      { id: "theme", label: t("cmdTheme", languagePref), hint: "" },
-      { id: "lang", label: t("cmdLang", languagePref), hint: "" },
-      ...(privacyPin ? [{ id: "lock", label: t("cmdLock", languagePref), hint: "" }] : []),
+      { id: "mini", label: t("cmdMiniToggle"), hint: `${modKeyLabel()}M` },
+      { id: "tasks", label: t("cmdTasksOpen"), hint: "" },
+      { id: "best", label: t("cmdBestQuota"), hint: "" },
+      { id: "handoff", label: t("cmdHandoff"), hint: "" },
+      { id: "transfer", label: t("cmdTransfer"), hint: "" },
+      { id: "skills", label: t("cmdAttachSkills"), hint: "" },
+      { id: "relay", label: t("cmdRelay"), hint: "" },
+      { id: "zoom_in", label: t("cmdZoomIn"), hint: `${modKeyLabel()}+` },
+      { id: "zoom_out", label: t("cmdZoomOut"), hint: `${modKeyLabel()}-` },
+      { id: "zoom_reset", label: t("cmdZoomReset"), hint: `${modKeyLabel()}0` },
+      { id: "theme", label: t("cmdTheme"), hint: "" },
+      ...(privacyPin ? [{ id: "lock", label: t("cmdLock"), hint: "" }] : []),
     ].filter((a) => !q || a.label.toLowerCase().includes(q) || a.id.includes(q));
     const promptHits = (snapshot.quickPrompts || []).filter(
       (p) => !q || p.label.toLowerCase().includes(q) || p.content.toLowerCase().includes(q)
@@ -7294,19 +8008,19 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box" style="max-width:520px">
           <div class="modal-head">
-            <span>${ICO.search} ${t("cmdTitle", languagePref)}</span>
+            <span>${ICO.search} ${t("cmdTitle")}</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
-            <input id="cmd-palette-input" class="input" placeholder="${t("cmdPlaceholder", languagePref)}" value="${esc(modal.query)}" autofocus />
+            <input id="cmd-palette-input" class="input" placeholder="${t("cmdPlaceholder")}" value="${esc(modal.query)}" autofocus />
             <div class="cmd-list">
               ${
                 !hasAny
-                  ? `<div class="hint-text" style="padding:18px 8px;text-align:center">${t("cmdEmpty", languagePref)}</div>`
+                  ? `<div class="hint-text" style="padding:18px 8px;text-align:center">${t("cmdEmpty")}</div>`
                   : `
                 ${
                   accHits.length > 0
-                    ? `<div class="cmd-section-label">${t("cmdSectionAccounts", languagePref)}</div>` +
+                    ? `<div class="cmd-section-label">${t("cmdSectionAccounts")}</div>` +
                       accHits
                         .map(
                           (a, i) => `
@@ -7321,7 +8035,7 @@ function renderModal(): string {
                 }
                 ${
                   actions.length > 0
-                    ? `<div class="cmd-section-label">${t("cmdSectionActions", languagePref)}</div>` +
+                    ? `<div class="cmd-section-label">${t("cmdSectionActions")}</div>` +
                       actions
                         .map(
                           (act) => `
@@ -7336,7 +8050,7 @@ function renderModal(): string {
                 }
                 ${
                   promptHits.length > 0
-                    ? `<div class="cmd-section-label">${t("cmdSectionPrompts", languagePref)}</div>` +
+                    ? `<div class="cmd-section-label">${t("cmdSectionPrompts")}</div>` +
                       promptHits
                         .map(
                           (p) => `
@@ -7363,23 +8077,23 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="modal-box" style="max-width:380px">
           <div class="modal-head">
-            <span>${ICO.lock} ${t("settingsPinTitle", languagePref)}</span>
+            <span>${ICO.lock} ${t("settingsPinTitle")}</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
             <div class="field">
-              <label>${bi("输入 4–8 位数字 PIN 码", "Enter 4–8 digit PIN")}</label>
+              <label>Enter 4–8 digit PIN</label>
               <input id="m-pin-1" class="input" type="password" inputmode="numeric" maxlength="8" value="${esc(modal.pin1)}" placeholder="••••" />
             </div>
             <div class="field">
-              <label>${bi("再次确认 PIN 码", "Confirm PIN")}</label>
+              <label>Confirm PIN</label>
               <input id="m-pin-2" class="input" type="password" inputmode="numeric" maxlength="8" value="${esc(modal.pin2)}" placeholder="••••" />
             </div>
             ${modal.error ? `<div class="notice-bar error" style="margin:0">${esc(modal.error)}</div>` : ""}
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-cancel-modal">${bi("取消", "Cancel")}</button>
-            <button class="btn primary" id="btn-submit-pin">${bi("保存 PIN", "Save PIN")}</button>
+            <button class="btn" id="btn-cancel-modal">Cancel</button>
+            <button class="btn primary" id="btn-submit-pin">Save PIN</button>
           </div>
         </div>
       </div>
@@ -7394,7 +8108,7 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="${modalBoxCls}" style="max-width:600px;width:92vw">
           <div class="modal-head">
-            <span>${ICO.shield} ${bi("本机电脑桥接 · 操作审批", "Local Computer Bridge · Approval Required")}</span>
+            <span>${ICO.shield} Local Computer Bridge · Approval Required</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
@@ -7403,14 +8117,14 @@ function renderModal(): string {
               <span class="badge muted">${esc(lm.accountAlias)}</span>
               <span class="hint-text">${
                 isDangerTool
-                  ? bi("涉及本机写入或命令执行，请仔细核对下方参数后再批准", "Modifies local files or runs a shell command — inspect carefully")
-                  : bi("请求读取已授权白名单目录内的本地信息", "Requests read access within whitelisted folders")
+                  ? "Modifies local files or runs a shell command — inspect carefully"
+                  : "Requests read access within whitelisted folders"
               }</span>
             </div>
             <pre class="mono" style="margin:0;padding:10px 12px;border-radius:8px;background:var(--panel-subtle);border:1px solid var(--border);max-height:260px;overflow:auto;font-size:12px;white-space:pre-wrap;word-break:break-all">${esc(argsPretty)}</pre>
             <div class="field-row" style="gap:8px;justify-content:flex-end">
-              <button class="btn sm" id="btn-lb-deny" type="button" ${lm.executing ? "disabled" : ""}>${bi("拒绝并告知 Muse", "Deny")}</button>
-              <button class="btn sm ${isDangerTool ? "danger" : "primary"}" id="btn-lb-approve" type="button" ${lm.executing ? "disabled" : ""}>${lm.executing ? bi("执行并回传中…", "Running…") : bi("批准执行并回传结果", "Approve & Send Result")}</button>
+              <button class="btn sm" id="btn-lb-deny" type="button" ${lm.executing ? "disabled" : ""}>Deny</button>
+              <button class="btn sm ${isDangerTool ? "danger" : "primary"}" id="btn-lb-approve" type="button" ${lm.executing ? "disabled" : ""}>${lm.executing ? "Running…" : "Approve & Send Result"}</button>
             </div>
           </div>
         </div>
@@ -7422,7 +8136,7 @@ function renderModal(): string {
     const qsModal = modal;
     const signedIn = snapshot.accounts.filter((a) => a.authState !== "logged_out");
     const accOpts = [
-      `<option value="auto" ${qsModal.accountId === "auto" ? "selected" : ""}>⚡ ${bi("自动选择剩余额度最充裕的账号", "Auto-pick highest remaining quota")}</option>`,
+      `<option value="auto" ${qsModal.accountId === "auto" ? "selected" : ""}>⚡ Auto-pick highest remaining quota</option>`,
       ...signedIn.map((a) => {
         const rem = getAccountRemainingPercent(a);
         return `<option value="${esc(a.id)}" ${qsModal.accountId === a.id ? "selected" : ""}>${esc(a.alias)}${rem !== null ? ` (${rem}%)` : ""}</option>`;
@@ -7432,31 +8146,31 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="${modalBoxCls}" style="max-width:560px;width:92vw">
           <div class="modal-head">
-            <span>${ICO.send} ${bi("桌面快发与截屏直投", "Quick Send & Screen Capture")}</span>
+            <span>${ICO.send} Quick Send & Screen Capture</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
             <div class="field">
-              <label style="margin-bottom:5px">${bi("投递目标账号", "Target Account")}</label>
+              <label style="margin-bottom:5px">Target Account</label>
               <select id="qs-account-select" class="select">${accOpts}</select>
             </div>
             <div class="field">
-              <label style="margin-bottom:5px">${bi("快速提问 / 指令内容（支持 Ctrl/⌘+V 直接粘贴截图）", "Prompt (supports Ctrl/⌘+V clipboard image paste)")}</label>
-              <textarea id="qs-prompt-input" class="textarea" rows="4" placeholder="${esc(bi("输入问题或指令，按 ⌘/Ctrl+Enter 立即发往 Muse…", "Type prompt, press ⌘/Ctrl+Enter to send…"))}">${esc(modal.prompt)}</textarea>
+              <label style="margin-bottom:5px">Prompt (supports Ctrl/⌘+V clipboard image paste)</label>
+              <textarea id="qs-prompt-input" class="textarea" rows="4" placeholder="${esc("Type prompt, press ⌘/Ctrl+Enter to send…")}">${esc(modal.prompt)}</textarea>
             </div>
             ${
               modal.capturedImageDataUrl
                 ? `<div style="display:flex;align-items:center;gap:10px;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--panel-subtle)">
                     <img src="${esc(modal.capturedImageDataUrl)}" alt="" style="width:76px;height:52px;object-fit:cover;border-radius:6px;border:1px solid var(--border)" />
-                    <div class="hint-text" style="flex:1">${bi("已捕获截屏，发送时将同步写入剪贴板并切到目标账号方便直接粘贴。", "Screenshot ready — will copy to clipboard & open target account on send.")}</div>
-                    <button class="btn xs ghost" id="btn-qs-clear-img" type="button">${bi("移除", "Remove")}</button>
+                    <div class="hint-text" style="flex:1">Screenshot ready — will copy to clipboard & open target account on send.</div>
+                    <button class="btn xs ghost" id="btn-qs-clear-img" type="button">Remove</button>
                   </div>`
                 : ""
             }
             <div class="field-row" style="gap:8px;align-items:center">
-              <button class="btn sm" id="btn-qs-capture" type="button" ${modal.capturing ? "disabled" : ""}>${modal.capturing ? bi("框选截屏中…", "Capturing…") : bi("系统框选截屏", "Capture Region")}</button>
+              <button class="btn sm" id="btn-qs-capture" type="button" ${modal.capturing ? "disabled" : ""}>${modal.capturing ? "Capturing…" : "Capture Region"}</button>
               <span class="spacer"></span>
-              <button class="btn sm primary" id="btn-qs-send" type="button" ${modal.sending ? "disabled" : ""}>${modal.sending ? bi("投递中…", "Sending…") : bi("立即投递到 Muse →", "Send to Muse →")}</button>
+              <button class="btn sm primary" id="btn-qs-send" type="button" ${modal.sending ? "disabled" : ""}>${modal.sending ? "Sending…" : "Send to Muse →"}</button>
             </div>
           </div>
         </div>
@@ -7486,7 +8200,7 @@ function renderModal(): string {
             <input type="checkbox" data-pipe-acc="${esc(a.id)}" ${selected ? "checked" : ""} />
             <span>${esc(a.alias)}</span>
             ${rem !== null ? `<small>${rem}%</small>` : ""}
-            ${inCd ? `<small class="warn">${bi("冷却", "CD")}</small>` : ""}
+            ${inCd ? `<small class="warn">CD</small>` : ""}
           </label>
         `;
       })
@@ -7501,18 +8215,18 @@ function renderModal(): string {
     const galleryHtml =
       galleryItems.length === 0
         ? `<div class="hint-text" style="padding:26px 16px;text-align:center">
-            ${bi("暂无已抓取的成品视频或图片。任务完成后会自动采集到此处，也可以点击上方「刷新成品」立即扫描各账号容器。", "No captured videos or images yet. Outputs appear here automatically when tasks finish, or click Refresh Outputs to scan accounts.")}
+            No captured videos or images yet. Outputs appear here automatically when tasks finish, or click Refresh Outputs to scan accounts.
           </div>`
         : `<div class="pipe-gallery-grid">${galleryItems
             .map((item) => {
               const thumbSrc = item.kind === "video" ? (item.poster || "") : item.url;
               return `
                 <div class="pipe-gallery-card">
-                  <button class="pipe-gallery-thumb" type="button" data-pipe-preview-key="${esc(item.key)}" title="${esc(bi("点击放大预览", "Click to preview"))}">
+                  <button class="pipe-gallery-thumb" type="button" data-pipe-preview-key="${esc(item.key)}" title="${esc("Click to preview")}">
                     ${
                       thumbSrc
                         ? `<img src="${esc(thumbSrc)}" alt="" loading="lazy" />`
-                        : `<div class="pipe-gallery-empty-vid">▶ ${bi("视频成品", "Video Output")}</div>`
+                        : `<div class="pipe-gallery-empty-vid">▶ Video Output</div>`
                     }
                     <span class="pipe-gallery-badge ${item.kind === "video" ? "is-video" : ""}">${item.kind === "video" ? "VIDEO" : "IMG"}</span>
                   </button>
@@ -7523,8 +8237,8 @@ function renderModal(): string {
                     </div>
                     <div class="pipe-gallery-prompt" title="${esc(item.prompt)}">${esc(item.prompt.slice(0, 56))}${item.prompt.length > 56 ? "…" : ""}</div>
                     <div class="pipe-gallery-ops">
-                      <button class="btn xs primary" type="button" data-pipe-dl-key="${esc(item.key)}">${bi("下载", "Save")}</button>
-                      ${item.accountId ? `<button class="btn xs" type="button" data-pipe-open-account="${esc(item.accountId)}">${bi("去账号", "Open")}</button>` : ""}
+                      <button class="btn xs primary" type="button" data-pipe-dl-key="${esc(item.key)}">Save</button>
+                      ${item.accountId ? `<button class="btn xs" type="button" data-pipe-open-account="${esc(item.accountId)}">Open</button>` : ""}
                     </div>
                   </div>
                 </div>
@@ -7545,13 +8259,13 @@ function renderModal(): string {
                   ? `<video src="${esc(lightboxItem.url)}" ${lightboxItem.poster ? `poster="${esc(lightboxItem.poster)}"` : ""} controls playsinline></video>`
                   : lightboxItem.poster || lightboxItem.url
                   ? `<img src="${esc(lightboxItem.poster || lightboxItem.url)}" alt="" />`
-                  : `<div class="hint-text" style="padding:36px">${bi("受保护视频流，请点击下方按钮前往对应账号观看与下载", "Protected video stream — click Open Account below to view or download")}</div>`
+                  : `<div class="hint-text" style="padding:36px">Protected video stream — click Open Account below to view or download</div>`
               }
             </div>
             <div class="pipe-lightbox-foot">
               <div class="hint-text" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(lightboxItem.prompt)}">${esc(lightboxItem.prompt)}</div>
-              <button class="btn sm primary" type="button" data-pipe-dl-key="${esc(lightboxItem.key)}">${bi("下载素材", "Download")}</button>
-              ${lightboxItem.accountId ? `<button class="btn sm" type="button" data-pipe-open-account="${esc(lightboxItem.accountId)}">${bi("前往该账号 →", "Open Account →")}</button>` : ""}
+              <button class="btn sm primary" type="button" data-pipe-dl-key="${esc(lightboxItem.key)}">Download</button>
+              ${lightboxItem.accountId ? `<button class="btn sm" type="button" data-pipe-open-account="${esc(lightboxItem.accountId)}">Open Account →</button>` : ""}
             </div>
           </div>
         </div>`
@@ -7561,21 +8275,21 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="${modalBoxCls}" style="max-width:820px;width:93vw;position:relative">
           <div class="modal-head">
-            <span>${ICO.pipeline} ${bi("多号生产线 · 批量视频/内容队列派发", "Batch Production Pipeline · Multi-Account Queue")}</span>
+            <span>${ICO.pipeline} Batch Production Pipeline · Multi-Account Queue</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body" style="max-height:78vh;overflow-y:auto;display:flex;flex-direction:column;gap:12px">
             <div class="hint-text">
-              ${bi("100% 走真实原生隔离容器 + 单号独立代理与时区，自动错峰轮询派发给有额度的空闲账号；撞视频限额时触发自适应阶梯熔断（1h → 6h → 24h）并自动换号接力，不影响普通对话。", "Dispatches via real OS-isolated containers + per-account proxies/timezones with staggered timing; hits adaptive stepped circuit-breaker (1h → 6h → 24h) on video limits and reroutes without affecting chat.")}
+              Dispatches via real OS-isolated containers + per-account proxies/timezones with staggered timing; hits adaptive stepped circuit-breaker (1h → 6h → 24h) on video limits and reroutes without affecting chat.
             </div>
             <div class="field">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
-                <label style="margin:0">${bi("批量 Prompt / 视频分镜脚本", "Batch Prompts / Video Scripts")} <span class="hint-text" id="pipe-parsed-count">(${bi(`已解析 ${previewPrompts.length} 条`, `${previewPrompts.length} parsed`)})</span></label>
+                <label style="margin:0">Batch Prompts / Video Scripts <span class="hint-text" id="pipe-parsed-count">(${`${previewPrompts.length} parsed`})</span></label>
                 <div style="display:flex;gap:6px;align-items:center">
                   <select id="pipe-split-mode" class="select" style="height:28px;font-size:12px">
-                    <option value="lines" ${pipelineState.splitMode === "lines" ? "selected" : ""}>${bi("按行拆分（每行 1 条）", "One per line")}</option>
-                    <option value="paragraphs" ${pipelineState.splitMode === "paragraphs" ? "selected" : ""}>${bi("按空行分段（支持多行脚本）", "Split by blank line")}</option>
-                    <option value="repeat" ${pipelineState.splitMode === "repeat" ? "selected" : ""}>${bi("单条批量抽卡 ×N 份", "Repeat single prompt ×N")}</option>
+                    <option value="lines" ${pipelineState.splitMode === "lines" ? "selected" : ""}>One per line</option>
+                    <option value="paragraphs" ${pipelineState.splitMode === "paragraphs" ? "selected" : ""}>Split by blank line</option>
+                    <option value="repeat" ${pipelineState.splitMode === "repeat" ? "selected" : ""}>Repeat single prompt ×N</option>
                   </select>
                   ${
                     pipelineState.splitMode === "repeat"
@@ -7584,76 +8298,76 @@ function renderModal(): string {
                   }
                 </div>
               </div>
-              <textarea id="pipe-prompts-input" class="textarea" rows="4" placeholder="${esc(bi("每行一条 Prompt，例如：\n生成一个 30 秒赛博朋克雨夜霓虹街景视频\n生成一个 30 秒海边日落航拍视频", "One prompt per line..."))}">${esc(pipelineState.rawPrompts)}</textarea>
+              <textarea id="pipe-prompts-input" class="textarea" rows="4" placeholder="${esc("One prompt per line...")}">${esc(pipelineState.rawPrompts)}</textarea>
             </div>
 
             <div class="field">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
-                <label style="margin:0">${bi(`参与生产的账号池（已登录 ${eligibleAccs.length} 个）`, `Account Pool (${eligibleAccs.length} signed-in)`)}</label>
+                <label style="margin:0">${`Account Pool (${eligibleAccs.length} signed-in)`}</label>
                 <div style="display:flex;gap:6px">
-                  <button class="btn xs ghost" id="btn-pipe-acc-all">${bi("全选", "All")}</button>
-                  <button class="btn xs ghost" id="btn-pipe-acc-none">${bi("清空", "None")}</button>
+                  <button class="btn xs ghost" id="btn-pipe-acc-all">All</button>
+                  <button class="btn xs ghost" id="btn-pipe-acc-none">None</button>
                 </div>
               </div>
-              <div class="pipe-acc-grid">${accChipsHtml || `<span class="hint-text">${bi("暂无已登录账号", "No signed-in accounts")}</span>`}</div>
+              <div class="pipe-acc-grid">${accChipsHtml || `<span class="hint-text">No signed-in accounts</span>`}</div>
             </div>
 
             <div class="field-row" style="gap:10px;flex-wrap:wrap;align-items:center">
               <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin:0;white-space:nowrap">
-                <span style="white-space:nowrap">${bi("派发策略", "Strategy")}</span>
+                <span style="white-space:nowrap">Strategy</span>
                 <select id="pipe-strategy" class="select" style="height:28px;font-size:12px">
-                  <option value="best_quota" ${pipelineState.strategy === "best_quota" ? "selected" : ""}>${bi("最优额度优先", "Best Quota First")}</option>
-                  <option value="round_robin" ${pipelineState.strategy === "round_robin" ? "selected" : ""}>${bi("轮询均摊", "Round Robin")}</option>
+                  <option value="best_quota" ${pipelineState.strategy === "best_quota" ? "selected" : ""}>Best Quota First</option>
+                  <option value="round_robin" ${pipelineState.strategy === "round_robin" ? "selected" : ""}>Round Robin</option>
                 </select>
               </label>
               <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin:0;white-space:nowrap">
-                <span style="white-space:nowrap">${bi("最大并发", "Concurrency")}</span>
+                <span style="white-space:nowrap">Concurrency</span>
                 <select id="pipe-concurrency" class="select" style="height:28px;font-size:12px">
-                  ${[1, 2, 3, 4].map((n) => `<option value="${n}" ${pipelineState.maxConcurrency === n ? "selected" : ""}>${n} ${bi("个号同时跑", "parallel")}</option>`).join("")}
+                  ${[1, 2, 3, 4].map((n) => `<option value="${n}" ${pipelineState.maxConcurrency === n ? "selected" : ""}>${n} parallel</option>`).join("")}
                 </select>
               </label>
               <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin:0;white-space:nowrap">
-                <span style="white-space:nowrap">${bi("错峰间隔", "Stagger")}</span>
+                <span style="white-space:nowrap">Stagger</span>
                 <select id="pipe-stagger" class="select" style="height:28px;font-size:12px">
-                  <option value="balanced" ${pipelineState.staggerPreset === "balanced" ? "selected" : ""}>${bi("3-8s 均衡（推荐）", "3-8s Balanced")}</option>
-                  <option value="safe" ${pipelineState.staggerPreset === "safe" ? "selected" : ""}>${bi("6-15s 稳妥防风控", "6-15s Safe")}</option>
-                  <option value="fast" ${pipelineState.staggerPreset === "fast" ? "selected" : ""}>${bi("1-3s 快速", "1-3s Fast")}</option>
+                  <option value="balanced" ${pipelineState.staggerPreset === "balanced" ? "selected" : ""}>3-8s Balanced</option>
+                  <option value="safe" ${pipelineState.staggerPreset === "safe" ? "selected" : ""}>6-15s Safe</option>
+                  <option value="fast" ${pipelineState.staggerPreset === "fast" ? "selected" : ""}>1-3s Fast</option>
                 </select>
               </label>
               <label style="display:flex;align-items:center;gap:5px;font-size:12px;margin:0;cursor:pointer;white-space:nowrap">
                 <input type="checkbox" id="pipe-skip-cd" ${pipelineState.skipVideoCooldown ? "checked" : ""} />
-                <span>${bi("跳过视频冷却号", "Skip video-CD")}</span>
+                <span>Skip video-CD</span>
               </label>
               <label style="display:flex;align-items:center;gap:5px;font-size:12px;margin:0;cursor:pointer;white-space:nowrap">
                 <input type="checkbox" id="pipe-auto-requeue" ${pipelineState.autoRequeueOnLimit ? "checked" : ""} />
-                <span>${bi("撞限额自动换号", "Auto-requeue on limit")}</span>
+                <span>Auto-requeue on limit</span>
               </label>
             </div>
 
             <div class="field-row" style="gap:8px;flex-wrap:wrap;align-items:center">
-              <button class="btn primary sm" id="btn-pipe-start">${ICO.zap} ${bi("加入队列并生产", "Enqueue & Start")}</button>
+              <button class="btn primary sm" id="btn-pipe-start">${ICO.zap} Enqueue & Start</button>
               ${
                 pipelineState.running
-                  ? `<button class="btn sm" id="btn-pipe-pause">${pipelineState.paused ? bi("继续派发", "Resume") : bi("暂停派发", "Pause")}</button>
-                     <button class="btn sm danger" id="btn-pipe-stop">${bi("停止队列", "Stop")}</button>`
+                  ? `<button class="btn sm" id="btn-pipe-pause">${pipelineState.paused ? "Resume" : "Pause"}</button>
+                     <button class="btn sm danger" id="btn-pipe-stop">Stop</button>`
                   : ""
               }
-              ${retryableTasks > 0 ? `<button class="btn sm" id="btn-pipe-retry-failed">${bi(`重试失败/取消 (${retryableTasks})`, `Retry (${retryableTasks})`)}</button>` : ""}
-              ${clearableTasks > 0 ? `<button class="btn sm ghost" id="btn-pipe-clear-done">${bi("清空已结束", "Clear Finished")}</button>` : ""}
+              ${retryableTasks > 0 ? `<button class="btn sm" id="btn-pipe-retry-failed">${`Retry (${retryableTasks})`}</button>` : ""}
+              ${clearableTasks > 0 ? `<button class="btn sm ghost" id="btn-pipe-clear-done">Clear Finished</button>` : ""}
               <span class="spacer"></span>
-              <span class="hint-text mono" id="pipe-summary-text">${bi(`完成 ${doneTasks}/${totalTasks} · 进行中 ${runningTasks}`, `${doneTasks}/${totalTasks} done · ${runningTasks} active`)}</span>
+              <span class="hint-text mono" id="pipe-summary-text">${`${doneTasks}/${totalTasks} done · ${runningTasks} active`}</span>
             </div>
 
             <div class="pipe-tabs-bar">
               <div class="pipe-tabs">
-                <button class="pipe-tab ${pipelineState.activeTab === "tasks" ? "active" : ""}" id="btn-pipe-tab-tasks" type="button">${bi(`任务队列 (${totalTasks})`, `Tasks (${totalTasks})`)}</button>
-                <button class="pipe-tab ${pipelineState.activeTab === "gallery" ? "active" : ""}" id="btn-pipe-tab-gallery" type="button">${bi(`成品画廊 (${galleryItems.length})`, `Media Gallery (${galleryItems.length})`)}</button>
+                <button class="pipe-tab ${pipelineState.activeTab === "tasks" ? "active" : ""}" id="btn-pipe-tab-tasks" type="button">${`Tasks (${totalTasks})`}</button>
+                <button class="pipe-tab ${pipelineState.activeTab === "gallery" ? "active" : ""}" id="btn-pipe-tab-gallery" type="button">${`Media Gallery (${galleryItems.length})`}</button>
               </div>
               <div style="display:flex;gap:6px;align-items:center">
-                <button class="btn xs" id="btn-pipe-refresh-gallery" type="button" ${pipelineState.capturingGallery ? "disabled" : ""}>${pipelineState.capturingGallery ? bi("抓取中…", "Scanning…") : bi("刷新成品", "Refresh Outputs")}</button>
+                <button class="btn xs" id="btn-pipe-refresh-gallery" type="button" ${pipelineState.capturingGallery ? "disabled" : ""}>${pipelineState.capturingGallery ? "Scanning…" : "Refresh Outputs"}</button>
                 ${
                   galleryItems.length > 0
-                    ? `<button class="btn xs primary" id="btn-pipe-download-all" type="button">${bi(`批量下载 (${galleryItems.length})`, `Download All (${galleryItems.length})`)}</button>`
+                    ? `<button class="btn xs primary" id="btn-pipe-download-all" type="button">${`Download All (${galleryItems.length})`}</button>`
                     : ""
                 }
               </div>
@@ -7682,28 +8396,28 @@ function renderModal(): string {
     return `
       <div class="wn-spotlight-layer" id="wn-spotlight-layer">
         <div class="wn-spotlight-ring" id="wn-spotlight-ring"></div>
-        <div class="wn-popover" id="wn-popover" role="dialog" aria-label="${esc(pickLocaleField(item.titleZh, item.titleEn))}">
+        <div class="wn-popover" id="wn-popover" role="dialog" aria-label="${esc(item.title)}">
           <div class="wn-popover-head">
-            <span class="badge ok">${esc(pickLocaleField(item.badgeZh, item.badgeEn))}</span>
+            <span class="badge ok">${esc(item.badge)}</span>
             <span class="wn-step-label">${idx + 1} / ${total}</span>
             <span class="spacer"></span>
-            <button class="icon-op" id="btn-whats-new-skip" title="${bi("跳过指引", "Skip tour")}">${ICO.close}</button>
+            <button class="icon-op" id="btn-whats-new-skip" title="Skip tour">${ICO.close}</button>
           </div>
-          <div class="wn-popover-title">${esc(pickLocaleField(item.titleZh, item.titleEn))}</div>
-          <div class="wn-popover-desc">${esc(pickLocaleField(item.descZh, item.descEn))}</div>
+          <div class="wn-popover-title">${esc(item.title)}</div>
+          <div class="wn-popover-desc">${esc(item.desc)}</div>
           <div class="wn-popover-foot">
             <div class="wn-step-dots">${dotsHtml}</div>
             <div class="wn-popover-btns">
               ${
                 item.action
-                  ? `<button class="btn xs" data-whats-new-action="${esc(item.action)}">${esc(pickLocaleField(item.actionLabelZh || "打开看看", item.actionLabelEn || "Try it"))}</button>`
+                  ? `<button class="btn xs" data-whats-new-action="${esc(item.action)}">${esc((item.actionLabel || "Try it"))}</button>`
                   : ""
               }
-              ${idx > 0 ? `<button class="btn xs" id="btn-whats-new-prev">${bi("上一步", "Back")}</button>` : ""}
+              ${idx > 0 ? `<button class="btn xs" id="btn-whats-new-prev">Back</button>` : ""}
               ${
                 idx < total - 1
-                  ? `<button class="btn xs primary" id="btn-whats-new-next">${bi("下一步 →", "Next →")}</button>`
-                  : `<button class="btn xs primary" id="btn-whats-new-done">${bi("完成", "Done")}</button>`
+                  ? `<button class="btn xs primary" id="btn-whats-new-next">Next →</button>`
+                  : `<button class="btn xs primary" id="btn-whats-new-done">Done</button>`
               }
             </div>
           </div>
@@ -7717,7 +8431,7 @@ function renderModal(): string {
     const presetButtons = MUSE_CODE_PRESETS.map(
       (p) => `
         <button class="btn xs ${m.preset === p.preset ? "primary" : ""}" data-mc-m-preset="${esc(p.preset)}">
-          ${esc(bi(p.labelZh, p.labelEn))}
+          ${esc(p.label)}
         </button>
       `
     ).join("");
@@ -7732,22 +8446,22 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="${modalBoxCls}" style="max-width:580px">
           <div class="modal-head">
-            <span>${modal.editingId ? bi("编辑 Muse Code 供应商", "Edit Muse Code Provider") : bi("新增 Muse Code 供应商", "Add Muse Code Provider")}</span>
+            <span>${modal.editingId ? "Edit Muse Code Provider" : "Add Muse Code Provider"}</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
             <div class="field">
-              <label>${bi("预设模板", "Preset Template")}</label>
+              <label>Preset Template</label>
               <div class="row" style="gap:6px;flex-wrap:wrap">${presetButtons}</div>
               ${(() => {
                 const curPreset = MUSE_CODE_PRESETS.find((x) => x.preset === m.preset);
                 return curPreset
-                  ? `<div class="hint-text" style="margin-top:6px;line-height:1.45">${esc(bi(curPreset.hintZh, curPreset.hintEn))}</div>`
+                  ? `<div class="hint-text" style="margin-top:6px;line-height:1.45">${esc(curPreset.hint)}</div>`
                   : "";
               })()}
             </div>
             <div class="field">
-              <label>${bi("供应商名称", "Provider Name")}</label>
+              <label>Provider Name</label>
               <input id="m-mc-name" class="input" value="${esc(modal.name)}" placeholder="OpenRouter / Gemini / Magpie" />
             </div>
             <div class="field">
@@ -7755,17 +8469,17 @@ function renderModal(): string {
               <input id="m-mc-url" class="input" value="${esc(modal.baseUrl)}" placeholder="https://openrouter.ai/api/v1" />
             </div>
             <div class="field">
-              <label>${bi("鉴权模式", "Auth Mode")}</label>
+              <label>Auth Mode</label>
               <select id="m-mc-auth" class="input">
-                <option value="bearer" ${modal.authMode === "bearer" ? "selected" : ""}>${bi("Bearer API Key（云端 API / 中转站）", "Bearer API Key (Cloud API / Relay)")}</option>
-                <option value="none" ${modal.authMode === "none" ? "selected" : ""}>${bi("无鉴权 none（本地 Magpie / Ollama / 本地网关）", "No Auth - none (Local Magpie / Ollama)")}</option>
+                <option value="bearer" ${modal.authMode === "bearer" ? "selected" : ""}>Bearer API Key (Cloud API / Relay)</option>
+                <option value="none" ${modal.authMode === "none" ? "selected" : ""}>No Auth - none (Local Magpie / Ollama)</option>
               </select>
             </div>
             ${
               modal.authMode === "bearer"
                 ? `
               <div class="field">
-                <label>API Key <span class="hint-text" style="font-weight:400">(${bi("留空则写入 auth: bearer，读取终端环境变量 META_API_KEY", "Leave empty to write auth: bearer and use META_API_KEY env")})</span></label>
+                <label>API Key <span class="hint-text" style="font-weight:400">(Leave empty to write auth: bearer and use META_API_KEY env)</span></label>
                 <input id="m-mc-key" class="input" type="password" value="${esc(modal.apiKey)}" placeholder="sk-..." />
               </div>
             `
@@ -7773,9 +8487,9 @@ function renderModal(): string {
             }
             <div class="field">
               <div class="row" style="justify-content:space-between;align-items:center">
-                <label style="margin:0">${bi("默认模型（可选）", "Default Model (Optional)")}</label>
+                <label style="margin:0">Default Model (Optional)</label>
                 <button class="btn xs" id="btn-mc-modal-test" ${modal.testing ? "disabled" : ""}>
-                  ${ICO.zap} ${modal.testing ? bi("测速中…", "Testing…") : bi("测速并拉取模型列表", "Test & Fetch Models")}
+                  ${ICO.zap} ${modal.testing ? "Testing…" : "Test & Fetch Models"}
                 </button>
               </div>
               <input id="m-mc-model" class="input" value="${esc(modal.model)}" placeholder="google/gemini-2.5-pro / gpt-4.1 / deepseek-chat" />
@@ -7792,8 +8506,8 @@ function renderModal(): string {
             </div>
           </div>
           <div class="modal-foot">
-            <button class="btn" id="btn-cancel-modal">${bi("取消", "Cancel")}</button>
-            <button class="btn primary" id="btn-submit-mc-provider">${bi("保存供应商", "Save Provider")}</button>
+            <button class="btn" id="btn-cancel-modal">Cancel</button>
+            <button class="btn primary" id="btn-submit-mc-provider">Save Provider</button>
           </div>
         </div>
       </div>
@@ -7809,11 +8523,11 @@ function renderLockScreen(): string {
     <div class="lock-overlay">
       <div class="lock-card">
         <div class="lock-icon">${ICO.lock}</div>
-        <h2 style="font-size:17px;font-weight:750;margin:0">${t("lockHeading", languagePref)}</h2>
-        <p class="hint-text" style="margin:0">${t("lockSub", languagePref)}</p>
-        <input id="lock-pin-input" class="input" type="password" inputmode="numeric" maxlength="8" placeholder="${t("lockPlaceholder", languagePref)}" style="text-align:center;letter-spacing:0.25em;font-size:16px" autofocus />
+        <h2 style="font-size:17px;font-weight:750;margin:0">${t("lockHeading")}</h2>
+        <p class="hint-text" style="margin:0">${t("lockSub")}</p>
+        <input id="lock-pin-input" class="input" type="password" inputmode="numeric" maxlength="8" placeholder="${t("lockPlaceholder")}" style="text-align:center;letter-spacing:0.25em;font-size:16px" autofocus />
         ${lockError ? `<div class="notice-bar error" style="width:100%;margin:0">${esc(lockError)}</div>` : ""}
-        <button class="btn primary" id="btn-unlock-pin" style="width:100%;justify-content:center">${t("lockUnlock", languagePref)}</button>
+        <button class="btn primary" id="btn-unlock-pin" style="width:100%;justify-content:center">${t("lockUnlock")}</button>
       </div>
     </div>
   `;
@@ -7904,7 +8618,7 @@ function render(): void {
         void api.setModalOpen(Boolean(modal));
         render();
       } else {
-        lockError = t("lockWrong", languagePref);
+        lockError = t("lockWrong");
         if (inp) inp.value = "";
         render();
       }
@@ -7925,6 +8639,7 @@ function render(): void {
   if (miniMode) stageHtml = `<main class="stage"></main>`;
   else if (snapshot.activeSection === "accounts") stageHtml = renderAccountsStage();
   else if (snapshot.activeSection === "groups") stageHtml = renderGroupStage();
+  else if (snapshot.activeSection === "network") stageHtml = renderNetworkStage();
   else if (snapshot.activeSection === "skills_plugins") stageHtml = renderSkillsPluginsStage();
   else if (snapshot.activeSection === "muse_code") stageHtml = renderMuseCodeStage();
   else if (snapshot.activeSection === "usage") stageHtml = renderUsageStage();
@@ -7950,14 +8665,13 @@ function render(): void {
     </div>
     ${renderModal()}
   `;
-  const resolvedLang = resolveLang(languagePref);
-  document.documentElement.lang = resolvedLang;
-  if (nextHtml === lastRenderedShellHtml && resolvedLang === lastRenderedShellLang) {
+  document.documentElement.lang = "en";
+  if (nextHtml === lastRenderedShellHtml) {
     return;
   }
 
   // Fast-path: surgical #chat-feed-only update during group chat streaming so #group-input
-  // NEVER loses focus or cancels Chinese IME composition.
+  // NEVER loses focus or cancels IME composition.
   const FEED_START_MARK = "<!--MUSE_CHAT_FEED_START-->";
   const FEED_END_MARK = "<!--MUSE_CHAT_FEED_END-->";
   const feedStartIdx = nextHtml.indexOf(FEED_START_MARK);
@@ -7980,9 +8694,6 @@ function render(): void {
         existingFeed.scrollHeight - existingFeed.scrollTop - existingFeed.clientHeight < 96;
       const prevFeedTop = existingFeed.scrollTop;
       existingFeed.innerHTML = nextFeedHtml;
-      if (resolvedLang !== "zh-CN") {
-        applyLocaleDomPass(existingFeed, resolvedLang);
-      }
       bindGroupFeedEvents();
       if (wasNearBottom) existingFeed.scrollTop = existingFeed.scrollHeight;
       else existingFeed.scrollTop = prevFeedTop;
@@ -7994,7 +8705,6 @@ function render(): void {
   if (
     hasFeedMarkers &&
     nextShellNoFeed === lastRenderedGroupShellNoFeed &&
-    resolvedLang === lastRenderedShellLang &&
     patchExistingFeedOnly()
   ) {
     lastRenderedShellHtml = nextHtml;
@@ -8027,14 +8737,11 @@ function render(): void {
     !prevFeedEl || prevFeedEl.scrollHeight - prevFeedEl.scrollTop - prevFeedEl.clientHeight < 96;
 
   lastRenderedShellHtml = nextHtml;
-  lastRenderedShellLang = resolvedLang;
   lastRenderedGroupFeedHtml = hasFeedMarkers ? nextFeedHtml : "";
   lastRenderedGroupShellNoFeed = hasFeedMarkers ? nextShellNoFeed : "";
   root.innerHTML = nextHtml;
   modalNeedsAnim = false;
-  if (resolvedLang !== "zh-CN") {
-    applyLocaleDomPass(root, resolvedLang);
-  }
+  toastNeedsAnim = false;
 
   bindEvents();
   requestAnimationFrame(reportStageLayout);
@@ -8106,7 +8813,7 @@ function openCreateGroupModal(template?: GroupScenarioTemplate): Promise<void> {
   return openModal({
     kind: "group",
     editingId: null,
-    name: template ? pickLocaleField(template.nameZh, template.nameEn) : "",
+    name: template ? template.name : "",
     members: defaultMembers,
     templateId: template?.id || null,
     workflowMode: template?.workflowMode || "commander",
@@ -8184,7 +8891,7 @@ function openNewSkillModal(): Promise<void> {
     name: "",
     slug: "",
     description: "",
-    category: "自定义",
+    category: "Custom",
     scope: "global",
     content: "",
   });
@@ -8210,7 +8917,7 @@ function bindGroupFeedEvents(): void {
           sharedSkills: g.sharedSkills,
           memberRoles: applyGroupTemplateToMembers(tpl, g.members),
         });
-        showToast(bi(`已套用「${tpl.nameZh}」场景模板`, `Applied "${tpl.nameEn}" template`));
+        showToast(`Applied "${tpl.name}" template`);
       });
     };
   });
@@ -8261,7 +8968,7 @@ function bindGroupFeedEvents(): void {
       const showingSrc = srcBox.style.display !== "none";
       srcBox.style.display = showingSrc ? "none" : "block";
       svgBox.style.display = showingSrc ? "block" : "none";
-      btn.textContent = showingSrc ? bi("源码", "Source") : bi("图表", "Diagram");
+      btn.textContent = showingSrc ? "Source" : "Diagram";
     };
   });
 
@@ -8272,8 +8979,8 @@ function bindGroupFeedEvents(): void {
       if (!decoded) return;
       void navigator.clipboard
         ?.writeText(decoded)
-        .then(() => showToast(bi("已复制代码到剪贴板", "Code copied to clipboard")))
-        .catch(() => showToast(bi("复制失败", "Copy failed"), true));
+        .then(() => showToast("Code copied to clipboard"))
+        .catch(() => showToast("Copy failed", true));
     };
   });
 
@@ -8318,7 +9025,7 @@ function bindGroupFeedEvents(): void {
       const msg = g?.messages.find((m) => m.id === el.dataset.adoptMsg);
       if (!g || !msg || !msg.content) return;
       if (adoptedGroupMsgIds.has(msg.id)) {
-        showToast(bi("该回复已采纳为基准上下文", "Already adopted as baseline context"));
+        showToast("Already adopted as baseline context");
         return;
       }
       if (pendingGroupMsgActions.has(`adopt:${msg.id}`)) return;
@@ -8327,12 +9034,12 @@ function bindGroupFeedEvents(): void {
         try {
           await api.appendGroupSharedContext(
             g.id,
-            `[已采纳基准 · ${msg.senderName}] ${msg.content.slice(0, 1200)}`
+            `[Adopted baseline · ${msg.senderName}] ${msg.content.slice(0, 1200)}`
           );
           adoptedGroupMsgIds.add(msg.id);
           lastRenderedShellHtml = "";
           render();
-          showToast(bi(`已采纳「${msg.senderName}」的回复为下一轮基准`, `Adopted "${msg.senderName}" as next-round baseline`));
+          showToast(`Adopted "${msg.senderName}" as next-round baseline`);
         } finally {
           pendingGroupMsgActions.delete(`adopt:${msg.id}`);
         }
@@ -8347,7 +9054,7 @@ function bindGroupFeedEvents(): void {
       if (!g || !msg || !msg.content) return;
       const prompts = extractPromptsFromGroupReply(msg.content);
       if (prompts.length === 0) {
-        showToast(bi("未从该回复中提取到有效 Prompt", "No prompts extracted from this reply"), true);
+        showToast("No prompts extracted from this reply", true);
         return;
       }
       const hasMultiline = prompts.some((p) => p.includes("\n"));
@@ -8357,10 +9064,7 @@ function bindGroupFeedEvents(): void {
         : prompts.join("\n");
       void openModal({ kind: "pipeline" });
       showToast(
-        bi(
-          `已提取 ${prompts.length} 条 Prompt 送入生产线`,
-          `Loaded ${prompts.length} prompt(s) into Batch Pipeline`
-        )
+        `Loaded ${prompts.length} prompt(s) into Batch Pipeline`
       );
     };
   });
@@ -8385,7 +9089,7 @@ function bindGroupFeedEvents(): void {
       void runAction(async () => {
         try {
           await api.skipGroupMessage(g.id, mid);
-          showToast(bi("已跳过该成员", "Skipped member"));
+          showToast("Skipped member");
         } finally {
           pendingGroupMsgActions.delete(mid);
         }
@@ -8426,14 +9130,14 @@ function bindGroupFeedEvents(): void {
         preferredMemberIds,
       });
       if (!alt) {
-        showToast(bi("暂无其他有额度的可用 Muse 账号", "No other healthy Muse account available"), true);
+        showToast("No other healthy Muse account available", true);
         return;
       }
       pendingGroupMsgActions.add(mid);
       void runAction(async () => {
         try {
           await api.rerouteGroupMessage(g.id, mid, alt.id);
-          showToast(bi(`已换号为「${alt.alias}」补发`, `Rerouted to "${alt.alias}"`));
+          showToast(`Rerouted to "${alt.alias}"`);
         } finally {
           pendingGroupMsgActions.delete(mid);
         }
@@ -8443,6 +9147,7 @@ function bindGroupFeedEvents(): void {
 }
 
 function bindEvents(): void {
+  bindNetworkEvents();
   document.querySelectorAll<HTMLElement>("[data-nav]").forEach((el) => {
     el.onclick = () => {
       const sec = el.dataset.nav as AppSection;
@@ -8512,13 +9217,6 @@ function bindEvents(): void {
 
   document.getElementById("btn-toggle-sidebar")?.addEventListener("click", () => {
     void toggleSidebar();
-  });
-
-  document.getElementById("btn-toggle-lang")?.addEventListener("click", () => {
-    const next = cycleLanguageMode();
-    languagePref = next;
-    saveLanguagePref(next);
-    render();
   });
 
   document.getElementById("btn-toggle-theme")?.addEventListener("click", () => {
@@ -8710,7 +9408,7 @@ function bindEvents(): void {
         await openModal(null);
         await api.setSection("accounts");
         await api.injectTextToActiveMuse(qp.content, false);
-        showToast(bi(`已填入「${qp.label}」`, `Inserted '${qp.label}'`));
+        showToast(`Inserted '${qp.label}'`);
       })();
     };
   });
@@ -8723,23 +9421,21 @@ function bindEvents(): void {
         else if (act === "tasks") await openTasksModal();
         else if (act === "best") await runAction(() => api.switchToBestQuotaAccount());
         else if (act === "handoff") await runAction(() => api.continueConversationOnBestAccount());
+        else if (act === "transfer") await openTransferPicker();
+        else if (act === "skills") await openSkillPicker();
         else if (act === "relay") document.getElementById("btn-open-relay-modal")?.click();
         else if (act === "zoom_in") {
           const r = await api.setActiveMuseZoom(0.1);
-          showToast(`${bi("页面缩放", "Zoom")}: ${r.zoomPercent}%`);
+          showToast(`Zoom: ${r.zoomPercent}%`);
         } else if (act === "zoom_out") {
           const r = await api.setActiveMuseZoom(-0.1);
-          showToast(`${bi("页面缩放", "Zoom")}: ${r.zoomPercent}%`);
+          showToast(`Zoom: ${r.zoomPercent}%`);
         } else if (act === "zoom_reset") {
           const r = await api.setActiveMuseZoom(0);
-          showToast(`${bi("页面缩放", "Zoom")}: ${r.zoomPercent}%`);
+          showToast(`Zoom: ${r.zoomPercent}%`);
         } else if (act === "theme") {
           const isDark = document.documentElement.dataset.theme === "dark";
           await runAction(() => api.updateSettings({ theme: isDark ? "light" : "dark" }));
-        } else if (act === "lang") {
-          languagePref = cycleLanguageMode();
-          saveLanguagePref(languagePref);
-          render();
         } else if (act === "lock") {
           lockAppNow();
         }
@@ -8753,7 +9449,7 @@ function bindEvents(): void {
   document.getElementById("btn-clear-pin")?.addEventListener("click", () => {
     privacyPin = "";
     try { localStorage.removeItem("muse_privacy_pin_v1"); } catch {}
-    showToast(bi("已关闭应用隐私锁", "Privacy PIN lock disabled"));
+    showToast("Privacy PIN lock disabled");
     render();
   });
   document.getElementById("btn-submit-pin")?.addEventListener("click", () => {
@@ -8762,20 +9458,20 @@ function bindEvents(): void {
     const p2 = ((document.getElementById("m-pin-2") as HTMLInputElement | null)?.value || "").trim();
     if (!/^\d{4,8}$/.test(p1)) {
       modal.pin1 = p1; modal.pin2 = p2;
-      modal.error = bi("请输入 4–8 位纯数字 PIN 码", "Enter a 4–8 digit numeric PIN");
+      modal.error = "Enter a 4–8 digit numeric PIN";
       render();
       return;
     }
     if (p1 !== p2) {
       modal.pin1 = p1; modal.pin2 = p2;
-      modal.error = bi("两次输入的 PIN 码不一致", "PIN codes do not match");
+      modal.error = "PIN codes do not match";
       render();
       return;
     }
     privacyPin = p1;
     try { localStorage.setItem("muse_privacy_pin_v1", p1); } catch {}
     void openModal(null);
-    showToast(bi("隐私 PIN 码已保存", "Privacy PIN saved"));
+    showToast("Privacy PIN saved");
   });
 
   document.getElementById("set-dynamic-accent")?.addEventListener("change", (e) => {
@@ -8795,6 +9491,7 @@ function bindEvents(): void {
     const sec = snapshot?.activeSection ?? "accounts";
     if (sec === "accounts") void openAddAccountModal();
     else if (sec === "groups") void openCreateGroupModal();
+    else if (sec === "network") void createNetworkProjectDraft();
     else if (sec === "skills_plugins") {
       if (skillsTab === "skills") void openNewSkillModal();
       else if (skillsTab === "sync_hub") document.getElementById("btn-cap-send-audit")?.click();
@@ -8933,7 +9630,7 @@ function bindEvents(): void {
       const accId = el.dataset.clearRestricted!;
       const alias = snapshot?.accounts.find((a) => a.id === accId)?.alias || accId;
       clearAccountRestricted(accId);
-      showToast(bi(`已清除「${alias}」的受限提醒`, `Cleared restriction notice for "${alias}"`));
+      showToast(`Cleared restriction notice for "${alias}"`);
       render();
     };
   });
@@ -8944,8 +9641,8 @@ function bindEvents(): void {
       const active = toggleAccountVideoCooldown(accId);
       showToast(
         active
-          ? bi("已标记该号进入 7 天视频额度冷却（生产线将自动跳过）", "Marked 7-day video quota cooldown (pipeline will skip)")
-          : bi("已解除该号的视频额度冷却标记", "Cleared video quota cooldown")
+          ? "Marked 7-day video quota cooldown (pipeline will skip)"
+          : "Cleared video quota cooldown"
       );
       render();
     };
@@ -8955,7 +9652,7 @@ function bindEvents(): void {
     void openModal({ kind: "pipeline" });
   });
   document.getElementById("btn-recover-active-container")?.addEventListener("click", () => {
-    void runAction(() => api.reloadActiveMuse(), bi("正在自愈重载当前账号容器…", "Recovering active container…"));
+    void runAction(() => api.reloadActiveMuse(), "Recovering active container…");
   });
   document.getElementById("btn-open-quick-send-subbar")?.addEventListener("click", () => {
     void openModal({
@@ -9129,14 +9826,14 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLElement>("[data-clear-account]").forEach((el) => {
     el.onclick = () => {
-      if (!confirm("确定清理该账号隔离容器内的所有登录态并重新登录？")) return;
+      if (!confirm("Clear all login state in this account's isolated container and sign in again?")) return;
       void runAction(() => api.clearAccountSession(el.dataset.clearAccount!));
     };
   });
 
   document.querySelectorAll<HTMLElement>("[data-delete-account]").forEach((el) => {
     el.onclick = () => {
-      if (!confirm("确定删除该账号及其隔离容器数据？")) return;
+      if (!confirm("Delete this account and its isolated container data?")) return;
       void runAction(() => api.deleteAccount(el.dataset.deleteAccount!));
     };
   });
@@ -9168,6 +9865,55 @@ function bindEvents(): void {
   document.getElementById("btn-continue-best")?.addEventListener("click", () => {
     void runAction(() => api.continueConversationOnBestAccount());
   });
+  document.getElementById("btn-transfer-chat")?.addEventListener("click", () => {
+    void openTransferPicker();
+  });
+  document.querySelectorAll<HTMLElement>("[data-transfer-target]").forEach((el) => {
+    el.onclick = () => {
+      const targetId = el.dataset.transferTarget;
+      if (!targetId || transferInFlight) return;
+      void (async () => {
+        await openModal(null);
+        await startTransferToAccount(targetId);
+      })();
+    };
+  });
+  document.getElementById("btn-open-skill-picker")?.addEventListener("click", () => {
+    void openSkillPicker();
+  });
+  const skillPickerSearch = document.getElementById("skill-picker-search") as HTMLInputElement | null;
+  if (skillPickerSearch && modal?.kind === "skill_picker") {
+    if (document.activeElement === document.body) {
+      skillPickerSearch.focus();
+      skillPickerSearch.setSelectionRange(skillPickerSearch.value.length, skillPickerSearch.value.length);
+    }
+    skillPickerSearch.addEventListener("input", () => {
+      if (modal?.kind === "skill_picker") {
+        modal.query = skillPickerSearch.value;
+        render();
+      }
+    });
+  }
+  document.querySelectorAll<HTMLInputElement>("[data-skill-attach-id]").forEach((el) => {
+    el.onchange = () => {
+      if (modal?.kind !== "skill_picker") return;
+      const skill = snapshot?.skills.find((s) => s.id === el.dataset.skillAttachId);
+      const next = toggleSkillAttachSelection(modal.selectedIds, skill);
+      if (el.checked && skill && !next.includes(skill.id)) {
+        showToast(`You can attach up to ${MAX_SKILL_ATTACH} skills at a time.`, true);
+        return;
+      }
+      modal.selectedIds = next;
+      render();
+    };
+  });
+  document.getElementById("btn-import-skill-picker")?.addEventListener("click", () => {
+    void importSkillsIntoPicker();
+  });
+  document.getElementById("btn-attach-skills")?.addEventListener("click", () => {
+    if (modal?.kind !== "skill_picker" || skillAttachInFlight) return;
+    void attachSelectedSkills([...modal.selectedIds]);
+  });
   document.querySelectorAll<HTMLElement>("[data-run-prompt]").forEach((el) => {
     el.onclick = (e) => {
       const qp = (snapshot?.quickPrompts || []).find((p) => p.id === el.dataset.runPrompt);
@@ -9181,14 +9927,14 @@ function bindEvents(): void {
             api.injectTextToAccount(leftId, qp.content, autoSend),
             api.injectTextToAccount(rightId, qp.content, autoSend),
           ]);
-          if (!r1.ok && !r2.ok) throw new Error(r1.error || r2.error || "注入失败");
-        }, autoSend ? `已向左右双号发送「${qp.label}」` : `已将「${qp.label}」同步填入左右双号`);
+          if (!r1.ok && !r2.ok) throw new Error(r1.error || r2.error || "Injection failed");
+        }, autoSend ? `Sent "${qp.label}" to both split panes` : `Inserted "${qp.label}" into both split panes`);
         return;
       }
       void runAction(async () => {
         const res = await api.injectTextToActiveMuse(qp.content, autoSend);
-        if (!res.ok) throw new Error(res.error || "注入失败");
-      }, autoSend ? `已发送「${qp.label}」` : `已填入「${qp.label}」到 Muse 输入框`);
+        if (!res.ok) throw new Error(res.error || "Injection failed");
+      }, autoSend ? `Sent "${qp.label}"` : `Inserted "${qp.label}" into composer`);
     };
   });
   document.getElementById("btn-manage-prompts")?.addEventListener("click", () => {
@@ -9223,14 +9969,14 @@ function bindEvents(): void {
           api.injectTextToAccount(leftId, sk.content, false),
           api.injectTextToAccount(rightId, sk.content, false),
         ]);
-        if (!r1.ok && !r2.ok) throw new Error(r1.error || r2.error || "注入失败");
-      }, `已将技能「${sk.name}」同步填入左右双号`);
+        if (!r1.ok && !r2.ok) throw new Error(r1.error || r2.error || "Injection failed");
+      }, `Inserted skill "${sk.name}" into both split panes`);
       return;
     }
     void runAction(async () => {
       const res = await api.injectTextToActiveMuse(sk.content, false);
-      if (!res.ok) throw new Error(res.error || "注入失败");
-    }, `已将技能「${sk.name}」填入 Muse 输入框`);
+      if (!res.ok) throw new Error(res.error || "Injection failed");
+    }, `Inserted skill "${sk.name}" into composer`);
   });
 
   document.getElementById("btn-empty-group")?.addEventListener("click", () => void openCreateGroupModal());
@@ -9259,7 +10005,7 @@ function bindEvents(): void {
           sharedSkills: g.sharedSkills,
           memberRoles: applyGroupTemplateToMembers(tpl, g.members),
         });
-      }, bi(`已套用模板「${tpl.nameZh}」（指挥官模式与角色分工已就绪）`, `Applied "${tpl.nameEn}" template`));
+      }, `Applied "${tpl.name}" template`);
     };
   });
 
@@ -9306,7 +10052,7 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLElement>("[data-delete-group]").forEach((el) => {
     el.onclick = () => {
-      if (!confirm("确定删除该群聊？")) return;
+      if (!confirm("Delete this group chat?")) return;
       const gid = el.dataset.deleteGroup!;
       groupDraftByGroup.delete(gid);
       if (snapshot?.activeGroupId === gid) groupSearchQuery = "";
@@ -9367,19 +10113,16 @@ function bindEvents(): void {
         const res = await api.saveGroupMarkdown(md, safeName);
         if (res?.savedPath) {
           showToast(
-            bi(
-              copied ? `已保存 Markdown 至 ${res.savedPath}（并复制剪贴板）` : `已保存 Markdown 至 ${res.savedPath}`,
-              copied ? `Saved Markdown to ${res.savedPath} (& copied)` : `Saved Markdown to ${res.savedPath}`
-            )
+            (copied ? `Saved Markdown to ${res.savedPath} (& copied)` : `Saved Markdown to ${res.savedPath}`)
           );
         } else if (copied) {
-          showToast(bi("已脱敏复制完整 Markdown 到剪贴板", "Copied redacted Markdown to clipboard"));
+          showToast("Copied redacted Markdown to clipboard");
         }
       } catch (err) {
         if (copied) {
-          showToast(bi("已脱敏复制完整 Markdown 到剪贴板", "Copied redacted Markdown to clipboard"));
+          showToast("Copied redacted Markdown to clipboard");
         } else {
-          showToast(bi(`导出失败：${err instanceof Error ? err.message : String(err)}`, `Export failed`), true);
+          showToast(`Export failed`, true);
         }
       }
     })();
@@ -9393,19 +10136,16 @@ function bindEvents(): void {
       (m) => m.role === "assistant" && (m.status === "queued" || m.status === "sending" || m.status === "streaming")
     );
     if (isGenerating) {
-      showToast(bi("请等待当前生成完成或先停止后再压缩历史", "Wait for generation to finish or stop first before compacting"), true);
+      showToast("Wait for generation to finish or stop first before compacting", true);
       return;
     }
     const summary = buildCompactHistorySummary(g.messages);
     if (!summary) {
-      showToast(bi("当前暂无可压缩的有效回复", "No completed replies to compact"), true);
+      showToast("No completed replies to compact", true);
       return;
     }
     const ok = window.confirm(
-      bi(
-        `将把当前 ${g.messages.length} 条历史压缩为摘要写入「共享上下文」，并清空当前消息流以保持轻快。是否继续？`,
-        `Compact ${g.messages.length} messages into Shared Context and clear the feed to keep the room fast?`
-      )
+      `Compact ${g.messages.length} messages into Shared Context and clear the feed to keep the room fast?`
     );
     if (!ok) return;
     const prevContext = g.sharedContext;
@@ -9424,7 +10164,7 @@ function bindEvents(): void {
         await api.startGroupNewTopic(g.id, true);
         for (const id of msgIdsToClear) adoptedGroupMsgIds.delete(id);
         groupSearchQuery = "";
-        showToast(bi("已压缩历史至共享上下文并开启清爽新流", "Compacted history into Shared Context"));
+        showToast("Compacted history into Shared Context");
       } catch (err) {
         if (appended) {
           try {
@@ -9560,8 +10300,8 @@ function bindEvents(): void {
         const skipped = Array.isArray((res as { skippedSameProxy?: string[] }).skippedSameProxy)
           ? (res as { skippedSameProxy?: string[] }).skippedSameProxy!.length
           : 0;
-        const skipNote = skipped > 0 ? bi(`（${skipped} 个因同代理并发上限跳过）`, ` (${skipped} skipped by same-proxy limit)`) : "";
-        showToast(bi(`已预热本群 ${res.warmedCount} 个账号容器${skipNote}`, `Warmed ${res.warmedCount} group account(s)${skipNote}`));
+        const skipNote = skipped > 0 ? ` (${skipped} skipped by same-proxy limit)` : "";
+        showToast(`Warmed ${res.warmedCount} group account(s)${skipNote}`);
       } finally {
         warmupInProgress = false;
         render();
@@ -9572,7 +10312,7 @@ function bindEvents(): void {
   document.getElementById("btn-group-new-topic")?.addEventListener("click", () => {
     const g = getActiveGroup();
     if (!g) return;
-    const keep = confirm("开启新话题：点击「确定」保留共享上下文，点击「取消」同时清空共享上下文。");
+    const keep = confirm("Start a new topic: click OK to keep Shared Context, or Cancel to also clear Shared Context.");
     bumpGroupAttachmentEpoch(g.id);
     groupAttachmentsByGroup.delete(g.id);
     groupQuoteByGroup.delete(g.id);
@@ -9663,7 +10403,7 @@ function bindEvents(): void {
     if (!g || groupSendInFlightByGroup.has(g.id)) return;
     const gid = g.id;
     if (isGroupCompressingImages(gid)) {
-      showToast(bi("图片正在压缩，请稍候片刻再发送", "Images are still compressing — please wait a moment"), true);
+      showToast("Images are still compressing — please wait a moment", true);
       return;
     }
     const rawText = getGroupDraft(gid).trim();
@@ -9673,7 +10413,7 @@ function bindEvents(): void {
     if (!rawText && pendingAtts.length === 0) return;
     const text =
       rawText && groupIsolateMemory
-        ? wrapGroupMemoryIsolationPrompt(rawText, resolveLang(languagePref))
+        ? wrapGroupMemoryIsolationPrompt(rawText)
         : rawText;
     // Clear draft, attachments & quote immediately and bump epoch so in-flight compressions can never resurrect sent images
     const clearedVersion = setGroupDraft(gid, "");
@@ -9754,12 +10494,12 @@ function bindEvents(): void {
       snapshot?.accounts[0]?.id;
     if (!srcId) return;
     capSourceAccountId = srcId;
-    const prompt = buildAuditCapabilitiesPrompt(resolveLang(languagePref));
+    const prompt = buildAuditCapabilitiesPrompt();
     void runAction(async () => {
       await api.selectAccount(srcId);
       const res = await api.injectTextToActiveMuse(prompt, true);
-      if (!res.ok) throw new Error(res.error || bi("发送盘点指令失败，请先打开该账号", "Failed to send audit prompt"));
-    }, bi("已发送能力盘点指令，等 Muse 回复后回到「跨号能力同步」点击「读取回复并入库」", "Audit prompt sent. Click 'Import Latest Reply' once Muse finishes."));
+      if (!res.ok) throw new Error(res.error || "Failed to send audit prompt");
+    }, "Audit prompt sent. Click 'Import Latest Reply' once Muse finishes.");
   });
   document.getElementById("btn-cap-read-reply")?.addEventListener("click", () => {
     const srcId =
@@ -9774,14 +10514,14 @@ function bindEvents(): void {
       }
       const res = await api.readActiveMuseLatestReply();
       if (!res.ok || !res.text) {
-        throw new Error(bi("未读取到回复内容，可展开「手动粘贴 JSON」导入", "Could not read latest reply. You can paste JSON manually."));
+        throw new Error("Could not read latest reply. You can paste JSON manually.");
       }
       const items = parseCapabilitiesReply(res.text, srcId, srcAcc?.alias || "Muse");
       if (items.length === 0) {
-        throw new Error(bi("回复中未解析到有效 JSON 能力列表，请确认 Muse 已回复完毕", "No valid Skill/MCP JSON array found in latest reply."));
+        throw new Error("No valid Skill/MCP JSON array found in latest reply.");
       }
       const n = mergeSharedCapabilities(items);
-      showToast(bi(`已从「${srcAcc?.alias || "Muse"}」收录 ${n} 项能力`, `Imported ${n} capabilities from ${srcAcc?.alias || "Muse"}`));
+      showToast(`Imported ${n} capabilities from ${srcAcc?.alias || "Muse"}`);
       render();
     });
   });
@@ -9794,13 +10534,13 @@ function bindEvents(): void {
     const srcAcc = snapshot?.accounts.find((a) => a.id === srcId);
     const items = parseCapabilitiesReply(capPasteText, srcId, srcAcc?.alias || "Muse");
     if (items.length === 0) {
-      showToast(bi("未解析到有效 JSON 数组，请检查格式", "No valid JSON array found"), true);
+      showToast("No valid JSON array found", true);
       return;
     }
     const n = mergeSharedCapabilities(items);
     capPasteText = "";
     capPasteOpen = false;
-    showToast(bi(`已收录 ${n} 项共享能力`, `Imported ${n} shared capabilities`));
+    showToast(`Imported ${n} shared capabilities`);
     render();
   });
   document.getElementById("btn-cap-batch-sync")?.addEventListener("click", () => {
@@ -9810,16 +10550,16 @@ function bindEvents(): void {
     if (!targetId) return;
     const unsynced = sharedCapabilities.filter((c) => !c.syncedAccountIds.includes(targetId));
     if (unsynced.length === 0) return;
-    const prompt = buildBatchImportCapabilitiesPrompt(unsynced, resolveLang(languagePref));
+    const prompt = buildBatchImportCapabilitiesPrompt(unsynced);
     void runAction(async () => {
       await api.selectAccount(targetId);
       const res = await api.injectTextToActiveMuse(prompt, false);
-      if (!res.ok) throw new Error(res.error || bi("填入同步指令失败", "Failed to fill sync prompt"));
+      if (!res.ok) throw new Error(res.error || "Failed to fill sync prompt");
       for (const item of unsynced) {
         if (!item.syncedAccountIds.includes(targetId)) item.syncedAccountIds.push(targetId);
       }
       saveSharedCapabilities();
-    }, bi(`已将 ${unsynced.length} 项能力同步指令填入目标账号输入框，确认后发送即可`, `Filled ${unsynced.length} capabilities into target account composer`));
+    }, `Filled ${unsynced.length} capabilities into target account composer`);
   });
   document.querySelectorAll<HTMLElement>("[data-sync-one-cap]").forEach((el) => {
     el.onclick = () => {
@@ -9829,14 +10569,14 @@ function bindEvents(): void {
         capTargetAccountId ||
         snapshot?.accounts.find((a) => a.id !== cap?.sourceAccountId)?.id;
       if (!cap || !targetId) return;
-      const prompt = buildBatchImportCapabilitiesPrompt([cap], resolveLang(languagePref));
+      const prompt = buildBatchImportCapabilitiesPrompt([cap]);
       void runAction(async () => {
         await api.selectAccount(targetId);
         const res = await api.injectTextToActiveMuse(prompt, false);
-        if (!res.ok) throw new Error(res.error || bi("填入同步指令失败", "Failed to fill sync prompt"));
+        if (!res.ok) throw new Error(res.error || "Failed to fill sync prompt");
         if (!cap.syncedAccountIds.includes(targetId)) cap.syncedAccountIds.push(targetId);
         saveSharedCapabilities();
-      }, bi(`已将「${cap.name}」同步指令填入目标账号输入框`, `Filled '${cap.name}' sync prompt into target account`));
+      }, `Filled '${cap.name}' sync prompt into target account`);
     };
   });
   document.querySelectorAll<HTMLElement>("[data-delete-cap]").forEach((el) => {
@@ -9876,7 +10616,7 @@ function bindEvents(): void {
     el.onclick = () => {
       const preset = BUILTIN_SKILL_PRESETS[Number(el.dataset.addPresetSkill)];
       if (!preset) return;
-      void runAction(() => api.upsertSkill(preset), `已添加预设技能「${preset.name}」`);
+      void runAction(() => api.upsertSkill(preset), `Added preset skill "${preset.name}"`);
     };
   });
 
@@ -9893,8 +10633,8 @@ function bindEvents(): void {
       void runAction(async () => {
         await api.setSection("accounts");
         const res = await api.injectTextToActiveMuse(sk.content, false);
-        if (!res.ok) throw new Error(res.error || "请先选中并打开一个 Muse 账号");
-      }, `已将「${sk.name}」填入 Muse 输入框`);
+        if (!res.ok) throw new Error(res.error || "Select and open a Muse account first");
+      }, `Inserted "${sk.name}" into composer`);
     };
   });
 
@@ -9932,7 +10672,7 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLElement>("[data-delete-skill]").forEach((el) => {
     el.onclick = () => {
-      if (!confirm("确定删除该 Skill？")) return;
+      if (!confirm("Delete this skill?")) return;
       void runAction(() => api.deleteSkill(el.dataset.deleteSkill!));
     };
   });
@@ -9968,7 +10708,7 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLElement>("[data-delete-plugin]").forEach((el) => {
     el.onclick = () => {
-      if (!confirm("确定卸载该自定义插件及其附带技能？")) return;
+      if (!confirm("Uninstall this custom plugin and its bundled skills?")) return;
       void runAction(() => api.deletePlugin(el.dataset.deletePlugin!));
     };
   });
@@ -10144,13 +10884,13 @@ function bindEvents(): void {
       if (res.path) {
         const cur = syncVaultDraftFromDom(true);
         cur.localFolderPath = res.path;
-        await persistVaultDraft(cur, bi(`已设置共享目录：${res.path}`, `Vault folder set: ${res.path}`));
+        await persistVaultDraft(cur, `Vault folder set: ${res.path}`);
       }
     });
   });
 
   document.getElementById("btn-rv-save")?.addEventListener("click", () => {
-    void persistVaultDraft(undefined, bi("已保存共享记忆库配置", "Shared Vault settings saved"));
+    void persistVaultDraft(undefined, "Shared Vault settings saved");
   });
 
   document.getElementById("btn-rv-backup-all")?.addEventListener("click", () => {
@@ -10189,7 +10929,7 @@ function bindEvents(): void {
     const readerId = (document.getElementById("rv-peer-reader") as HTMLSelectElement | null)?.value || relayVaultPeerReaderId;
     const sourceId = (document.getElementById("rv-peer-source") as HTMLSelectElement | null)?.value || relayVaultPeerSourceId;
     if (!readerId || !sourceId || readerId === sourceId) {
-      showToast(bi("接收账号与来源账号不能相同", "Reader and source accounts must differ"), true);
+      showToast("Reader and source accounts must differ", true);
       return;
     }
     const includeSoul = (document.getElementById("rv-chk-soul") as HTMLInputElement | null)?.checked ?? true;
@@ -10197,7 +10937,7 @@ function bindEvents(): void {
     const includeAgents = (document.getElementById("rv-chk-agents") as HTMLInputElement | null)?.checked ?? true;
     const includeTasks = (document.getElementById("rv-chk-tasks") as HTMLInputElement | null)?.checked ?? true;
     if (!includeSoul && !includeSkills && !includeAgents && !includeTasks) {
-      showToast(bi("请至少勾选一项要共享的内容（soul / skills / agents / tasks）", "Select at least one item to share"), true);
+      showToast("Select at least one item to share", true);
       return;
     }
     const cur = syncVaultDraftFromDom(true);
@@ -10228,8 +10968,8 @@ function bindEvents(): void {
     void persistVaultDraft(
       { ...cur, peerRules: nextRules },
       existingIdx >= 0
-        ? bi("已更新该组账号互读规则", "Updated peer sharing rule")
-        : bi("已添加账号互读共享规则", "Added peer sharing rule")
+        ? "Updated peer sharing rule"
+        : "Added peer sharing rule"
     );
   });
 
@@ -10239,7 +10979,7 @@ function bindEvents(): void {
       if (!id) return;
       const cur = syncVaultDraftFromDom(true);
       const nextRules = cur.peerRules.filter((r) => r.id !== id);
-      void persistVaultDraft({ ...cur, peerRules: nextRules }, bi("已删除互读规则", "Removed peer rule"));
+      void persistVaultDraft({ ...cur, peerRules: nextRules }, "Removed peer rule");
     });
   });
 
@@ -10269,7 +11009,7 @@ function bindEvents(): void {
     const cur = syncVaultDraftFromDom(true);
     if (!cur.relayChainAccountIds.includes(accId)) {
       const nextChain = [...cur.relayChainAccountIds, accId];
-      void persistVaultDraft({ ...cur, relayChainAccountIds: nextChain }, bi("已加入接力链", "Added to relay chain"));
+      void persistVaultDraft({ ...cur, relayChainAccountIds: nextChain }, "Added to relay chain");
     }
   });
 
@@ -10294,7 +11034,7 @@ function bindEvents(): void {
       if (!accId) return;
       const cur = syncVaultDraftFromDom(true);
       const nextChain = cur.relayChainAccountIds.filter((id) => id !== accId);
-      void persistVaultDraft({ ...cur, relayChainAccountIds: nextChain }, bi("已移出接力链", "Removed from relay chain"));
+      void persistVaultDraft({ ...cur, relayChainAccountIds: nextChain }, "Removed from relay chain");
     });
   });
 
@@ -10311,7 +11051,7 @@ function bindEvents(): void {
         relayVaultDraftDirty = false;
         relayVaultDraft = null;
       }
-      const res = await api.triggerEmergencyRelay(srcId, null, "手动触发任务接力");
+      const res = await api.triggerEmergencyRelay(srcId, null, "Manual task handoff");
       snapshot = res.snapshot;
       showToast(res.message, !res.dispatched);
       render();
@@ -10335,7 +11075,7 @@ function bindEvents(): void {
   document.getElementById("set-minimal-mode")?.addEventListener("change", (e) => {
     const minimalMode = (e.target as HTMLInputElement).checked;
     saveCompactNavPrefs({ minimalMode });
-    showToast(minimalMode ? bi("已切换为极简模式", "Minimal mode enabled") : bi("已恢复完整顶栏", "Full navigation restored"));
+    showToast(minimalMode ? "Minimal mode enabled" : "Full navigation restored");
     render();
   });
   document.getElementById("set-show-groups")?.addEventListener("change", (e) => {
@@ -10354,10 +11094,7 @@ function bindEvents(): void {
     void runAction(async () => {
       await api.updateSettings(SAFE_LOW_FREQ_PRESET_PATCH);
       showToast(
-        bi(
-          "已应用稳妥低频保护预设（预热上限 1 · 后台休眠 · 关闭静默轮询 · 同 IP 强警示）",
-          "Applied Safe Low-Freq preset (warm limit 1, bg sleep on, polling off, strict IP alerts)"
-        )
+        "Applied Safe Low-Freq preset (warm limit 1, bg sleep on, polling off, strict IP alerts)"
       );
     });
   });
@@ -10396,8 +11133,8 @@ function bindEvents(): void {
       const res = await api.freeBackgroundMemory();
       showToast(
         res.freed > 0
-          ? `已释放 ${res.freed} 个后台容器内存`
-          : "暂无可释放的后台容器"
+          ? `Freed ${res.freed} background WebView(s)`
+          : "No idle background WebViews to free"
       );
     });
   });
@@ -10410,9 +11147,9 @@ function bindEvents(): void {
     void runAction(async () => {
       const res = await api.sendTestNotification();
       if (res?.ok) {
-        showToast(bi("已发送测试系统通知，请留意系统通知中心", "Test desktop notification sent"));
+        showToast("Test desktop notification sent");
       } else {
-        showToast(res?.error || bi("发送测试通知失败，请检查系统通知权限", "Failed to send test notification"));
+        showToast(res?.error || "Failed to send test notification");
       }
     });
   });
@@ -10425,30 +11162,24 @@ function bindEvents(): void {
     if (["Shift", "Control", "Alt", "Meta"].includes(e.key)) return;
     const combo = hotkeyFromKeyboardEvent(e);
     if (!combo) {
-      showToast(bi("无效或系统保留快捷键，请使用 Ctrl / Alt / ⌘ + 字母/数字/空格", "Invalid or reserved shortcut; use Ctrl/Alt/Cmd + key"), true);
+      showToast("Invalid or reserved shortcut; use Ctrl/Alt/Cmd + key", true);
       return;
     }
     void runAction(
       () => api.updateSettings({ quickSendHotkey: combo }),
-      bi(`已更新全局快发快捷键为 ${formatHotkeyDisplay(combo, IS_MAC)}`, `Global hotkey updated to ${formatHotkeyDisplay(combo, IS_MAC)}`)
+      `Global hotkey updated to ${formatHotkeyDisplay(combo, IS_MAC)}`
     );
   });
   document.getElementById("btn-reset-quick-send-hotkey")?.addEventListener("click", () => {
     void runAction(
       () => api.updateSettings({ quickSendHotkey: DEFAULT_QUICK_SEND_HOTKEY }),
-      bi(`已恢复默认快捷键 ${formatHotkeyDisplay(DEFAULT_QUICK_SEND_HOTKEY, IS_MAC)}`, `Reset to ${formatHotkeyDisplay(DEFAULT_QUICK_SEND_HOTKEY, IS_MAC)}`)
+      `Reset to ${formatHotkeyDisplay(DEFAULT_QUICK_SEND_HOTKEY, IS_MAC)}`
     );
   });
   document.getElementById("set-sync-interval")?.addEventListener("change", (e) => {
     void runAction(() =>
       api.updateSettings({ silentSyncIntervalMins: Number((e.target as HTMLSelectElement).value) })
     );
-  });
-  document.getElementById("set-language")?.addEventListener("change", (e) => {
-    const next = (e.target as HTMLSelectElement).value as LanguageMode;
-    languagePref = next;
-    saveLanguagePref(next);
-    render();
   });
   document.getElementById("set-theme")?.addEventListener("change", (e) => {
     void runAction(() =>
@@ -10462,14 +11193,14 @@ function bindEvents(): void {
       const input = document.getElementById("set-download-dir") as HTMLInputElement | null;
       if (input) input.value = picked;
       await api.updateSettings({ downloadDir: picked });
-      showToast(bi("已更新下载保存目录", "Download folder updated"));
+      showToast("Download folder updated");
     });
   });
   document.getElementById("btn-save-download-dir")?.addEventListener("click", () => {
     const val = ((document.getElementById("set-download-dir") as HTMLInputElement | null)?.value || "").trim();
     void runAction(
       () => api.updateSettings({ downloadDir: val }),
-      val ? bi("已保存下载目录", "Download folder saved") : bi("已恢复系统默认下载目录", "Reset to default Downloads folder")
+      val ? "Download folder saved" : "Reset to default Downloads folder"
     );
   });
   document.getElementById("btn-reset-download-dir")?.addEventListener("click", () => {
@@ -10477,7 +11208,7 @@ function bindEvents(): void {
     if (input) input.value = "";
     void runAction(
       () => api.updateSettings({ downloadDir: "" }),
-      bi("已恢复系统默认下载目录", "Reset to default Downloads folder")
+      "Reset to default Downloads folder"
     );
   });
   document.getElementById("btn-open-data-dir")?.addEventListener("click", () => {
@@ -10493,7 +11224,7 @@ function bindEvents(): void {
         viewportWidth: window.innerWidth,
         viewportHeight: window.innerHeight,
         rootFontSizePx: rootFs,
-        language: languagePref,
+        language: "en-US",
       },
       recentErrors: recentRuntimeErrors,
     });
@@ -10509,13 +11240,13 @@ function bindEvents(): void {
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `muse-switcher-diagnostics-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.json`;
+        a.download = `muse-manager-diagnostics-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.json`;
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       } catch {
         // ignore download fallback errors
       }
-      showToast(bi("已导出并复制脱敏诊断信息（所有代理密码与凭据均已屏蔽）", "Redacted diagnostics exported & copied (all credentials masked)"));
+      showToast("Redacted diagnostics exported & copied (all credentials masked)");
     })();
   });
   document.getElementById("btn-save-adapters")?.addEventListener("click", () => {
@@ -10554,7 +11285,7 @@ function bindEvents(): void {
           lm.accountAlias,
           denyMsg,
           lm.sourceUrl,
-          bi("已拒绝并告知 Muse", "Denied and notified Muse")
+          "Denied and notified Muse"
         );
       })();
     });
@@ -10571,10 +11302,7 @@ function bindEvents(): void {
             if (!curUrl || curUrl !== expUrl) {
               if (modal === lm) await openModal(null);
               showToast(
-                bi(
-                  `${lm.accountAlias} 已切换话题，已取消执行本机操作以防串台，请切回原会话`,
-                  `${lm.accountAlias} switched threads — cancelled local tool execution to prevent cross-chat leakage`
-                ),
+                `${lm.accountAlias} switched threads — cancelled local tool execution to prevent cross-chat leakage`,
                 true
               );
               return;
@@ -10589,8 +11317,8 @@ function bindEvents(): void {
             replyMsg,
             lm.sourceUrl,
             execRes.ok
-              ? bi(`已执行 ${lm.call.tool} 并自动回传给 ${lm.accountAlias}`, `Executed ${lm.call.tool} & sent result to ${lm.accountAlias}`)
-              : bi(`执行失败（已回传错误信息）：${execRes.error || ""}`, `Failed (error sent to Muse): ${execRes.error || ""}`),
+              ? `Executed ${lm.call.tool} & sent result to ${lm.accountAlias}`
+              : `Failed (error sent to Muse): ${execRes.error || ""}`,
             !execRes.ok
           );
         } finally {
@@ -10634,7 +11362,7 @@ function bindEvents(): void {
       if (qm.sending || !snapshot) return;
       const text = (inpEl?.value ?? qm.prompt).trim();
       if (!text && !qm.capturedImageDataUrl) {
-        showToast(bi("请先输入提问内容或截取屏幕", "Enter a prompt or capture a screenshot first"), true);
+        showToast("Enter a prompt or capture a screenshot first", true);
         return;
       }
       const signedIn = snapshot.accounts.filter((a) => a.authState !== "logged_out");
@@ -10642,7 +11370,7 @@ function bindEvents(): void {
         ? [...signedIn].sort((a, b) => (getAccountRemainingPercent(b) ?? 50) - (getAccountRemainingPercent(a) ?? 50))[0]
         : signedIn.find((a) => a.id === qm.accountId);
       if (!targetAcc) {
-        showToast(bi("暂无已登录账号可用", "No signed-in account available"), true);
+        showToast("No signed-in account available", true);
         return;
       }
       qm.sending = true;
@@ -10661,7 +11389,7 @@ function bindEvents(): void {
         if (text) {
           const injectRes = await api.injectTextToAccount(targetAcc.id, text, autoSubmit);
           if (!injectRes?.ok) {
-            showToast(injectRes?.error || bi("投递失败，目标账号页面可能尚未加载完成", "Failed to inject prompt into target account"), true);
+            showToast(injectRes?.error || "Failed to inject prompt into target account", true);
             return;
           }
         }
@@ -10669,8 +11397,8 @@ function bindEvents(): void {
         await runAction(() => api.selectAccount(targetAcc!.id));
         showToast(
           qm.capturedImageDataUrl
-            ? bi(`已填入 ${targetAcc.alias} 并写入截图到剪贴板，按 ⌘/Ctrl+V 粘贴后发送`, `Ready in ${targetAcc.alias} — press ⌘/Ctrl+V to paste screenshot`)
-            : bi(`已投递至 ${targetAcc.alias}`, `Sent to ${targetAcc.alias}`)
+            ? `Ready in ${targetAcc.alias} — press ⌘/Ctrl+V to paste screenshot`
+            : `Sent to ${targetAcc.alias}`
         );
       } finally {
         qm.sending = false;
@@ -10699,7 +11427,7 @@ function bindEvents(): void {
         if (res?.ok && res.dataUrl) {
           qm.capturedImageDataUrl = res.dataUrl;
         } else if (res?.ok && (res as { clipboardHint?: boolean }).clipboardHint) {
-          showToast(bi("已呼出系统截屏工具，框选完成后在输入框按 Ctrl+V 即可粘贴", "Snipping tool opened — press Ctrl+V in the box after capturing"));
+          showToast("Snipping tool opened — press Ctrl+V in the box after capturing");
         } else if (!res?.cancelled && res?.error) {
           showToast(res.error, true);
         }
@@ -10714,7 +11442,7 @@ function bindEvents(): void {
       const badge = document.getElementById("pipe-parsed-count");
       if (!badge) return;
       const n = parseBatchPrompts(pipelineState.rawPrompts, pipelineState.splitMode, pipelineState.repeatCount).length;
-      badge.textContent = `(${bi(`已解析 ${n} 条`, `${n} parsed`)})`;
+      badge.textContent = `(${`${n} parsed`})`;
     };
     promptsEl?.addEventListener("input", () => {
       pipelineState.rawPrompts = promptsEl.value;
@@ -10791,7 +11519,7 @@ function bindEvents(): void {
         } else if (t.status === "running") {
           t.status = "canceled";
           t.finishedAtMs = now;
-          t.error = bi("已停止监控（已发出的任务可能仍在容器内继续生成）", "Monitoring stopped (already-submitted prompt may still finish)");
+          t.error = "Monitoring stopped (already-submitted prompt may still finish)";
         }
       }
       pipelineState.idleSinceByTask = {};
@@ -10846,7 +11574,7 @@ function bindEvents(): void {
       const items = collectPipelineGalleryItems(pipelineState.tasks);
       const downloadable = items.filter((it) => Boolean(it.url));
       if (downloadable.length === 0) {
-        showToast(bi("当前画廊素材均为受保护视频流，请点卡片「去账号」下载", "Items are protected streams; open each account to save"));
+        showToast("Items are protected streams; open each account to save");
         return;
       }
       void (async () => {
@@ -10856,7 +11584,7 @@ function bindEvents(): void {
           if (ok) triggered += 1;
           await new Promise((r) => window.setTimeout(r, 320));
         }
-        showToast(bi(`已触发 ${triggered} 个素材下载（请到顶部下载图标或系统下载目录查看）`, `Triggered ${triggered} download(s)`));
+        showToast(`Triggered ${triggered} download(s)`);
       })();
     });
     document.querySelectorAll<HTMLElement>("[data-pipe-preview-key]").forEach((el) => {
@@ -10871,7 +11599,7 @@ function bindEvents(): void {
         const found = collectPipelineGalleryItems(pipelineState.tasks).find((it) => it.key === key);
         if (found) {
           void downloadPipelineGalleryItem(found).then((ok) => {
-            if (ok) showToast(bi("已开始下载素材", "Download started"));
+            if (ok) showToast("Download started");
           });
         }
       };
@@ -10923,7 +11651,7 @@ function bindEvents(): void {
     document.getElementById("btn-save-relay-port")?.addEventListener("click", () => {
       const p = Number(rm.portInput);
       if (!Number.isFinite(p) || p < 1024 || p > 65535) {
-        showToast("端口范围需在 1024 ~ 65535 之间", true);
+        showToast("Port must be between 1024 and 65535", true);
         return;
       }
       void runAction(() => api.updateRelayConfig({ port: Math.round(p) }));
@@ -10934,8 +11662,8 @@ function bindEvents(): void {
         rm.diagResult = {
           ok: false,
           normalizedUrl: "",
-          summary: "请先输入中继地址",
-          hint: "填好 Cloudflare Worker 地址后再点测试，或点下方排障助手粘贴部署日志。",
+          summary: "Enter a relay URL first",
+          hint: "Enter your Cloudflare Worker URL first, or paste deploy logs below to diagnose.",
           steps: [],
         };
         render();
@@ -10950,13 +11678,13 @@ function bindEvents(): void {
         if (res.normalizedUrl) {
           rm.relayUrlInput = res.normalizedUrl;
         }
-        showToast(res.ok ? res.summary : `检测未通过：${res.summary}`, !res.ok);
+        showToast(res.ok ? res.summary : `Check failed: ${res.summary}`, !res.ok);
       } catch (err) {
         if (modal !== rm) return;
         rm.diagResult = {
           ok: false,
           normalizedUrl: clean,
-          summary: "检测执行失败",
+          summary: "Connectivity check failed",
           hint: String((err as Error)?.message || err),
           steps: [],
         };
@@ -11005,7 +11733,7 @@ function bindEvents(): void {
       const cmd = (e.currentTarget as HTMLElement).dataset.cmd || "";
       if (cmd) {
         void navigator.clipboard?.writeText(cmd).catch(() => {});
-        showToast("已复制修复命令到剪贴板");
+        showToast("Copied fix command to clipboard");
       }
     });
     document.getElementById("btn-copy-lan-pair")?.addEventListener("click", () => {
@@ -11014,7 +11742,7 @@ function bindEvents(): void {
       const link = base && cfg?.token ? `${base}/#pair=${cfg.token}` : snapshot?.relayState?.pairUrl || "";
       if (link) {
         void navigator.clipboard?.writeText(link).catch(() => {});
-        showToast("已复制局域网配对链接");
+        showToast("Copied LAN pairing URL");
       }
     });
     document.getElementById("btn-open-lan-preview")?.addEventListener("click", () => {
@@ -11027,11 +11755,11 @@ function bindEvents(): void {
       const link = snapshot?.relayState?.remotePairUrl || "";
       if (link) {
         void navigator.clipboard?.writeText(link).catch(() => {});
-        showToast("已复制公网加密配对链接");
+        showToast("Copied public E2EE pairing URL");
       }
     });
     document.getElementById("btn-reset-relay-secrets")?.addEventListener("click", () => {
-      if (!confirm("确定要重置配对密钥吗？旧二维码与已配对的手机将立即断开，需要重新扫码。")) return;
+      if (!confirm("Reset the pairing secret? Old QR codes and paired phones will be disconnected immediately and must scan again.")) return;
       void runAction(() => api.resetRelaySecrets());
     });
   }
@@ -11133,7 +11861,7 @@ function bindEvents(): void {
     document.getElementById("btn-test-proxy")?.addEventListener("click", () => {
       syncAccountModalDraft();
       const proxy = m.proxyUrl;
-      m.proxyTestMsg = bi("正在测速…", "Testing…");
+      m.proxyTestMsg = "Testing…";
       render();
       void runAction(async () => {
         const res = await api.testProxy(proxy);
@@ -11142,9 +11870,9 @@ function bindEvents(): void {
         // case simply omit them, and a failed lookup is reported next to
         // the connectivity result instead of replacing it.
         const exit = res.exitIp
-          ? ` · ${bi("出口 IP", "Exit IP")} ${res.exitIp}${res.exitCountry ? ` (${res.exitCountry})` : ""}`
+          ? ` · Exit IP ${res.exitIp}${res.exitCountry ? ` (${res.exitCountry})` : ""}`
           : res.exitIpError
-            ? ` · ${bi("出口 IP 查询失败", "Exit IP lookup failed")}：${res.exitIpError}`
+            ? ` · Exit IP lookup failed: ${res.exitIpError}`
             : "";
         m.proxyTestMsg = res.message + exit;
         m.pendingProxyCheck = {
@@ -11206,31 +11934,21 @@ function bindEvents(): void {
           }
         }
         if (sameIpPeers.length > 0 || sameProxyPeers.length > 0) {
-          const partsZh: string[] = [];
-          const partsEn: string[] = [];
+          const parts: string[] = [];
           if (sameIpPeers.length > 0 && curIp) {
-            partsZh.push(`账号「${sameIpPeers.join("、")}」与当前代理出口 IP（${curIp}）相同`);
-            partsEn.push(`Account(s) "${sameIpPeers.join(", ")}" share exit IP ${curIp}`);
+            parts.push(`Account(s) "${sameIpPeers.join(", ")}" share exit IP ${curIp}`);
           }
           if (sameProxyPeers.length > 0) {
-            partsZh.push(`账号「${sameProxyPeers.join("、")}」已配置相同代理`);
-            partsEn.push(`Account(s) "${sameProxyPeers.join(", ")}" already use this proxy`);
+            parts.push(`Account(s) "${sameProxyPeers.join(", ")}" already use this proxy`);
           }
-          const detailZh = partsZh.join("；");
-          const detailEn = partsEn.join("; ");
+          const detail = parts.join("; ");
           if (alertMode === "strict") {
             const okShare = confirm(
-              bi(
-                `${detailZh}。多号同出口可能增加风控风险，确定继续保存吗？`,
-                `${detailEn}. Sharing an exit may increase risk. Save anyway?`
-              )
+              `${detail}. Sharing an exit may increase risk. Save anyway?`
             );
             if (!okShare) return;
           } else {
-            softConflictToast = bi(
-              `提示：${detailZh}（可在设置调整同出口 IP 告警级别）`,
-              `Notice: ${detailEn} (adjustable in Settings)`
-            );
+            softConflictToast = `Notice: ${detail} (adjustable in Settings)`;
           }
         }
       }
@@ -11325,7 +12043,7 @@ function bindEvents(): void {
       readDraft();
       const norm = normalizeMuseSpaceUrl(m.urlDraft);
       if (!norm) {
-        showToast(bi("请输入有效的 https://muse.ai 链接", "Please enter a valid https://muse.ai URL"), true);
+        showToast("Please enter a valid https://muse.ai URL", true);
         return;
       }
       const next = upsertSharedSpaceBookmark(loadSharedSpaceBookmarks(), {
@@ -11336,7 +12054,7 @@ function bindEvents(): void {
       saveSharedSpaceBookmarks(next);
       m.urlDraft = norm;
       m.titleDraft = deriveSpaceTitle(norm, m.titleDraft);
-      showToast(bi("已收藏到共享空间列表", "Saved to Shared Spaces"));
+      showToast("Saved to Shared Spaces");
       render();
     });
     document.getElementById("btn-bind-group-space")?.addEventListener("click", () => {
@@ -11344,7 +12062,7 @@ function bindEvents(): void {
       if (!m.groupId) return;
       const norm = normalizeMuseSpaceUrl(m.urlDraft);
       if (!norm) {
-        showToast(bi("请输入有效的 https://muse.ai 链接", "Please enter a valid https://muse.ai URL"), true);
+        showToast("Please enter a valid https://muse.ai URL", true);
         return;
       }
       const title = deriveSpaceTitle(norm, m.titleDraft);
@@ -11356,13 +12074,13 @@ function bindEvents(): void {
           sourceAccountId: snapshot?.activeAccountId || undefined,
         })
       );
-      showToast(bi(`已将「${title}」钉到群聊顶栏`, `Pinned "${title}" to group`));
+      showToast(`Pinned "${title}" to group`);
       void openModal(null);
     });
     document.getElementById("btn-unbind-group-space")?.addEventListener("click", () => {
       if (!m.groupId) return;
       setGroupBoundSpace(m.groupId, null);
-      showToast(bi("已解除群聊共享空间绑定", "Unpinned group Shared Space"));
+      showToast("Unpinned group Shared Space");
       void openModal(null);
     });
     document.querySelectorAll<HTMLElement>("[data-handoff-draft-acc]").forEach((btn) => {
@@ -11371,13 +12089,13 @@ function bindEvents(): void {
         const accId = btn.dataset.handoffDraftAcc!;
         const norm = normalizeMuseSpaceUrl(m.urlDraft);
         if (!norm) {
-          showToast(bi("请先填入有效的 https://muse.ai 链接", "Enter a valid https://muse.ai URL first"), true);
+          showToast("Enter a valid https://muse.ai URL first", true);
           return;
         }
         void runAction(async () => {
           await api.openAccountUrl(accId, norm);
           await openModal(null);
-        }, bi("已在目标账号隔离容器内打开空间", "Opened space in target account"));
+        }, "Opened space in target account");
       };
     });
     document.querySelectorAll<HTMLElement>("[data-open-space-acc]").forEach((btn) => {
@@ -11387,7 +12105,7 @@ function bindEvents(): void {
         void runAction(async () => {
           await api.openAccountUrl(accId, url);
           await openModal(null);
-        }, bi("已在目标账号隔离容器内打开空间", "Opened space in target account"));
+        }, "Opened space in target account");
       };
     });
     document.querySelectorAll<HTMLElement>("[data-pick-group-space-url]").forEach((btn) => {
@@ -11396,7 +12114,7 @@ function bindEvents(): void {
         const url = btn.dataset.pickGroupSpaceUrl!;
         const title = btn.dataset.pickGroupSpaceTitle || deriveSpaceTitle(url);
         setGroupBoundSpace(m.groupId, { title, url, updatedAtMs: Date.now() });
-        showToast(bi(`已将「${title}」钉到群聊顶栏`, `Pinned "${title}" to group`));
+        showToast(`Pinned "${title}" to group`);
         void openModal(null);
       };
     });
@@ -11466,7 +12184,7 @@ function bindEvents(): void {
           m.memberRoles = {};
         } else {
           m.templateId = tpl.id;
-          m.name = pickLocaleField(tpl.nameZh, tpl.nameEn);
+          m.name = tpl.name;
           m.workflowMode = tpl.workflowMode;
           m.sharedContext = tpl.sharedContext;
           const mapped: Record<string, string> = {};
@@ -11576,12 +12294,12 @@ function bindEvents(): void {
           const ClipboardItemCtor = (window as unknown as { ClipboardItem?: typeof ClipboardItem }).ClipboardItem;
           if (ClipboardItemCtor && navigator.clipboard?.write) {
             await navigator.clipboard.write([new ClipboardItemCtor({ "image/png": blob })]);
-            showToast(bi("已复制高清长图到剪贴板", "PNG copied to clipboard"));
+            showToast("PNG copied to clipboard");
           } else {
-            showToast(bi("当前环境不支持直接复制图片，请点击「保存 PNG」", "Clipboard image write unavailable — use Save PNG"), true);
+            showToast("Clipboard image write unavailable — use Save PNG", true);
           }
         } catch {
-          showToast(bi("复制图片失败，请点击「保存 PNG」直接保存", "Copy failed — use Save PNG instead"), true);
+          showToast("Copy failed — use Save PNG instead", true);
         }
       })();
     });
@@ -11645,7 +12363,7 @@ function bindEvents(): void {
         });
         m.name = "";
         render();
-      }, "已添加外部 Agent");
+      }, "External agent added");
     });
   }
 
@@ -11708,7 +12426,7 @@ function bindEvents(): void {
           memberRoles,
         });
         await openModal(null);
-      }, "已保存群聊知识与技能");
+      }, "Group knowledge & skills saved");
     });
   }
 
@@ -11726,7 +12444,7 @@ function bindEvents(): void {
           content: (document.getElementById("m-sk-content") as HTMLTextAreaElement).value,
         });
         await openModal(null);
-      }, "已保存 Skill");
+      }, "Skill saved");
     });
   }
 
@@ -11783,7 +12501,7 @@ function bindEvents(): void {
       void runAction(async () => {
         try {
           const res = await api.warmupAccounts();
-          showToast(bi(`已完成 ${res.warmedCount} 个账号容器预热`, `Warmed up ${res.warmedCount} account container(s)`));
+          showToast(`Warmed up ${res.warmedCount} account container(s)`);
         } finally {
           warmupInProgress = false;
           render();
@@ -11796,12 +12514,12 @@ function bindEvents(): void {
       const checked = (ev.target as HTMLInputElement).checked;
       void runAction(
         () => api.updateSettings({ autoWarmupOnStart: checked }),
-        checked ? bi("已开启启动时自动预热账号容器", "Auto-warmup on startup enabled") : bi("已关闭启动时自动预热", "Auto-warmup on startup disabled")
+        checked ? "Auto-warmup on startup enabled" : "Auto-warmup on startup disabled"
       );
     });
     document.getElementById("btn-ml-refresh")?.addEventListener("click", () => {
       void ensureMuseLinkStatus(true);
-      showToast(bi("正在重新检测本机 MuseLink 状态…", "Re-checking MuseLink…"));
+      showToast("Re-checking MuseLink…");
     });
     document.getElementById("btn-ml-open-repo")?.addEventListener("click", () => {
       void api.openExternalUrl(museLinkDetectCache?.repoUrl || MUSELINK_REPO_URL);
@@ -11816,12 +12534,12 @@ function bindEvents(): void {
       const tokVal = ((document.getElementById("inp-ml-token") as HTMLInputElement | null)?.value || "").trim();
       if (!accId) return;
       if (urlVal && !/^https?:\/\//i.test(urlVal)) {
-        showToast(bi("连接器地址需以 https:// 或 http:// 开头", "Connector URL must start with https:// or http://"), true);
+        showToast("Connector URL must start with https:// or http://", true);
         return;
       }
       saveMuseLinkBinding(accId, urlVal, tokVal);
       render();
-      showToast(bi("已保存该账号的 MuseLink 连接器备忘", "Saved MuseLink connector memo"));
+      showToast("Saved MuseLink connector memo");
     });
     document.querySelectorAll<HTMLElement>("[data-mc-subtab]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -11837,19 +12555,19 @@ function bindEvents(): void {
       const b = loadMuseLinkBindings()[museLinkSelectedAccountId];
       if (!b?.connectorUrl) return;
       navigator.clipboard?.writeText(b.connectorUrl).catch(() => {});
-      showToast(bi("已复制连接器地址", "Copied connector URL"));
+      showToast("Copied connector URL");
     });
     document.getElementById("btn-ml-copy-token")?.addEventListener("click", () => {
       const b = loadMuseLinkBindings()[museLinkSelectedAccountId];
       if (!b?.tokenHint) return;
       navigator.clipboard?.writeText(b.tokenHint).catch(() => {});
-      showToast(bi("已复制 Token 备忘", "Copied token memo"));
+      showToast("Copied token memo");
     });
     document.getElementById("btn-ml-del-bind")?.addEventListener("click", () => {
       if (!museLinkSelectedAccountId) return;
       deleteMuseLinkBinding(museLinkSelectedAccountId);
       render();
-      showToast(bi("已清除该账号的连接器备忘", "Cleared connector memo"));
+      showToast("Cleared connector memo");
     });
     document.getElementById("btn-mcp-gw-toggle")?.addEventListener("click", () => {
       const nextEnabled = !mcpGatewayStatusCache?.enabled;
@@ -11858,13 +12576,13 @@ function bindEvents(): void {
       void runAction(async () => {
         mcpGatewayStatusCache = await api.updateMcpGatewayConfig({ enabled: nextEnabled, port });
         render();
-      }, nextEnabled ? bi("已开启本地 MCP 直连网关", "Local MCP Gateway enabled") : bi("已关闭本地 MCP 直连网关", "Local MCP Gateway disabled"));
+      }, nextEnabled ? "Local MCP Gateway enabled" : "Local MCP Gateway disabled");
     });
     document.getElementById("btn-mcp-gw-save-port")?.addEventListener("click", () => {
       const portEl = document.getElementById("inp-mcp-gw-port") as HTMLInputElement | null;
       const port = Math.floor(Number(portEl?.value || DEFAULT_MCP_GATEWAY_PORT));
       if (!Number.isFinite(port) || port < 1024 || port > 65535) {
-        showToast(bi("端口需在 1024–65535 之间", "Port must be between 1024 and 65535"), true);
+        showToast("Port must be between 1024 and 65535", true);
         return;
       }
       void runAction(async () => {
@@ -11872,28 +12590,28 @@ function bindEvents(): void {
           port,
         });
         render();
-      }, bi(`已保存端口 ${port}`, `Saved port ${port}`));
+      }, `Saved port ${port}`);
     });
     document.getElementById("btn-mcp-rotate-token")?.addEventListener("click", () => {
       void runAction(async () => {
         mcpGatewayStatusCache = await api.rotateMcpGatewayToken();
         render();
-      }, bi("已重置网关 Token，请同步更新外部工具配置", "Gateway token rotated"));
+      }, "Gateway token rotated");
     });
     document.getElementById("btn-mcp-copy-claude")?.addEventListener("click", () => {
       if (!mcpGatewayStatusCache?.token) return;
       navigator.clipboard?.writeText(buildClaudeCodeMcpCommand(mcpGatewayStatusCache.port, mcpGatewayStatusCache.token)).catch(() => {});
-      showToast(bi("已复制 Claude Code 接入命令", "Copied Claude Code MCP command"));
+      showToast("Copied Claude Code MCP command");
     });
     document.getElementById("btn-mcp-copy-cursor")?.addEventListener("click", () => {
       if (!mcpGatewayStatusCache?.token) return;
       navigator.clipboard?.writeText(buildCursorMcpJson(mcpGatewayStatusCache.port, mcpGatewayStatusCache.token)).catch(() => {});
-      showToast(bi("已复制 Cursor mcp.json 配置", "Copied Cursor mcp.json"));
+      showToast("Copied Cursor mcp.json");
     });
     document.getElementById("btn-mcp-copy-codex")?.addEventListener("click", () => {
       if (!mcpGatewayStatusCache?.token) return;
       navigator.clipboard?.writeText(buildCodexMcpToml(mcpGatewayStatusCache.port, mcpGatewayStatusCache.token)).catch(() => {});
-      showToast(bi("已复制 Codex config.toml 配置", "Copied Codex config.toml"));
+      showToast("Copied Codex config.toml");
     });
     const currentLb = () => ({
       enabled: Boolean(snapshot?.settings.localBridge?.enabled),
@@ -11906,7 +12624,7 @@ function bindEvents(): void {
       next.enabled = !next.enabled;
       void runAction(
         () => api.updateSettings({ localBridge: next }),
-        next.enabled ? bi("已开启本机电脑桥接", "Local Computer Bridge enabled") : bi("已关闭本机电脑桥接", "Local Computer Bridge disabled")
+        next.enabled ? "Local Computer Bridge enabled" : "Local Computer Bridge disabled"
       );
     });
     document.getElementById("cb-lb-auto-read")?.addEventListener("change", (e) => {
@@ -11925,7 +12643,7 @@ function bindEvents(): void {
         if (!picked?.path) return;
         const next = currentLb();
         if (!next.allowedDirs.includes(picked.path)) next.allowedDirs.push(picked.path);
-        await runAction(() => api.updateSettings({ localBridge: next }), bi("已添加白名单目录", "Whitelisted folder added"));
+        await runAction(() => api.updateSettings({ localBridge: next }), "Whitelisted folder added");
       })();
     });
     document.querySelectorAll<HTMLElement>("[data-lb-remove-dir]").forEach((btn) => {
@@ -11933,23 +12651,23 @@ function bindEvents(): void {
         const targetDir = btn.dataset.lbRemoveDir || "";
         const next = currentLb();
         next.allowedDirs = next.allowedDirs.filter((d) => d !== targetDir);
-        void runAction(() => api.updateSettings({ localBridge: next }), bi("已移除白名单目录", "Folder removed"));
+        void runAction(() => api.updateSettings({ localBridge: next }), "Folder removed");
       };
     });
     document.getElementById("btn-lb-mount-active")?.addEventListener("click", () => {
       const activeId = snapshot?.activeAccountId;
       if (!activeId) {
-        showToast(bi("请先在工作台选中一个 Muse 账号", "Select a Muse account first"), true);
+        showToast("Select a Muse account first", true);
         return;
       }
-      const promptText = buildLocalBridgeSystemPrompt(currentLb(), resolvedUiLang() !== "zh-CN");
+      const promptText = buildLocalBridgeSystemPrompt(currentLb());
       void (async () => {
         await runAction(() => api.setSection("accounts"));
         const res = await api.injectTextToAccount(activeId, promptText, true);
         showToast(
           res?.ok
-            ? bi("已将本机电脑桥接协议挂载到当前 Muse 对话，直接吩咐它干活即可", "Mounted Local Bridge into active Muse chat")
-            : res?.error || bi("挂载失败，请确认当前账号页面已加载", "Failed to mount into active Muse chat"),
+            ? "Mounted Local Bridge into active Muse chat"
+            : res?.error || "Failed to mount into active Muse chat",
           !res?.ok
         );
       })();
@@ -11960,7 +12678,7 @@ function bindEvents(): void {
         const st = await api.getMuseCodeStatus();
         if (snapshot) snapshot.museCodeStatus = st;
         render();
-      }, bi("已刷新 Muse Code 本机配置状态", "Refreshed Muse Code status"));
+      }, "Refreshed Muse Code status");
     });
     document.getElementById("btn-mc-open-file")?.addEventListener("click", () => {
       void runAction(() => api.openMuseCodeSettingsFile());
@@ -11979,7 +12697,7 @@ function bindEvents(): void {
       const cmd = (e.currentTarget as HTMLElement).dataset.installCmd || "";
       if (cmd) {
         navigator.clipboard?.writeText(cmd).catch(() => {});
-        showToast(bi("已复制 Muse Code 安装命令，去终端粘贴执行即可", "Copied Muse Code install command"));
+        showToast("Copied Muse Code install command");
       }
     });
     document.querySelectorAll<HTMLElement>("[data-mc-preset]").forEach((el) => {
@@ -12000,7 +12718,7 @@ function bindEvents(): void {
     document.querySelectorAll<HTMLElement>("[data-mc-del]").forEach((el) => {
       el.onclick = () => {
         const id = el.dataset.mcDel!;
-        void runAction(() => api.deleteMuseCodeProvider(id), bi("已删除供应商", "Provider deleted"));
+        void runAction(() => api.deleteMuseCodeProvider(id), "Provider deleted");
       };
     });
     document.querySelectorAll<HTMLElement>("[data-mc-test]").forEach((el) => {
@@ -12031,7 +12749,7 @@ function bindEvents(): void {
               apiKey: rec.apiKey,
               model: rec.model || rec.availableModels[0] || "gpt-4.1",
             }),
-          bi(`已将「${rec.name}」同步到群聊室外部成员`, `Synced "${rec.name}" to Group Chat agents`)
+          `Synced "${rec.name}" to Group Chat agents`
         );
       };
     });
@@ -12054,15 +12772,15 @@ function bindEvents(): void {
       const summary = aggregateUsageLedger(snapshot?.usageLedger, usageRange);
       const csv = usageSummaryToCsv(summary);
       navigator.clipboard?.writeText(csv).catch(() => {});
-      showToast(bi("已复制当前范围的 CSV 用量报表到剪贴板", "Copied usage CSV report to clipboard"));
+      showToast("Copied usage CSV report to clipboard");
     });
     document.getElementById("btn-usage-copy-json")?.addEventListener("click", () => {
       const summary = aggregateUsageLedger(snapshot?.usageLedger, usageRange);
       navigator.clipboard?.writeText(JSON.stringify(summary, null, 2)).catch(() => {});
-      showToast(bi("已复制当前范围的 JSON 用量数据到剪贴板", "Copied usage JSON to clipboard"));
+      showToast("Copied usage JSON to clipboard");
     });
     document.getElementById("btn-usage-reset")?.addEventListener("click", () => {
-      if (!confirm(bi("确认清空全部本地用量统计记录吗？此操作不可撤销。", "Reset all local usage analytics? This cannot be undone."))) {
+      if (!confirm("Reset all local usage analytics? This cannot be undone.")) {
         return;
       }
       void runAction(() => api.resetUsageStats("all"));
@@ -12162,7 +12880,7 @@ function bindEvents(): void {
           availableModels: m.availableModels,
         });
         await openModal(null);
-      }, bi("已保存 Muse Code 供应商", "Saved Muse Code provider"));
+      }, "Saved Muse Code provider");
     });
   }
 }
@@ -12262,17 +12980,17 @@ function setupNativeWindowInteractions(): void {
     }
     if (e.key === "=" || e.key === "+") {
       e.preventDefault();
-      void api.setActiveMuseZoom(0.1).then((r) => showToast(`${bi("页面缩放", "Zoom")}: ${r.zoomPercent}%`));
+      void api.setActiveMuseZoom(0.1).then((r) => showToast(`Zoom: ${r.zoomPercent}%`));
       return;
     }
     if (e.key === "-") {
       e.preventDefault();
-      void api.setActiveMuseZoom(-0.1).then((r) => showToast(`${bi("页面缩放", "Zoom")}: ${r.zoomPercent}%`));
+      void api.setActiveMuseZoom(-0.1).then((r) => showToast(`Zoom: ${r.zoomPercent}%`));
       return;
     }
     if (e.key === "0") {
       e.preventDefault();
-      void api.setActiveMuseZoom(0).then((r) => showToast(`${bi("页面缩放", "Zoom")}: ${r.zoomPercent}%`));
+      void api.setActiveMuseZoom(0).then((r) => showToast(`Zoom: ${r.zoomPercent}%`));
       return;
     }
     if (e.key === "\\" || e.key === "|") {
@@ -12328,9 +13046,9 @@ function patchUpdateProgressInPlace(next: ManagerSnapshot): boolean {
     el.textContent = `${pct}%`;
   });
   document.querySelectorAll<HTMLElement>("[data-upd-progress-msg]").forEach((el) => {
-    el.textContent = nextUpd.message || "正在自动更新…";
+    el.textContent = nextUpd.message || "Auto-updating…";
   });
-  const updatingLabel = bi("更新中", "Updating");
+  const updatingLabel = "Updating";
   const topPill = document.getElementById("btn-open-update-modal");
   if (topPill) topPill.innerHTML = `${ICO.download} ${updatingLabel} ${pct}%`;
   const setBtn = document.getElementById("btn-open-update-modal-settings");
@@ -12368,7 +13086,7 @@ function patchDownloadProgressInPlace(next: ManagerSnapshot): boolean {
     if (itemMeta) {
       itemMeta.textContent = hasTot
         ? `${formatDownloadSize(d.receivedBytes)} / ${formatDownloadSize(d.totalBytes)} (${pct}%)`
-        : `${formatDownloadSize(d.receivedBytes)} · 下载中…`;
+        : `${formatDownloadSize(d.receivedBytes)} · Downloading…`;
     }
     const itemBar = document.querySelector<HTMLElement>(`[data-dl-item-bar="${safeDlId}"]`);
     if (itemBar) {

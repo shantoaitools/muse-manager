@@ -1597,9 +1597,336 @@ input, textarea, select {
   100% { transform: scale(1.45); opacity: 0; }
 }
 
+/* ==================== Mobile Transfer & Skills ==================== */
+.header-actions .btn.sm {
+  padding: 6px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.transfer-banner {
+  flex-shrink: 0;
+  margin: 8px 12px 0;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(0, 88, 214, 0.25);
+  background: var(--primary-soft);
+  color: var(--text);
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.transfer-banner.error {
+  border-color: rgba(220, 38, 38, 0.30);
+  background: var(--danger-bg);
+}
+.transfer-banner-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.transfer-banner-main .pulse-dot {
+  margin-top: 6px;
+  color: var(--primary);
+}
+.transfer-banner-text { min-width: 0; overflow-wrap: anywhere; }
+.transfer-banner-sub {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.picker-hint {
+  padding: 0 16px 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-sub);
+}
+.picker-search-wrap { padding: 0 12px 8px; }
+.picker-search {
+  width: 100%;
+  border-radius: 13px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  padding: 10px 12px;
+  outline: none;
+}
+.picker-search:focus { border-color: var(--primary); background: var(--surface); }
+.picker-foot {
+  padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.picker-foot-spacer { flex: 1; }
+.picker-count { font-size: 12.5px; color: var(--text-muted); }
+
+.skill-item { cursor: pointer; }
+.skill-item.disabled { opacity: 0.55; cursor: not-allowed; }
+.skill-check {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  accent-color: var(--primary);
+}
+.skill-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.composer-skills-btn {
+  width: auto;
+  padding: 0 8px;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.composer-skills-btn:disabled { opacity: 0.48; }
+.composer-input { min-width: 0; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* ==================== Muse Network ==================== */
+.bottom-tabbar { grid-template-columns: repeat(5, 1fr); }
+.tabbar-btn { font-size: 10px; }
+.tabbar-btn span:last-child { text-align: center; line-height: 1.15; }
+
+.network-card-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 3px;
+}
+.network-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-bottom: 12px;
+}
+.network-controls .transfer-banner { flex-basis: 100%; margin: 2px 0 0; }
+.network-section { margin-top: 12px; }
+.network-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 16px 2px 10px;
+}
+.network-section-head h2 { margin: 0; font-size: 16.5px; font-weight: 700; }
+
+.network-member-list { display: flex; flex-direction: column; gap: 12px; }
+.network-member-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.network-member-sub {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
+
+.network-task-list { display: flex; flex-direction: column; gap: 10px; }
+.network-task-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 13px 14px;
+  box-shadow: var(--shadow-sm);
+}
+.network-task-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.network-task-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.network-task-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+}
+.network-task-instructions {
+  font-size: 13.5px;
+  color: var(--text-sub);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-top: 8px;
+}
+.network-task-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 11px;
+}
+.network-details { margin-top: 9px; }
+.network-details summary {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--primary);
+  cursor: pointer;
+  padding: 2px 0;
+}
+.network-result {
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+  background: var(--surface-2);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-top: 6px;
+}
+.network-result.error { background: var(--danger-bg); color: var(--danger); }
+.network-result pre {
+  margin: 8px 0 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.06);
+  overflow-x: auto;
+  font-size: 12.5px;
+}
+@media (prefers-color-scheme: dark) {
+  .network-result pre { background: rgba(255, 255, 255, 0.08); }
+}
+
+.network-activity-list { display: flex; flex-direction: column; gap: 8px; }
+.network-activity-row {
+  display: flex;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--text-sub);
+  overflow-wrap: anywhere;
+}
+.network-activity-time {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  min-width: 86px;
+  padding-top: 1px;
+}
+
+/* Editor sheets scroll their body so long member/task forms stay usable */
+.switcher-sheet.network-sheet { max-height: 92dvh; }
+.network-sheet-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 16px 14px;
+}
+.network-editor-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-sub);
+  margin: 6px 0 8px;
+}
+.network-editor-member {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 10px 12px;
+  margin-bottom: 9px;
+  background: var(--surface);
+}
+.network-editor-member.selected { border-color: rgba(0, 88, 214, 0.35); }
+.network-editor-member-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+.network-editor-member-fields { margin-top: 11px; }
+.network-editor-member-fields .field { margin-bottom: 9px; }
+.network-editor-inline {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.network-editor-inline .btn { margin-bottom: 9px; }
+.network-select {
+  width: 100%;
+  border-radius: 13px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  padding: 10px 12px;
+  outline: none;
+}
+.network-select:focus { border-color: var(--primary); background: var(--surface); }
+.network-dep-list { display: flex; flex-direction: column; gap: 4px; }
+
+/* Skill picker sits above the editor sheet it was opened from */
+.network-skill-backdrop { z-index: 55; }
+.switcher-sheet.network-skill-sheet { z-index: 60; }
+
+/* ---- Presentation polish: entry + press motion (Change #8) ----
+   The toast element is created fresh on each showToast(), and sheets are
+   mounted on open, so these entry animations play once per appearance and
+   never replay on re-render. Transform/opacity only. */
+@keyframes toastSlideIn {
+  from { opacity: 0; transform: translate(-50%, -10px) scale(0.97); }
+  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+.toast {
+  animation: toastSlideIn 240ms var(--ease-out);
+}
+.switcher-sheet {
+  animation: sheetSlideUp 280ms var(--ease-out);
+}
+.network-task-card,
+.network-editor-member,
+.card,
+.group-card {
+  transition: border-color 160ms var(--ease-out), box-shadow 180ms var(--ease-out), transform 160ms var(--ease-out);
+}
+.tabbar-btn {
+  transition: transform 120ms var(--ease-out), color 140ms var(--ease-out), background 140ms var(--ease-out);
+}
+@media (hover: hover) {
+  .network-task-card:hover,
+  .card:hover,
+  .group-card:hover {
+    transform: translateY(-1px);
+    box-shadow: var(--shadow-md);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .toast,
+  .switcher-sheet {
+    animation: none !important;
+  }
+  .network-task-card:hover,
+  .card:hover,
+  .group-card:hover {
+    transform: none !important;
   }
 }

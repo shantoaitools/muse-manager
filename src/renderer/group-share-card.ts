@@ -64,10 +64,10 @@ export function selectShareMessages(
 }
 
 function workflowModeLabel(mode: string): string {
-  if (mode === "commander") return "指挥官模式";
-  if (mode === "review") return "评审流水线";
-  if (mode === "a2a_relay") return "A2A 接力";
-  return "并行讨论";
+  if (mode === "commander") return "Commander Mode";
+  if (mode === "review") return "Review Pipeline";
+  if (mode === "a2a_relay") return "A2A Relay";
+  return "Parallel Discussion";
 }
 
 function ellipsizeLine(s: string): string {
@@ -148,7 +148,7 @@ export async function renderGroupShareCard(opts: ShareCardOptions): Promise<Shar
   const selection = selectShareMessagesWithMeta(group, scope);
   const messages = selection.messages;
   if (messages.length === 0) {
-    throw new Error("当前群聊暂无可导出的消息");
+    throw new Error("No messages to export in this group chat yet");
   }
 
   const W = 760;
@@ -194,7 +194,7 @@ export async function renderGroupShareCard(opts: ShareCardOptions): Promise<Shar
   measureCanvas.width = W;
   measureCanvas.height = 100;
   const mctx = measureCanvas.getContext("2d");
-  if (!mctx) throw new Error("当前环境无法初始化画布渲染上下文");
+  if (!mctx) throw new Error("Could not initialize the canvas rendering context in this environment");
   const bodyFont = '400 14.5px -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif';
   const boldFont = '700 14px -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif';
   const smallFont = '500 12px -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif';
@@ -210,13 +210,13 @@ export async function renderGroupShareCard(opts: ShareCardOptions): Promise<Shar
 
   const items: LayoutItem[] = [];
   for (const msg of messages) {
-    const senderRaw = msg.role === "user" ? "提问" : msg.senderName;
+    const senderRaw = msg.role === "user" ? "Question" : msg.senderName;
     const senderLabel = redactEmails ? redactSensitiveText(senderRaw) : senderRaw;
     const bodyRaw = redactEmails ? redactSensitiveText(msg.content || "") : msg.content || "";
     const quoteRaw = msg.quote
       ? redactEmails
-        ? redactSensitiveText(`回复 ${msg.quote.senderName}：${msg.quote.snippet}`)
-        : `回复 ${msg.quote.senderName}：${msg.quote.snippet}`
+        ? redactSensitiveText(`Reply to ${msg.quote.senderName}: ${msg.quote.snippet}`)
+        : `Reply to ${msg.quote.senderName}: ${msg.quote.snippet}`
       : "";
 
     mctx.font = smallFont;
@@ -269,7 +269,7 @@ export async function renderGroupShareCard(opts: ShareCardOptions): Promise<Shar
   canvas.width = W * effDpr;
   canvas.height = totalH * effDpr;
   const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("长图画布超出内存上限，请切换为「仅最后一轮」后重试");
+  if (!ctx) throw new Error("Long-image canvas exceeds the memory limit; switch to Last Round Only and retry");
   ctx.scale(effDpr, effDpr);
 
   // Background
@@ -305,15 +305,15 @@ export async function renderGroupShareCard(opts: ShareCardOptions): Promise<Shar
 
   const countLabel =
     selection.omittedEarlierCount > 0 || fit.omittedOverflowCount > 0
-      ? `展示 ${fit.renderedCount}/${selection.totalEligibleCount} 条`
-      : `共 ${fit.renderedCount} 条`;
-  const metaLine = `${workflowModeLabel(group.workflowMode)} · ${group.members.length} 位协作专家 · ${countLabel} · ${new Date().toLocaleDateString("zh-CN")}`;
+      ? `Showing ${fit.renderedCount}/${selection.totalEligibleCount} messages`
+      : `${fit.renderedCount} messages total`;
+  const metaLine = `${workflowModeLabel(group.workflowMode)} · ${group.members.length} collaborating experts · ${countLabel} · ${new Date().toLocaleDateString("en-US")}`;
   ctx.font = smallFont;
   ctx.fillStyle = pal.sub;
   ctx.fillText(metaLine, PAD + 22, y + 62);
 
   // Right badge
-  const badgeText = "Muse Switcher";
+  const badgeText = "Muse Manager";
   ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
   const bw = ctx.measureText(badgeText).width + 20;
   drawRoundedRect(ctx, PAD + CARD_W - bw - 20, y + 20, bw, 24, 999);
@@ -339,7 +339,7 @@ export async function renderGroupShareCard(opts: ShareCardOptions): Promise<Shar
 
   if (selection.omittedEarlierCount > 0) {
     drawNoticeBanner(
-      `已省略更早的 ${selection.omittedEarlierCount} 条消息（仅保留最近 ${messages.length} 条，共 ${selection.totalEligibleCount} 条）`
+      `Omitted ${selection.omittedEarlierCount} earlier message(s) (keeping the latest ${messages.length} of ${selection.totalEligibleCount})`
     );
   }
 
@@ -418,8 +418,8 @@ export async function renderGroupShareCard(opts: ShareCardOptions): Promise<Shar
   if (fit.hasBottomNotice && fit.omittedOverflowCount > 0) {
     const overflowNotice =
       scope === "all"
-        ? `受单张长图高度上限（10,000px）限制，后续 ${fit.omittedOverflowCount} 条消息未绘入，可尝试切换「仅最后一轮」减少内容`
-        : `受单张长图高度上限（10,000px）限制，本轮后续 ${fit.omittedOverflowCount} 条消息未绘入`;
+        ? `Limited by the single long-image height cap (10,000px); ${fit.omittedOverflowCount} later message(s) were not drawn. Try Last Round Only to reduce content`
+        : `Limited by the single long-image height cap (10,000px); ${fit.omittedOverflowCount} later message(s) in this round were not drawn`;
     drawNoticeBanner(overflowNotice);
   }
 
@@ -427,15 +427,15 @@ export async function renderGroupShareCard(opts: ShareCardOptions): Promise<Shar
   const footY = totalH - PAD - 12;
   ctx.font = '500 12px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
   ctx.fillStyle = pal.sub;
-  ctx.fillText("Generated by Muse Switcher · 多号群聊协作", PAD + 6, footY);
-  const rightMark = "museswitcher.org";
+  ctx.fillText("Generated by Muse Manager · Multi-Account Group Collaboration", PAD + 6, footY);
+  const rightMark = "Muse Manager";
   const rw = ctx.measureText(rightMark).width;
   ctx.fillStyle = pal.accent;
   ctx.fillText(rightMark, PAD + CARD_W - rw - 6, footY);
 
   const dataUrl = canvas.toDataURL("image/png");
   if (!dataUrl.startsWith("data:image/png;base64,") || dataUrl.length <= 64) {
-    throw new Error("长图导出失败（内容过长），请切换为「仅最后一轮」后重试");
+    throw new Error("Long-image export failed (content too long); switch to Last Round Only and retry");
   }
   return {
     dataUrl,

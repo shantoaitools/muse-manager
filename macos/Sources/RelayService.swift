@@ -181,7 +181,7 @@ final class RelayService: @unchecked Sendable {
           self.tearDownRemoteWsLocked()
           self.state.remoteConnected = false
           self.state.connectedPeers = 0
-          self.state.error = "网络已断开，等待网络恢复后自动重连…"
+          self.state.error = "Network disconnected; will reconnect automatically when it recovers…"
           self.publishStateLocked()
         }
         return
@@ -293,7 +293,7 @@ final class RelayService: @unchecked Sendable {
   private func startLanServerLocked() {
     let portVal = UInt16(clamping: max(1024, min(65535, config.port)))
     guard let nwPort = NWEndpoint.Port(rawValue: portVal) else {
-      state.error = "端口无效：\(config.port)"
+      state.error = "Invalid port: \(config.port)"
       return
     }
     let params = NWParameters.tcp
@@ -319,7 +319,7 @@ final class RelayService: @unchecked Sendable {
           self.publishStateLocked()
         case .failed(let err):
           self.state.running = false
-          self.state.error = "局域网服务异常（\(err.localizedDescription)），正在自动恢复…"
+          self.state.error = "LAN service error (\(err.localizedDescription)); recovering automatically…"
           self.publishStateLocked()
           self.scheduleLanRestartLocked()
         default:
@@ -334,7 +334,7 @@ final class RelayService: @unchecked Sendable {
       nwListener.start(queue: queue)
     } catch {
       state.running = false
-      state.error = "无法监听端口 \(portVal)：\(error.localizedDescription)"
+      state.error = "Could not listen on port \(portVal): \(error.localizedDescription)"
       scheduleLanRestartLocked()
     }
   }
@@ -474,6 +474,7 @@ final class RelayService: @unchecked Sendable {
     if host == "museswitcher.org"
       || host == "www.museswitcher.org"
       || host == "lucaisgrowing.github.io"
+      || host == "shantoaitoolsforsmartwork.github.io"
       || host == "localhost"
       || host == "127.0.0.1"
     {
@@ -513,7 +514,7 @@ final class RelayService: @unchecked Sendable {
       let auth = headers["authorization"] ?? ""
       let expected = "Bearer \(config.token)"
       guard constantTimeEquals(auth, expected) else {
-        let errJson = Data("{\"ok\":false,\"error\":\"未授权或配对令牌已重置\"}".utf8)
+        let errJson = Data("{\"ok\":false,\"error\":\"Unauthorized or pairing token has been reset\"}".utf8)
         sendHttp(conn: conn, status: "401 Unauthorized", contentType: "application/json; charset=utf-8", body: errJson, corsOrigin: corsOrigin)
         return
       }
@@ -521,7 +522,7 @@ final class RelayService: @unchecked Sendable {
         let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
         let rpcMethod = obj["method"] as? String
       else {
-        let errJson = Data("{\"ok\":false,\"error\":\"请求 JSON 格式错误\"}".utf8)
+        let errJson = Data("{\"ok\":false,\"error\":\"Malformed request JSON\"}".utf8)
         sendHttp(conn: conn, status: "400 Bad Request", contentType: "application/json; charset=utf-8", body: errJson, corsOrigin: corsOrigin)
         return
       }
@@ -535,7 +536,7 @@ final class RelayService: @unchecked Sendable {
         var payload: [String: Any] = ["ok": res.ok]
         if let d = res.data { payload["data"] = d }
         if let e = res.error { payload["error"] = e }
-        let outData = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":false,\"error\":\"序列化失败\"}".utf8)
+        let outData = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":false,\"error\":\"Serialization failed\"}".utf8)
         self.queue.async {
           self.sendHttp(conn: conn, status: "200 OK", contentType: "application/json; charset=utf-8", body: outData, corsOrigin: corsOrigin)
         }
@@ -668,23 +669,23 @@ final class RelayService: @unchecked Sendable {
     guard let norm = normalizeRelayBaseUrl(rawUrl) else {
       steps.append([
         "id": "format",
-        "label": "中继地址格式",
+        "label": "Relay address format",
         "ok": false,
-        "detail": "地址格式不正确，请填写如 wss://muse-switcher-relay.xxx.workers.dev",
+        "detail": "Incorrect address format. Enter something like wss://muse-manager-relay.xxx.workers.dev",
       ])
       return [
         "ok": false,
         "normalizedUrl": "",
-        "summary": "中继地址格式无效",
-        "hint": "请填写 Cloudflare Worker 部署完成后显示的 workers.dev 域名（支持直接粘贴 https:// 或 wss://）。",
+        "summary": "Invalid relay address format",
+        "hint": "Enter the workers.dev domain shown after deploying the Cloudflare Worker (pasting https:// or wss:// directly is supported).",
         "steps": steps,
       ]
     }
     steps.append([
       "id": "format",
-      "label": "中继地址格式",
+      "label": "Relay address format",
       "ok": true,
-      "detail": "已规范化为 \(norm.wsBase)",
+      "detail": "Normalized to \(norm.wsBase)",
     ])
 
     // Step 2: HTTP /health reachability
@@ -697,8 +698,8 @@ final class RelayService: @unchecked Sendable {
     defer { session.invalidateAndCancel() }
 
     guard let healthUrl = URL(string: healthUrlStr) else {
-      steps.append(["id": "health", "label": "中继服务可达性 (/health)", "ok": false, "detail": "无法构建检测链接"])
-      return ["ok": false, "normalizedUrl": norm.wsBase, "summary": "中继检测失败", "hint": "请检查地址拼写", "steps": steps]
+      steps.append(["id": "health", "label": "Relay service reachability (/health)", "ok": false, "detail": "Could not build the check URL"])
+      return ["ok": false, "normalizedUrl": norm.wsBase, "summary": "Relay check failed", "hint": "Check the address spelling", "steps": steps]
     }
 
     var supportsHeaderAuth = true
@@ -715,56 +716,56 @@ final class RelayService: @unchecked Sendable {
         supportsHeaderAuth = authHeaderCap || workerVersion >= 2
         steps.append([
           "id": "health",
-          "label": "中继服务可达性 (/health)",
+          "label": "Relay service reachability (/health)",
           "ok": true,
           "ms": ms,
           "detail": supportsHeaderAuth
-            ? "已检测到 Muse Switcher 中继服务 v\(workerVersion)（\(ms)ms，支持 Header 鉴权）"
-            : "已检测到旧版 v1 中继 Worker（\(ms)ms，建议执行 npx wrangler deploy 升级至 v2）",
+            ? "Detected Muse Manager relay service v\(workerVersion) (\(ms)ms, header auth supported)"
+            : "Detected a legacy v1 relay Worker (\(ms)ms); run npx wrangler deploy to upgrade to v2",
         ])
       } else if statusCode == 404 {
         steps.append([
           "id": "health",
-          "label": "中继服务可达性 (/health)",
+          "label": "Relay service reachability (/health)",
           "ok": false,
           "ms": ms,
-          "detail": "返回 HTTP 404（未找到中继路由）",
+          "detail": "Returned HTTP 404 (relay route not found)",
         ])
         return [
           "ok": false,
           "normalizedUrl": norm.wsBase,
-          "summary": "该域名上未部署 Muse 中继服务（HTTP 404）",
-          "hint": "请确认已进入仓库的 relay-worker 目录执行 npx wrangler deploy，而不是在根目录或 Cloudflare Pages 部署。",
+          "summary": "No Muse relay service deployed on this domain (HTTP 404)",
+          "hint": "Make sure you ran npx wrangler deploy inside the repository relay-worker directory, not the root directory or Cloudflare Pages.",
           "steps": steps,
         ]
       } else if statusCode >= 400 {
         steps.append([
           "id": "health",
-          "label": "中继服务可达性 (/health)",
+          "label": "Relay service reachability (/health)",
           "ok": false,
           "ms": ms,
-          "detail": "HTTP \(statusCode)：\(String(bodyText.prefix(100)))",
+          "detail": "HTTP \(statusCode): \(String(bodyText.prefix(100)))",
         ])
         return [
           "ok": false,
           "normalizedUrl": norm.wsBase,
-          "summary": "中继服务返回异常（HTTP \(statusCode)）",
-          "hint": "请检查 Cloudflare Worker 是否正常上线、自定义域名/代理是否拦截了访问。",
+          "summary": "Relay service returned an error (HTTP \(statusCode))",
+          "hint": "Check that the Cloudflare Worker is online and that no custom domain or proxy is blocking access.",
           "steps": steps,
         ]
       } else {
         steps.append([
           "id": "health",
-          "label": "中继服务可达性 (/health)",
+          "label": "Relay service reachability (/health)",
           "ok": false,
           "ms": ms,
-          "detail": "HTTP \(statusCode)，但返回内容不是 Muse 中继服务",
+          "detail": "HTTP \(statusCode), but the response is not a Muse relay service",
         ])
         return [
           "ok": false,
           "normalizedUrl": norm.wsBase,
-          "summary": "该地址不是 Muse Relay Worker",
-          "hint": "请检查是否填错了域名，正确部署的 Worker 访问 /health 应返回 muse-switcher-relay。",
+          "summary": "This address is not a Muse Relay Worker",
+          "hint": "Check the domain. A correctly deployed Worker returns the relay service ID at /health.",
           "steps": steps,
         ]
       }
@@ -773,16 +774,16 @@ final class RelayService: @unchecked Sendable {
       let errMsg = error.localizedDescription
       steps.append([
         "id": "health",
-        "label": "中继服务可达性 (/health)",
+        "label": "Relay service reachability (/health)",
         "ok": false,
         "ms": ms,
-        "detail": "连接失败：\(errMsg)",
+        "detail": "Connection failed: \(errMsg)",
       ])
       return [
         "ok": false,
         "normalizedUrl": norm.wsBase,
-        "summary": "无法连接到中继服务器",
-        "hint": "如果这是刚部署的 workers.dev 域名，部分地区直连可能较慢或受限，请确认电脑网络/代理畅通，或检查域名是否拼写正确。",
+        "summary": "Could not connect to the relay server",
+        "hint": "If this is a newly deployed workers.dev domain, direct connections may be slow or restricted in some regions. Check your network/proxy and the domain spelling.",
         "steps": steps,
       ]
     }
@@ -794,8 +795,8 @@ final class RelayService: @unchecked Sendable {
       ? "\(norm.wsBase)/ws?room=\(diagRoom)&role=host"
       : "\(norm.wsBase)/ws?room=\(diagRoom)&role=host&token=\(diagToken)"
     guard let wsUrl = URL(string: wsUrlStr) else {
-      steps.append(["id": "ws", "label": "实时加密通道握手 (WebSocket)", "ok": false, "detail": "WebSocket 地址无效"])
-      return ["ok": false, "normalizedUrl": norm.wsBase, "summary": "WebSocket 通道不可用", "hint": "请检查地址格式", "steps": steps]
+      steps.append(["id": "ws", "label": "Real-time encrypted channel handshake (WebSocket)", "ok": false, "detail": "Invalid WebSocket address"])
+      return ["ok": false, "normalizedUrl": norm.wsBase, "summary": "WebSocket channel unavailable", "hint": "Check the address format", "steps": steps]
     }
 
     let wsStart = Date()
@@ -818,7 +819,7 @@ final class RelayService: @unchecked Sendable {
         }
         group.addTask {
           try await Task.sleep(nanoseconds: 6_000_000_000)
-          throw AppError("等待中继握手响应超时（6秒）")
+          throw AppError("Timed out waiting for the relay handshake response (6 seconds)")
         }
         let first = try await group.next() ?? ""
         group.cancelAll()
@@ -827,23 +828,23 @@ final class RelayService: @unchecked Sendable {
       let wsMs = Int(Date().timeIntervalSince(wsStart) * 1000)
       steps.append([
         "id": "ws",
-        "label": "实时加密通道握手 (WebSocket)",
+        "label": "Real-time encrypted channel handshake (WebSocket)",
         "ok": true,
         "ms": wsMs,
         "detail": supportsHeaderAuth
-          ? "双向加密通道正常（握手 \(wsMs)ms，Header 鉴权已启用）"
-          : "双向加密通道正常（握手 \(wsMs)ms，当前为旧版 v1 兼容模式）",
+          ? "Two-way encrypted channel OK (handshake \(wsMs)ms, header auth enabled)"
+          : "Two-way encrypted channel OK (handshake \(wsMs)ms, legacy v1 compatibility mode)",
       ])
       let _ = gotReply
       return [
         "ok": true,
         "normalizedUrl": norm.wsBase,
         "summary": supportsHeaderAuth
-          ? "中继服务完全正常（延迟 \(wsMs)ms），可以扫码配对手机！"
-          : "中继服务可用（延迟 \(wsMs)ms，旧版 v1 兼容模式）",
+          ? "Relay service fully operational (latency \(wsMs)ms); scan to pair your phone!"
+          : "Relay service available (latency \(wsMs)ms, legacy v1 compatibility mode)",
         "hint": supportsHeaderAuth
           ? ""
-          : "检测到你部署的仍是旧版 v1 relay-worker，桌面端已自动兼容连接；建议拉取最新仓库代码并在 relay-worker 目录重新执行 npx wrangler deploy 升级至 v2 Header 鉴权。",
+          : "Your deployment is still a legacy v1 relay-worker; the desktop app connected in compatibility mode. Pull the latest repository code and re-run npx wrangler deploy in the relay-worker directory to upgrade to v2 header auth.",
         "steps": steps,
       ]
     } catch {
@@ -851,16 +852,16 @@ final class RelayService: @unchecked Sendable {
       let errMsg = error.localizedDescription
       steps.append([
         "id": "ws",
-        "label": "实时加密通道握手 (WebSocket)",
+        "label": "Real-time encrypted channel handshake (WebSocket)",
         "ok": false,
         "ms": wsMs,
-        "detail": "WebSocket 握手失败：\(errMsg)",
+        "detail": "WebSocket handshake failed: \(errMsg)",
       ])
       return [
         "ok": false,
         "normalizedUrl": norm.wsBase,
-        "summary": "HTTP 可达但 WebSocket 通道握手失败",
-        "hint": "常见原因：1) 本地代理未开启 WebSocket 转发；2) Worker 部署时未包含 Durable Objects（请确认使用仓库自带的 relay-worker/wrangler.toml 重新执行 npx wrangler deploy）。",
+        "summary": "HTTP reachable but the WebSocket channel handshake failed",
+        "hint": "Common causes: 1) the local proxy does not forward WebSockets; 2) the Worker was deployed without Durable Objects (re-run npx wrangler deploy using the bundled relay-worker/wrangler.toml).",
         "steps": steps,
       ]
     }
@@ -882,7 +883,7 @@ final class RelayService: @unchecked Sendable {
     tearDownRemoteWsLocked()
     state.remoteConnected = false
     state.connectedPeers = 0
-    state.error = "正在重连公网中继…"
+    state.error = "Reconnecting to the public relay…"
     publishStateLocked()
     let targetGen = wsActiveGen
     if delaySeconds <= 0.05 {
@@ -974,7 +975,7 @@ final class RelayService: @unchecked Sendable {
           ? "\(wsBase)/ws?room=\(roomId)&role=host"
           : "\(wsBase)/ws?room=\(roomId)&role=host&token=\(hostToken)"
         guard let url = URL(string: wsUrlStr) else {
-          self.state.error = "公网中继地址格式无效"
+          self.state.error = "Invalid public relay address format"
           self.publishStateLocked()
           return
         }
@@ -996,7 +997,7 @@ final class RelayService: @unchecked Sendable {
           guard let self, self.wsActiveGen == gen, !self.isSystemSleeping, let t = self.wsTask else { return }
           let idleMs = nowMs() - self.wsLastRecvAtMs
           if idleMs > 34_000 {
-            self.handleWsDisconnectLocked(gen: gen, reason: "心跳超时（休眠或网络切换）")
+            self.handleWsDisconnectLocked(gen: gen, reason: "Heartbeat timeout (sleep or network switch)")
             return
           }
           t.send(.string("{\"type\":\"ping\"}")) { [weak self] err in
@@ -1020,7 +1021,7 @@ final class RelayService: @unchecked Sendable {
     state.remoteConnected = false
     state.connectedPeers = 0
     if !isSystemSleeping {
-      state.error = "公网中继断开（\(reason)），正在自动重连…"
+      state.error = "Public relay disconnected (\(reason)); reconnecting automatically…"
     }
     publishStateLocked()
     if !isSystemSleeping {
@@ -1039,7 +1040,7 @@ final class RelayService: @unchecked Sendable {
           if !self.state.remoteConnected {
             self.state.remoteConnected = true
             self.state.error = self.wsUsingLegacyV1Worker
-              ? "当前已兼容连接旧版 v1 中继 Worker，建议进入 relay-worker 目录执行 npx wrangler deploy 升级至 v2 Header 鉴权"
+              ? "Connected to a legacy v1 relay Worker in compatibility mode; run npx wrangler deploy in the relay-worker directory to upgrade to v2 header auth"
               : nil
             self.publishStateLocked()
           }
@@ -1145,11 +1146,11 @@ final class RelayService: @unchecked Sendable {
     if let tsNum = req["ts"] as? NSNumber {
       let skew = abs(now - tsNum.int64Value)
       if skew > 90_000 {
-        sendEncryptedError("请求时间戳偏差超过 90 秒，请检查手机与电脑系统时间后重试")
+        sendEncryptedError("Request timestamp is off by more than 90 seconds. Check the system time on your phone and computer, then retry.")
         return
       }
     } else {
-      sendEncryptedError("手机端页面版本过旧（缺少安全时间戳），请下拉刷新或重新打开 museswitcher.org/mobile/ 升级后再试")
+      sendEncryptedError("The mobile page version is too old (missing security timestamp). Pull to refresh or reopen museswitcher.org/mobile/ to upgrade, then retry.")
       return
     }
     let replayKey = "\(reqId):\(ivB64)"
