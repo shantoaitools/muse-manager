@@ -1,6 +1,6 @@
 {
   "name": "muse-manager",
-  "version": "1.9.9-custom.1",
+  "version": "1.9.9-custom.2",
   "description": "Muse Manager — lightweight native macOS & Windows client for Meta Muse (muse.ai): isolated multi-account switching, multi-account group chat collaboration, and plugin/Skill management",
   "scripts": {
     "dev:ui": "vite",
