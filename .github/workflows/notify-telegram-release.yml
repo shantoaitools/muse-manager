@@ -105,7 +105,7 @@ jobs:
               f"🎉 New Muse Manager release: {title}\n\n"
               f"{body}\n\n"
               f"📥 Download & full changelog:\n{html_url}\n"
-              f"🌐 Website & docs: https://shantoaitoolsforsmartwork.github.io/muse-manager/"
+              f"🌐 Website & docs: https://shantoaitools.github.io/muse-manager/"
           )
 
           payload = {
