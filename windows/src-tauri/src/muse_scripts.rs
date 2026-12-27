@@ -140,7 +140,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
       const BAD_EMAIL_RE = /^(?:support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
       const EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
       const PROVIDER_EMAIL_RE = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|meta\.com|facebook\.com)$/i;
-      const BAD_NAME_RE = /^(?:Meta|Muse|Button|Settings|Profile|Account|User|Avatar|Loading|Unknown|Hatch|Home|Chat|New Chat|Log in|Sign up|待登录账号|已登录账号|通用|设置)$/i;
+      const BAD_NAME_RE = /^(?:Meta|Muse|Button|Settings|Profile|Account|User|Avatar|Loading|Unknown|Hatch|Home|Chat|New Chat|Log in|Sign up|Pending sign-in account|Signed-in account|General)$/i;
       const isGoodEmail = (s) => typeof s === 'string' && EMAIL_RE.test(s.trim().toLowerCase()) && !BAD_EMAIL_RE.test(s.trim().toLowerCase()) && !s.toLowerCase().endsWith('@example.com') && !s.toLowerCase().endsWith('@sentry.io');
       const recordApiEmail = (raw) => {
         if (!isGoodEmail(raw)) return;
@@ -161,7 +161,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           if (!el || el.tagName !== 'INPUT') return;
           const t = (el.type || '').toLowerCase();
           const n = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '')).toLowerCase();
-          if (t === 'email' || /email|邮箱|mail/.test(n)) {
+          if (t === 'email' || /email|mail/.test(n)) {
             const v = (el.value || '').trim();
             if (isGoodEmail(v)) window.__museTypedEmail = v.toLowerCase();
           }
@@ -237,15 +237,15 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
         if (typeof raw === 'string' && raw.trim()) {
           const low = raw.trim().toLowerCase();
           if (low === 'deleted' || low === 'cancelled' || low === 'canceled' || low === 'archived') return '__drop__';
-          if (low === 'active' || low === 'enabled' || low === 'scheduled' || low === 'running' || low === 'pending' || low === 'upcoming') return '已启用';
-          if (low === 'paused' || low === 'disabled' || low === 'inactive') return '已暂停';
-          if (low === 'completed' || low === 'done' || low === 'finished') return '已完成';
+          if (low === 'active' || low === 'enabled' || low === 'scheduled' || low === 'running' || low === 'pending' || low === 'upcoming') return 'Enabled';
+          if (low === 'paused' || low === 'disabled' || low === 'inactive') return 'Paused';
+          if (low === 'completed' || low === 'done' || low === 'finished') return 'Completed';
           return raw.trim().slice(0, 24);
         }
         if (node.is_deleted === true || node.deleted === true) return '__drop__';
-        if (node.paused === true || node.is_paused === true || node.isPaused === true) return '已暂停';
-        if (node.enabled === false || node.is_enabled === false || node.isEnabled === false || node.active === false || node.is_active === false || node.isActive === false) return '已暂停';
-        return '已启用';
+        if (node.paused === true || node.is_paused === true || node.isPaused === true) return 'Paused';
+        if (node.enabled === false || node.is_enabled === false || node.isEnabled === false || node.active === false || node.is_active === false || node.isActive === false) return 'Paused';
+        return 'Enabled';
       };
 
       const extractScheduledTasksFromNode = (root, out, seen, sourceLabel) => {
@@ -328,7 +328,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
                 fmtSchedSpec(node.rrule) ||
                 fmtSchedSpec(node.cron_expression ?? node.cronExpression ?? node.cron) ||
                 fmtSchedSpec(node.cadence ?? node.frequency ?? node.interval);
-              if (!schedule && nextRun) schedule = '下次 ' + nextRun;
+              if (!schedule && nextRun) schedule = 'Next ' + nextRun;
               if (title && (schedule || isExplicitType || inTaskContainer)) {
                 const status = normalizeSchedStatus(node);
                 if (status !== '__drop__') {
@@ -337,7 +337,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
                     seen.add(key);
                     out.push({
                       title,
-                      schedule: schedule || '定时执行',
+                      schedule: schedule || 'Scheduled',
                       status,
                       nextRun: nextRun || '',
                       source: sourceLabel || 'live',
@@ -376,8 +376,8 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           if (!item || !item.title) continue;
           byKey.set(String(item.title).toLowerCase(), {
             title: String(item.title).slice(0, 90),
-            schedule: String(item.schedule || '定时执行').slice(0, 64),
-            status: String(item.status || '已启用').slice(0, 24),
+            schedule: String(item.schedule || 'Scheduled').slice(0, 64),
+            status: String(item.status || 'Enabled').slice(0, 24),
             nextRun: String(item.nextRun || '').slice(0, 40),
             source: sourceLabel || item.source || 'live',
           });
@@ -432,20 +432,20 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
         if (!('state' in u) && !('percentUsed' in u) && !('percent_used' in u) && !('quotaStatus' in u) && !('quota_status' in u)) return null;
         const subType = s.subscriptionType || s.subscription_type || '';
         const tierName = (s.tier && typeof s.tier.name === 'string' && s.tier.name.trim()) || '';
-        const planLabel = (typeof s.usageRowLabel === 'string' && s.usageRowLabel.trim()) || (typeof s.usage_row_label === 'string' && s.usage_row_label.trim()) || tierName || (subType === 'PAID' ? '订阅版' : subType === 'FREE' ? '免费版' : '基础额度');
+        const planLabel = (typeof s.usageRowLabel === 'string' && s.usageRowLabel.trim()) || (typeof s.usage_row_label === 'string' && s.usage_row_label.trim()) || tierName || (subType === 'PAID' ? 'Subscription' : subType === 'FREE' ? 'Free' : 'Base quota');
         const rawPct = typeof u.percentUsed === 'number' ? u.percentUsed : u.percent_used;
         const qStatus = u.quotaStatus || u.quota_status || '';
         let planUsedPercent = null;
         if (u.state !== 'UNLIMITED' && typeof rawPct === 'number' && Number.isFinite(rawPct)) planUsedPercent = Math.max(0, Math.min(100, Math.round(rawPct)));
         else if (qStatus === 'DEPLETED') planUsedPercent = 100;
         const rawVal = (typeof s.usageRowValueLabel === 'string' && s.usageRowValueLabel.trim()) || (typeof s.usage_row_value_label === 'string' && s.usage_row_value_label.trim()) || '';
-        const planValue = rawVal || (u.state === 'UNLIMITED' ? '无限额度' : planUsedPercent !== null ? ('已使用 ' + planUsedPercent + '%') : qStatus === 'DEPLETED' ? '已用尽' : qStatus === 'LOW' ? '额度偏低' : '额度充足');
+        const planValue = rawVal || (u.state === 'UNLIMITED' ? 'Unlimited quota' : planUsedPercent !== null ? ('Used ' + planUsedPercent + '%') : qStatus === 'DEPLETED' ? 'Depleted' : qStatus === 'LOW' ? 'Quota low' : 'Quota sufficient');
         let planSubtext = (typeof s.statusSubtitle === 'string' && s.statusSubtitle.trim()) || (typeof s.usageRowFooter === 'string' && s.usageRowFooter.trim()) || null;
         if (!planSubtext) {
           const rawReset = u.resetsAt ?? u.resets_at;
           if (typeof rawReset === 'number' && rawReset > 1000000000) {
             const d = new Date(rawReset > 100000000000 ? rawReset : rawReset * 1000);
-            if (!Number.isNaN(d.getTime())) planSubtext = '将在 ' + (d.getMonth() + 1) + '月' + d.getDate() + '日重置';
+            if (!Number.isNaN(d.getTime())) planSubtext = 'Resets on ' + (d.getMonth() + 1) + '/' + d.getDate();
           }
         }
         const topupVal = (typeof s.topupRowValueLabel === 'string' && s.topupRowValueLabel.trim()) || '';
@@ -453,14 +453,14 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
         const topupTot = typeof s.topupTotal === 'number' ? s.topupTotal : s.topup_total;
         let extraLabel = null, extraValue = null, extraSubtext = null, extraUsedPercent = null;
         if (topupVal || (typeof topupTot === 'number' && topupTot > 0)) {
-          extraLabel = (typeof s.topupRowLabel === 'string' && s.topupRowLabel.trim()) || '额外的使用额度';
+          extraLabel = (typeof s.topupRowLabel === 'string' && s.topupRowLabel.trim()) || 'Extra usage quota';
           if (typeof topupTot === 'number' && topupTot > 0 && typeof topupBal === 'number') extraUsedPercent = Math.max(0, Math.min(100, Math.round(((topupTot - topupBal) / topupTot) * 100)));
           else if (topupVal) {
             const mp = topupVal.match(/(\d{1,3})\s*%/);
             if (mp) extraUsedPercent = Math.max(0, Math.min(100, parseInt(mp[1], 10)));
           }
-          extraValue = topupVal || (extraUsedPercent !== null ? ('已使用 ' + extraUsedPercent + '%') : null);
-          extraSubtext = '从不过期';
+          extraValue = topupVal || (extraUsedPercent !== null ? ('Used ' + extraUsedPercent + '%') : null);
+          extraSubtext = 'Never expires';
         }
         return { planLabel, planValue, planSubtext, planUsedPercent, extraLabel, extraValue, extraSubtext, extraUsedPercent };
       };
@@ -524,13 +524,13 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           const total = node.total_credits ?? node.monthly_limit ?? node.quota_limit;
           if (typeof total === 'number' && total > 0) {
             const pct = Math.max(0, Math.min(100, Math.round((remCredits / total) * 100)));
-            setQuota('剩余 ' + remCredits + '/' + total, pct);
+            setQuota('Remaining ' + remCredits + '/' + total, pct);
           } else {
-            setQuota('剩余额度 ' + remCredits, null);
+            setQuota('Remaining quota ' + remCredits, null);
           }
         }
         if (node.code === 'out_of_credits' || node.error === 'rate_limit_exceeded') {
-          setQuota('额度已用尽', 0);
+          setQuota('Quota depleted', 0);
         }
         const keys = Object.keys(node);
         for (let i = 0; i < keys.length && i < 40; i++) {
@@ -914,19 +914,19 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           });
         }
 
-        // Auto-approve watcher (v2.3: audited MutationObserver + React PointerEvent click + strict modal safety + Muse Network privacy guard + zh-TW parity)
-        const ACCOUNT_SAFETY_RE = /注销|註銷|退出登录|退出登入|登出|退出账户|退出帳戶|确认退出|確認登出|支付|付款|购买|購買|订阅|訂閱|充值|儲值|转账|轉帳|更改邮箱|更改信箱|停用|封禁|删除账号|刪除帳號|永久删除|永久刪除|额度恢复后自动生成|額度恢復後自動產生|logout|log out|sign out|payment|purchase|billing|checkout|subscribe|charge|transfer|deactivate|delete\s+account|auto[- ]?generate\s+when|schedule\s+when\s+quota/i;
-        const NETWORK_PRIVACY_RE = /muse\s*network|connect\s+(?:your\s+)?muse\s+with|accept\s+(?:network\s+)?invite|share\s+(?:with|to)\s+(?:friends?|contacts?|others?|family|colleagues?)|send\s+(?:your\s+)?(?:calendar|schedule|personal|private)\s+(?:info|data|details)|external\s+contact|网络邀请|網路邀請|好友邀请|好友邀請|对外共享|對外共享|对外发送|對外發送|外部联系人|外部聯絡人|共享给.{0,12}(?:好友|联系人|聯絡人|同事|家人|对方|對方)|发送给.{0,12}(?:好友|联系人|聯絡人|同事|家人|对方|對方)|傳送給.{0,12}(?:好友|聯絡人|同事|家人|對方)/i;
-        const DESTRUCTIVE_BTN_RE = /删除|刪除|移除|清空|清除|重置|重設|销毁|銷毀|格式化|注销|註銷|退出|登出|支付|付款|购买|購買|断开|中斷|斷開|撤销|撤銷|delete|remove|clear|reset|destroy|drop|erase|wipe|format|logout|sign out|pay|purchase|disconnect|revoke/i;
-        const MODAL_DESTRUCTIVE_RE = /删除|刪除|移除|清空|清除|重置|重設|断开|中斷|斷開|撤销|撤銷|销毁|銷毀|格式化|delete|remove|clear\s+(?:all|chat|history|data)|reset|disconnect|revoke|destroy|erase|wipe/i;
-        const DESTRUCTIVE_CMD_RE = /\brm\s+-[a-z]*r[a-z]*f|\bdrop\s+(?:table|database)\b|\btruncate\s+table\b|\bmkfs\b|\bformat\s+[a-z]:|清空全部|永久删除|永久刪除|删除所有|刪除所有|重置密码|重設密碼|修改密码|修改密碼/i;
-        const PROMPT_RE = /授权|授權|审批|審批|核可|权限|權限|批准|请求允许|請求允許|請求核可|请求执行|請求執行|需要你的允许|需要您的允许|需要你的允許|需要您的允許|需要你的核可|需要您的核可|需要确认|需要確認|等待确认|等待確認|等待核可|待确认|待確認|待批准|待核可|是否(?:允许|允許|批准|核可|授权|授權|同意|运行|運行|执行|執行)|要允许|要允許|要核可|允许\s*muse|允許\s*muse|核可\s*muse|(?:允许|允許|核可).{0,24}(?:打开|開啟|连接|連線|連結|访问|存取|造訪|执行|執行|运行|運行|读取|讀取|写入|寫入|调用|呼叫|发送|發送|傳送|创建|建立|修改|使用)|直接连接|直接連線|始终允许|始終允許|总是允许|總是允許|一律允許|全部允许|全部允許|运行命令|運行指令|执行命令|執行命令|執行指令|调用工具|呼叫工具|你的助手想要|你的助理想要|助手想要|助理想要|访问网站|存取網站|造訪網站|打开网站|開啟網站|访问该网站|允許存取|允许访问|浏览网页|瀏覽網頁|approve|approval|authorize|permission|(?:muse|assistant|agent)\s+(?:wants|would like)\s+to|needs approval|waiting for (?:your )?(?:approval|confirmation)|confirm\s+(?:tool|command|action|execution|permission|access)|allow\s+muse|allow\s+.{0,32}\bto\b|direct\s+connection|always\s+allow|access\s+(?:this\s+)?(?:website|site|url|page)|visit\s+(?:this\s+)?(?:website|site|url)|run\s+(?:command|tool|script)|execute\s+(?:command|tool)|tool\s+(?:call|permission|approval)|grant\s+access/i;
-        const SINGLE_APPROVE_BTN_RE = /^(?:(?:允许|允許)(?!.*(?:始终|始終|总是|總是|全部|一律))[^，。！？]{0,14}|本次(?:允许|允許|核可)|仅允许一次|僅允許一次|(?:允许|允許)一次|(?:允许|允許)(?:访问|存取|造訪)|允许本次访问|允許本次存取|(?:允许|允許)此网站|(?:允许|允許)此網站|(?:允许|允許)(?:运行|運行|执行|執行)|(?:批准|核可)(?!.*(?:始终|始終|总是|總是|全部|一律))[^，。！？]{0,12}|同意(?:并继续|並繼續)?|(?:确认|確認)(?:授权|授權|允许|允許|核可)|(?:继续|繼續)(?:执行|執行)|运行|運行|执行|執行|接受|allow(?!\s+always)(?:\s+(?:once|this\s+time|access|this\s+site|command|tool))?|approve(?:\s+once)?|authorize|grant|accept(?:\s+once)?|run(?:\s+(?:once|command|tool))?)$/i;
-        const ALWAYS_APPROVE_BTN_RE = /^(?:(?:总是|總是|始终|始終|永久|永遠|一直|全部|一律)(?:允许|允許|批准|核可|同意|接受)[^，。！？]{0,14}|(?:允许|允許|批准|核可)[^，。！？]{0,8}(?:始终|始終|总是|總是|全部)[^，。！？]{0,10}|always\s+(?:allow|approve|permit|trust|run|accept)(?:\s+[\w\s'-]{1,24})?|(?:allow|approve)\s+(?:always|all)(?:\s+[\w\s'-]{1,24})?)$/i;
-        const APPROVE_BTN_RE = /^(?:(?:允许|允許|本次允许|本次允許|本次核可|仅允许一次|僅允許一次|允许一次|允許一次|允许访问|允許存取|允许此网站|允許此網站|允许运行|允許運行|允许执行|允許執行|始终允许|始終允許|总是允许|總是允許|全部允许|全部允許|永久允许|永久允許|永遠允許|一直允许|一直允許|一律允许|一律允許|批准|核可|始终批准|始終核可|總是核可|确认|確認|接受|运行|運行|执行|執行)[^，。！？]{0,18}|同意(?:并继续|並繼續)?|(?:确认|確認)(?:授权|授權|允许|允許|核可)|(?:继续|繼續)(?:执行|執行)|(?:allow|always\s+allow|allow\s+all|approve|always\s+approve|always\s+permit|always\s+trust|always\s+run|always\s+accept|authorize|grant|accept|confirm|run)(?:\s+[\w\s'-]{1,28})?)$/i;
-        const WEAK_APPROVE_BTN_RE = /^(?:确认|確認|运行|運行|执行|執行|接受|confirm|run|accept)$/i;
-        const STRONG_REJECT_BTN_RE = /^(?:(?:拒绝|拒絕|不允许|不允許|不批准|不核可|不同意)[^，。！？]{0,12}|(?:deny|decline|reject|don't allow|do not allow))$/i;
-        const REJECT_BTN_RE = /^(?:(?:拒绝|拒絕|不允许|不允許|不批准|不核可|不同意|跳过|略過)[^，。！？]{0,12}|取消|暂不|暫不|以后再说|以後再說|(?:deny|decline|reject|don't allow|do not allow|skip|dismiss|block)|cancel|never)$/i;
+        // Auto-approve watcher (v2.3: audited MutationObserver + React PointerEvent click + strict modal safety + Muse Network privacy guard)
+        const ACCOUNT_SAFETY_RE = /logout|log out|sign out|payment|purchase|billing|checkout|subscribe|charge|transfer|deactivate|delete\s+account|auto[- ]?generate\s+when|schedule\s+when\s+quota/i;
+        const NETWORK_PRIVACY_RE = /muse\s*network|connect\s+(?:your\s+)?muse\s+with|accept\s+(?:network\s+)?invite|share\s+(?:with|to)\s+(?:friends?|contacts?|others?|family|colleagues?)|send\s+(?:your\s+)?(?:calendar|schedule|personal|private)\s+(?:info|data|details)|external\s+contact/i;
+        const DESTRUCTIVE_BTN_RE = /delete|remove|clear|reset|destroy|drop|erase|wipe|format|logout|sign out|pay|purchase|disconnect|revoke/i;
+        const MODAL_DESTRUCTIVE_RE = /delete|remove|clear\s+(?:all|chat|history|data)|reset|disconnect|revoke|destroy|erase|wipe/i;
+        const DESTRUCTIVE_CMD_RE = /\brm\s+-[a-z]*r[a-z]*f|\bdrop\s+(?:table|database)\b|\btruncate\s+table\b|\bmkfs\b|\bformat\s+[a-z]:|clear\s+all|permanently\s+delete|delete\s+all|reset\s+password|change\s+password/i;
+        const PROMPT_RE = /approve|approval|authorize|permission|(?:muse|assistant|agent)\s+(?:wants|would like)\s+to|needs approval|waiting for (?:your )?(?:approval|confirmation)|confirm\s+(?:tool|command|action|execution|permission|access)|allow\s+muse|allow\s+.{0,32}\bto\b|direct\s+connection|always\s+allow|access\s+(?:this\s+)?(?:website|site|url|page)|visit\s+(?:this\s+)?(?:website|site|url)|run\s+(?:command|tool|script)|execute\s+(?:command|tool)|tool\s+(?:call|permission|approval)|grant\s+access/i;
+        const SINGLE_APPROVE_BTN_RE = /^(?:allow(?!\s+always)(?:\s+(?:once|this\s+time|access|this\s+site|command|tool))?|approve(?:\s+once)?|authorize|grant|accept(?:\s+once)?|agree(?:\s+and\s+continue)?|confirm\s+(?:approval|authorization)|continue(?:\s+execution)?|run(?:\s+(?:once|command|tool))?)$/i;
+        const ALWAYS_APPROVE_BTN_RE = /^(?:always\s+(?:allow|approve|permit|trust|run|accept)(?:\s+[\w\s'-]{1,24})?|(?:allow|approve)\s+(?:always|all)(?:\s+[\w\s'-]{1,24})?)$/i;
+        const APPROVE_BTN_RE = /^(?:allow|always\s+allow|allow\s+all|approve|always\s+approve|always\s+permit|always\s+trust|always\s+run|always\s+accept|authorize|grant|accept|agree|confirm|continue|run)(?:\s+[\w\s'-]{1,28})?$/i;
+        const WEAK_APPROVE_BTN_RE = /^(?:confirm|run|accept)$/i;
+        const STRONG_REJECT_BTN_RE = /^(?:deny|decline|reject|don't allow|do not allow)$/i;
+        const REJECT_BTN_RE = /^(?:deny|decline|reject|don't allow|do not allow|skip|dismiss|block|cancel|never)$/i;
         const getLbl = (b) => ((b.textContent || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
         const isApproveLbl = (lbl) => ALWAYS_APPROVE_BTN_RE.test(lbl) || SINGLE_APPROVE_BTN_RE.test(lbl) || APPROVE_BTN_RE.test(lbl);
         const isBtnDisabled = (b) => Boolean(b.disabled) || b.getAttribute?.('aria-disabled') === 'true';
@@ -1134,7 +1134,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
             btn = document.createElement('button');
             btn.id = '__muse_quote_pop__';
             btn.type = 'button';
-            btn.textContent = '↩ 引用回复';
+            btn.textContent = '↩ Quote';
             Object.assign(btn.style, {
               position: 'fixed', zIndex: '2147483645', display: 'none', alignItems: 'center', gap: '4px',
               padding: '6px 12px', borderRadius: '999px', border: '1px solid rgba(255,255,255,0.16)',
@@ -1221,7 +1221,6 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
             const isDark = document.documentElement.classList.contains('dark')
               || (document.documentElement.getAttribute('data-theme') || '').toLowerCase() === 'dark'
               || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-            const lang = (document.documentElement.lang || navigator.language || '').toLowerCase();
             if (!chip) {
               chip = document.createElement('div');
               chip.id = '__muse_quote_chip__';
@@ -1255,7 +1254,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
             chip.style.color = isDark ? '#e5e7eb' : '#1f2937';
             const titleEl = chip.querySelector('.__mq_title');
             const snipEl = chip.querySelector('.__mq_snip');
-            if (titleEl) titleEl.textContent = lang.startsWith('en') ? '↩ Replying to' : '↩ 引用回复';
+            if (titleEl) titleEl.textContent = '↩ Replying to';
             if (snipEl) snipEl.textContent = text;
             positionQuoteChip(chip);
             if (!__quoteRepositionTimer) {
@@ -1278,8 +1277,8 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
               if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
               if (b.closest?.('#__muse_quote_chip__, #__muse_quote_pop__')) return false;
               const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.textContent || '')).toLowerCase();
-              if (/stop|停止|attach|upload|voice|mic|record|menu|model|search|think|上传|附件|语音|模型|搜索|思考/.test(lbl)) return false;
-              return b.type === 'submit' || /\b(?:send|submit)\b|发送|提交/.test(lbl);
+              if (/stop|attach|upload|voice|mic|record|menu|model|search|think/.test(lbl)) return false;
+              return b.type === 'submit' || /\b(?:send|submit)\b/.test(lbl);
             });
             return btns[btns.length - 1] || null;
           };
@@ -1390,8 +1389,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
               if (!rect || (rect.width < 2 && rect.height < 2)) { hideQuotePop(); return; }
               __qText = text;
               const btn = ensureQuotePop();
-              const lang = (document.documentElement.lang || navigator.language || '').toLowerCase();
-              btn.textContent = lang.startsWith('en') ? '↩ Quote' : '↩ 引用回复';
+              btn.textContent = '↩ Quote';
               const cx = Math.max(64, Math.min(window.innerWidth - 64, rect.left + rect.width / 2));
               const top = Math.max(8, rect.top > 48 ? (rect.top - 38) : Math.min(window.innerHeight - 44, rect.bottom + 8));
               btn.style.left = Math.round(cx) + 'px';
@@ -1494,7 +1492,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
             const btn = ev.target && ev.target.closest ? ev.target.closest('button, [role="button"]') : null;
             if (btn) {
               const lbl = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '') + ' ' + (btn.textContent || '')).toLowerCase();
-              if (/send|submit|bottom|latest|发送|提交|回到底部|最新/.test(lbl)) {
+              if (/send|submit|bottom|latest|back to bottom/.test(lbl)) {
                 userReadingHistory = false;
               }
             }
@@ -1691,6 +1689,7 @@ pub const IDENTITY_PROBE_JS: &str = r####"  (() => {
       const isMuse = host === 'muse.ai' || host.endsWith('.muse.ai');
       const isMetaCenter = host === 'accountscenter.meta.com';
       const mk = (p) => JSON.stringify(Object.assign({
+        href: location.href,
         auth: false, loggedOut: false, staleSession: false, pageError: '',
         email: '', emailAuthoritative: false, typed: window.__museTypedEmail || '',
         displayName: '', avatar: '', botStatus: 'idle',
@@ -1710,7 +1709,7 @@ pub const IDENTITY_PROBE_JS: &str = r####"  (() => {
 
       if (isMetaCenter) {
         const bodyText = getBodyText();
-        if (/Log in to Meta|登录\s*Meta|Create a Meta account|创建\s*Meta\s*账户|Sign up for Meta/i.test(bodyText)) {
+        if (/Log in to Meta|Create a Meta account|Sign up for Meta/i.test(bodyText)) {
           return mk({ loggedOut: true });
         }
         push(bodyText);
@@ -1724,24 +1723,24 @@ pub const IDENTITY_PROBE_JS: &str = r####"  (() => {
         try { const cs = getComputedStyle(el); if (cs.display === 'none' || cs.visibility === 'hidden') return false; } catch (_) {}
         return el.getBoundingClientRect().width > 120 || document.hidden;
       });
-      const hasAppChrome = !!(document.querySelector('[data-hatch-avatar-host], [data-hatch-media-owner="avatar-layer"], nav a[href*="/settings"], a[href*="/spaces"], button[aria-label*="New chat" i], button[aria-label*="新对话"]'));
+      const hasAppChrome = !!(document.querySelector('[data-hatch-avatar-host], [data-hatch-media-owner="avatar-layer"], nav a[href*="/settings"], a[href*="/spaces"], button[aria-label*="New chat" i]'));
       if (/^\/(login|signin|signup|auth)\b/.test(path)) return mk({ loggedOut: true });
       const isSettingsPath = /^\/(settings|profile|account)\b/.test(path);
       const hasLoginForm = !!document.querySelector('input[type="email"], input[name="email"], input[autocomplete="email"], input[autocomplete="username"], input[autocomplete="one-time-code"]');
       if (!hasComposer && !hasAppChrome && !isSettingsPath && hasLoginForm) {
         const bt = getBodyText();
-        if (bt.length < 4000 && /登录或创建账户|Log in or create an account|Log in to Muse|Log in or sign up|Continue with email|Continue with Meta/i.test(bt)) {
+        if (bt.length < 4000 && /Log in or create an account|Log in to Muse|Log in or sign up|Continue with email|Continue with Meta/i.test(bt)) {
           return mk({ loggedOut: true });
         }
       }
-      if (/^\/blocked\b/.test(path)) return mk({ pageError: '账号需安全验证或受限，请在右侧页面处理' });
+      if (/^\/blocked\b/.test(path)) return mk({ pageError: 'Account needs security verification or is restricted; handle it on the page on the right' });
 
       const isDegradedSettings = isSettingsPath && (() => {
         const bodyText = getBodyText();
-        return /(?:Meta\s*账户|Meta\s*Account)/i.test(bodyText) &&
-          /(?:帮助与支持|Help\s*&\s*support)/i.test(bodyText) &&
-          /(?:^|\n)\s*(?:退出|Log out)\s*(?:\n|$)/i.test(bodyText) &&
-          !/订阅|使用量|用量|Subscription|Usage|Billing/i.test(bodyText);
+        return /(?:Meta\s*Account)/i.test(bodyText) &&
+          /(?:Help\s*&\s*support)/i.test(bodyText) &&
+          /(?:^|\n)\s*(?:Log out)\s*(?:\n|$)/i.test(bodyText) &&
+          !/Subscription|Usage|Billing/i.test(bodyText);
       })();
 
       if (typeof window.__museRefreshBackendQuota === 'function') window.__museRefreshBackendQuota(false);
@@ -1751,7 +1750,7 @@ pub const IDENTITY_PROBE_JS: &str = r####"  (() => {
       if (isDegradedSettings) {
         if (!window.__museAuthCheck || window.__museAuthCheck.inflight || !window.__museAuthCheck.checkedAt) return mk({});
         if (window.__museAuthCheck.status === 'invalid' && (window.__museAuthCheck.failCount || 0) >= 2) return mk({ loggedOut: true, staleSession: true });
-        return mk({ pageError: '登录态异常，请退出或清理重登' });
+        return mk({ pageError: 'Sign-in state is abnormal; sign out or clear the session and sign in again' });
       }
       if (!hasComposer && !hasAppChrome && window.__museAuthCheck && window.__museAuthCheck.status === 'invalid' && (window.__museAuthCheck.failCount || 0) >= 2) return mk({ loggedOut: true, staleSession: true });
       if (!hasComposer && !hasAppChrome && !/^\/(settings|profile|account)\b/.test(path) && (!window.__museAuthCheck || window.__museAuthCheck.status !== 'ok')) return mk({});
@@ -1873,13 +1872,13 @@ pub const IDENTITY_PROBE_JS: &str = r####"  (() => {
           || (typeof window.__museFindAuthPrompt === 'function' && window.__museFindAuthPrompt())) {
         botStatus = 'needs_auth';
       } else {
-        const stopBtn = Array.from(document.querySelectorAll('button[aria-label*="停止"], button[aria-label*="Stop" i], button[data-testid*="stop" i], [aria-busy="true"]'))
+        const stopBtn = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[data-testid*="stop" i], [aria-busy="true"]'))
           .some((el) => el.offsetParent !== null && el.getBoundingClientRect().width >= 12);
         const hatchBusy = Array.from(document.querySelectorAll('[data-hatch-status], [data-agent-status], [class*="thinking" i], [class*="working" i]'))
           .some((el) => {
             if (el.offsetParent === null) return false;
             const st = ((el.getAttribute('data-hatch-status') || el.getAttribute('data-agent-status') || el.textContent || '') + '').toLowerCase();
-            return /work|think|search|run|generat|stream|busy|思考|工作中|搜索中|生成中|处理中/.test(st);
+            return /work|think|search|run|generat|stream|busy/.test(st);
           });
         if (stopBtn || hatchBusy) botStatus = 'working';
       }
@@ -1907,7 +1906,7 @@ pub const LIGHT_BOT_STATUS_PROBE_JS: &str = r####"  (() => {
           || (typeof window.__museFindAuthPrompt === 'function' && window.__museFindAuthPrompt())) {
         status = 'needs_auth';
       } else {
-        const stopBtn = Array.from(document.querySelectorAll('button[aria-label*="停止"], button[aria-label*="Stop" i], button[data-testid*="stop" i], [aria-busy="true"]'))
+        const stopBtn = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[data-testid*="stop" i], [aria-busy="true"]'))
           .some((el) => { try { const st = getComputedStyle(el); return st.display !== 'none' && st.visibility !== 'hidden'; } catch (_) { return false; } });
         if (stopBtn) {
           status = 'working';
@@ -1915,14 +1914,14 @@ pub const LIGHT_BOT_STATUS_PROBE_JS: &str = r####"  (() => {
           const hatchBusy = Array.from(document.querySelectorAll('[data-hatch-status], [data-agent-status], [class*="thinking" i], [class*="working" i]'))
             .some((el) => {
               const st = ((el.getAttribute('data-hatch-status') || el.getAttribute('data-agent-status') || el.textContent || '') + '').toLowerCase();
-              return /work|think|search|run|generat|stream|busy|思考|工作中|搜索中|生成中|处理中/.test(st);
+              return /work|think|search|run|generat|stream|busy/.test(st);
             });
           if (hatchBusy) status = 'working';
         }
       }
-      return JSON.stringify({ status, autoApproveCount: cnt });
+      return JSON.stringify({ status, autoApproveCount: cnt, href: location.href });
     } catch (_) {
-      return JSON.stringify({ status: 'idle', autoApproveCount: 0 });
+      return JSON.stringify({ status: 'idle', autoApproveCount: 0, href: '' });
     }
   })();"####;
 
@@ -1943,10 +1942,181 @@ pub const WAKE_GROUP_WEBVIEW_JS: &str = r####"  (() => {
       document.dispatchEvent(new Event('visibilitychange'));
       window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
       const txt = (document.body && document.body.innerText) || '';
-      const connecting = /(?:正在连接|连接中|Connecting|Reconnecting|离线|重连中)/i.test(txt.slice(0, 600));
+      const connecting = /(?:Connecting|Reconnecting|Offline)/i.test(txt.slice(0, 600));
       return JSON.stringify({ connecting });
     } catch (_) {
       return JSON.stringify({ connecting: false });
+    }
+  })();"####;
+
+/// Wake a warm account view that is returning to the foreground after being
+/// hidden/suspended: clear the background-suspend flag and replay the events
+/// a real tab switch would produce, so the page's own reconnect logic runs
+/// before the manager health-checks it. Mirrors the macOS wake/reflow pair.
+pub const WAKE_ACCOUNT_VIEW_JS: &str = r####"  (() => {
+    try {
+      if (typeof window.__museSetBgSuspended === 'function') window.__museSetBgSuspended(false);
+      window.dispatchEvent(new Event('focus'));
+      document.dispatchEvent(new Event('visibilitychange'));
+      try { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); } catch (_) {}
+      try { window.dispatchEvent(new Event('online')); } catch (_) {}
+      try { window.dispatchEvent(new Event('resize')); } catch (_) {}
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          try {
+            document.dispatchEvent(new Event('visibilitychange'));
+            window.dispatchEvent(new Event('focus'));
+          } catch (_) {}
+        });
+      }
+      return JSON.stringify({ href: location.href, readyState: document.readyState });
+    } catch (_) {
+      return JSON.stringify({ href: '', readyState: '' });
+    }
+  })();"####;
+
+/// Health check for a warm/cold account view returning to the foreground.
+/// Classifies the page as healthy, pending (still loading), protected
+/// (working, waiting for approval, holding a typed draft, or on a
+/// sign-in/blocked page a reload cannot fix), or unhealthy (offline/
+/// reconnecting banner, browser error page, the muse.ai error-boundary
+/// page, or blank/stuck shell). The
+/// manager only reloads on "unhealthy", so a healthy page, a draft, and a
+/// running generation are never disturbed.
+pub const RESTORE_HEALTH_PROBE_JS: &str = r####"  (() => {
+    const out = {
+      href: '', readyState: '', state: 'unhealthy', healthy: false,
+      pending: false, protected: false, hasComposer: false, hasChat: false,
+      offlineBanner: false, errorPage: false, errorBoundary: false,
+      blank: false, draft: false,
+      working: false, needsAuth: false, reason: ''
+    };
+    try {
+      out.href = location.href || '';
+      out.readyState = document.readyState || '';
+      const host = (location.hostname || '').toLowerCase();
+      const path = (location.pathname || '').toLowerCase();
+      const isMuse = host === 'muse.ai' || host.endsWith('.muse.ai');
+      const bodyText = ((document.body && document.body.innerText) || '').trim();
+      const textLen = bodyText.length;
+      const isVisible = (el) => {
+        try {
+          if (!el || el.disabled) return false;
+          const r = el.getBoundingClientRect();
+          if (!r || r.width < 12 || r.height < 10) return false;
+          if (typeof getComputedStyle === 'function') {
+            const cs = getComputedStyle(el);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+          }
+          return true;
+        } catch (_) { return false; }
+      };
+
+      const composers = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]'))
+        .filter((el) => {
+          if (!isVisible(el)) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width < 80 || r.height < 14) return false;
+          if (el.closest && el.closest('header, nav')) return false;
+          const type = ((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+          return type !== 'email' && type !== 'password' && type !== 'search';
+        });
+      out.hasComposer = composers.length > 0;
+      out.draft = composers.some((el) => {
+        const raw = typeof el.value === 'string' ? el.value : (el.innerText || el.textContent || '');
+        const text = String(raw).trim();
+        if (!text) return false;
+        const placeholder = ((el.getAttribute && (el.getAttribute('aria-placeholder') || el.getAttribute('data-placeholder'))) || '').trim();
+        return text !== placeholder;
+      });
+
+      const chatNodes = Array.from(document.querySelectorAll('[data-message-author-role], article, [data-testid*="message" i]'));
+      out.hasChat = chatNodes.some((el) => ((el.innerText || el.textContent || '').trim().length >= 2));
+      const hasChrome = Boolean(document.querySelector('[data-hatch-avatar-host], nav a[href*="/settings"], a[href*="/spaces"], button[aria-label*="New chat" i], nav, header'));
+
+      try {
+        out.needsAuth = Boolean(
+          (typeof window.__museHasPendingApproval === 'function' && window.__museHasPendingApproval()) ||
+          (typeof window.__museFindAuthPrompt === 'function' && window.__museFindAuthPrompt())
+        );
+      } catch (_) {}
+      if (!out.needsAuth) {
+        out.working = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[data-testid*="stop" i], [aria-busy="true"]'))
+          .some((el) => isVisible(el));
+      }
+
+      const bannerRe = /(connecting|reconnecting|trying to reconnect|you(?:'re| are) offline|offline|no internet|internet connection (?:lost|unavailable)|connection (?:lost|interrupted)|network error)/i;
+      const bannerCandidates = Array.from(document.querySelectorAll('[role="status"], [role="alert"], [role="banner"], [class*="banner" i], [class*="toast" i], [class*="offline" i], [class*="connection" i]'));
+      out.offlineBanner = bannerCandidates.some((el) => {
+        if (!isVisible(el)) return false;
+        const text = ((el.innerText || el.textContent || '') + '').trim();
+        return text.length >= 3 && text.length <= 160 && bannerRe.test(text);
+      });
+      if (!out.offlineBanner && !out.hasComposer && !out.hasChat) {
+        out.offlineBanner = bannerRe.test(bodyText.slice(0, 1000));
+      }
+
+      const errorText = /(ERR_[A-Z_]+|DNS_PROBE|this page isn'?t working|can'?t reach this page|check your connection|no internet connection|err_internet_disconnected|err_connection|err_name_not_resolved|err_timed_out)/i.test(bodyText.slice(0, 2000));
+      // The muse.ai error-boundary page (red (!) + "Something went wrong",
+      // no composer, no chat, and NO retry button) replaces the whole app,
+      // so a short page whose own line is the error heading, with no
+      // composer and no chat content, is that page even without a retry
+      // control. A healthy chat merely containing the phrase keeps its
+      // composer/chat and never matches.
+      out.errorBoundary = isMuse && !out.hasComposer && !out.hasChat &&
+        textLen > 0 && textLen <= 300 &&
+        /(?:^|\n)\s*(?:Something went wrong|Application Error)\s*[.!?]?\s*(?:\n|$)/i.test(bodyText);
+      out.errorPage = out.errorBoundary || (!out.hasComposer && (
+        location.protocol === 'about:' ||
+        location.protocol === 'chrome-error:' ||
+        location.protocol === 'edge:' ||
+        (!isMuse && host !== 'accountscenter.meta.com') ||
+        errorText
+      ));
+      out.blank = !out.hasComposer && !out.hasChat && !hasChrome && textLen < 20;
+
+      const isLogin = /^\/(login|signin|signup|auth)\b/.test(path) ||
+        (!out.hasComposer && Boolean(document.querySelector('input[type="email"], input[name="email"], input[autocomplete="email"], input[autocomplete="username"], input[autocomplete="one-time-code"]')) &&
+          /log in|sign in|continue with/i.test(bodyText.slice(0, 2000)));
+      const isBlocked = /^\/blocked\b/.test(path);
+
+      if (out.working || out.needsAuth || out.draft || isBlocked) {
+        out.state = 'protected';
+        out.protected = true;
+        out.reason = out.working ? 'working' : out.needsAuth ? 'needs_auth' : out.draft ? 'draft' : 'blocked';
+        return JSON.stringify(out);
+      }
+      if (isLogin || host === 'accountscenter.meta.com') {
+        out.state = 'healthy';
+        out.healthy = true;
+        out.protected = true;
+        out.reason = 'sign_in';
+        return JSON.stringify(out);
+      }
+      if (out.readyState === 'loading' && !out.offlineBanner && !out.errorPage) {
+        out.state = 'pending';
+        out.pending = true;
+        out.reason = 'loading';
+        return JSON.stringify(out);
+      }
+      if (isMuse && !out.offlineBanner && !out.errorPage &&
+          (out.hasComposer || out.hasChat || (hasChrome && textLen >= 200))) {
+        out.state = 'healthy';
+        out.healthy = true;
+        out.reason = 'ok';
+        return JSON.stringify(out);
+      }
+      if (out.readyState !== 'complete' && !out.offlineBanner && !out.errorPage && !out.blank) {
+        out.state = 'pending';
+        out.pending = true;
+        out.reason = 'loading';
+        return JSON.stringify(out);
+      }
+      out.reason = out.errorPage ? 'error_page' : out.offlineBanner ? 'offline_banner' : out.blank ? 'blank' : 'stuck_shell';
+      return JSON.stringify(out);
+    } catch (_) {
+      out.reason = 'probe_error';
+      return JSON.stringify(out);
     }
   })();"####;
 
@@ -2022,7 +2192,7 @@ pub fn build_group_thread_probe_js(adapter: &SiteAdapterConfig) -> String {
           const type = (el.getAttribute('type') || '').toLowerCase();
           if (type === 'hidden' || type === 'password' || type === 'email' || type === 'search') return false;
           const ph = ((el.getAttribute('placeholder') || el.getAttribute('aria-label') || '') + '').toLowerCase();
-          if (/\b(search|filter)\b|搜索|搜尋|筛选|篩選/.test(ph)) return false;
+          if (/\b(search|filter)\b/.test(ph)) return false;
           return isVis(el, 80, 16);
         };
         let composer = null;
@@ -2044,10 +2214,10 @@ pub fn build_group_thread_probe_js(adapter: &SiteAdapterConfig) -> String {
           composer = candidates[0] || null;
         }
         const clean = (v) => String(v || '').replace(/\s+/g, ' ').trim();
-        // Require a creation verb, the word 新, or a leading +: a bare
-        // 旁聊/對話/聊天 control usually opens a drawer/list and must not be
+        // Require a creation verb, the word New, or a leading +: a bare
+        // side-chat/chat control usually opens a drawer/list and must not be
         // treated as a new-thread entry.
-        const newThreadRe = /^(?:(?:副聊天室|旁聊)\s*[+＋]|[+＋]\s*(?:副聊天室|旁聊|对话|對話|聊天|新建|新增|new)|(?:新建|建立|新增|开始|開始|发起|發起|开启|開啟|创建|創建|开|開)\s*新?(?:副聊天室|旁聊|对话|對話|聊天)|新(?:副聊天室|旁聊|对话|對話|聊天)|(?:new|create|start|open)\s+(?:side\s+)?(?:chat|conversation|thread)|新建|新增|new)\s*(?:[+＋›>])?$/i;
+        const newThreadRe = /^(?:(?:side\s+chat)\s*\+|\+\s*(?:side\s+chat|chat|conversation|new)|(?:new|create|start|open)\s+(?:side\s+)?(?:chat|conversation|thread)|new)\s*(?:[+›>])?$/i;
         let hasNewChatButton = false;
         for (const sel of (adapter.newChatSelectors || [])) {
           if (!sel) continue;
@@ -2078,16 +2248,16 @@ pub fn build_group_thread_probe_js(adapter: &SiteAdapterConfig) -> String {
         );
         const bodyTxt = (document.body && document.body.innerText) || '';
         // Only a retry control corroborates a page error. A visible
-        // 退出/Log out control is normal chrome on healthy pages and must
+        // Log out control is normal chrome on healthy pages and must
         // not turn chat content like a lone "Not found" line into an error.
         const hasRetryBtn = Array.from(document.querySelectorAll('button, a, [role="button"]')).some((el) => {
           if (!isVis(el, 16, 12)) return false;
           const label = clean(el.innerText || el.getAttribute('aria-label') || '');
-          return /^(?:重试|重試|再試一次|Try again|Retry)$/i.test(label);
+          return /^(?:Try again|Retry)$/i.test(label);
         });
         const pageError = Boolean(
           /^\/blocked\b/.test(path)
-          || (/(?:^|\n)\s*(?:出错了|出錯了|Something went wrong|Application Error|应用出错|應用出錯|页面不存在|頁面不存在|Page not found|Not found)\s*(?:\n|$)/i.test(bodyTxt) && hasRetryBtn)
+          || (/(?:^|\n)\s*(?:Something went wrong|Application Error|Page not found|Not found)\s*(?:\n|$)/i.test(bodyTxt) && hasRetryBtn)
         );
         // DOM evidence for "this is an empty/new conversation": count real
         // message nodes (adapter assistant selectors plus role/bubble
@@ -2204,7 +2374,7 @@ pub fn build_group_thread_probe_js(adapter: &SiteAdapterConfig) -> String {
         const labelSeen = new Set();
         // Diagnostics: short known chrome labels only. Chat titles and
         // sentence-like labels must never be echoed into error messages.
-        const diagChromeLabelRe = /^[+＋]?\s*(?:聊天室|副聊天室|新副聊天室|新增副聊天室|建立副聊天室|開始副聊天室|開啟副聊天室|创建副聊天室|开始副聊天室|开启副聊天室|副聊天室選項|副聊天室选项|主要聊天室|主要聊天|建立空間|建立空间|旁聊|新旁聊|建立旁聊|新增旁聊|開始旁聊|開啟旁聊|开始旁聊|开启旁聊|對話|对话|新對話|新对话|建立對話|建立对话|新增對話|新增对话|聊天|新聊天|新建|新增|選單|菜单|側邊欄|侧边栏|chats?|side\s+chats?|new\s+side\s+chat|new\s+chat|threads?|conversation|menu|sidebar|drawer|new)\s*[+＋›>]?$/i;
+        const diagChromeLabelRe = /^\+?\s*(?:chats?|side\s+chats?|new\s+side\s+chat|new\s+chat|threads?|conversation|menu|sidebar|drawer|new)\s*[+›>]?$/i;
         for (const el of Array.from(document.querySelectorAll('button, a, [role="button"], [role="menuitem"], [role="tab"]'))) {
           if (!isVis(el, 14, 14) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
           const label = clean(el.getAttribute('aria-label') || el.getAttribute('title') || (el.innerText || '').split(/\r?\n/)[0] || '');
@@ -2274,11 +2444,11 @@ pub fn build_group_new_thread_click_js(adapter: &SiteAdapterConfig) -> String {
           || normalizeLabel(el.getAttribute('aria-label') || el.getAttribute('title') || '');
         const ariaOf = (el) => normalizeLabel(el.getAttribute('aria-label') || el.getAttribute('title') || '');
         // At least one creation marker is mandatory: a leading +, a creation
-        // verb, or 新. Bare 旁聊/副聊天室/副聊天室選項 is a drawer/list
-        // entry, not a create action; + 副聊天室, 新副聊天室, 建立副聊天室,
-        // + 旁聊, 新旁聊 and 建立旁聊 remain valid explicit entries.
-        const explicitSideRe = /^(?:(?:副聊天室|旁聊)\s*[+＋]|[+＋]\s*(?:副聊天室|旁聊)|(?:新建|建立|新增|开始|開始|发起|發起|开启|開啟|创建|創建|开|開)\s*新?(?:副聊天室|旁聊)|新(?:副聊天室|旁聊)|(?:new|create|start|open)\s+side\s+(?:chat|conversation|thread))\s*[+＋›>]?$/i;
-        const genericNewRe = /^(?:[+＋]\s*(?:对话|對話|聊天)|(?:新建|建立|新增|开始|開始|发起|發起|开启|開啟|创建|創建|开|開)\s*新?(?:对话|對話|聊天)|新(?:对话|對話|聊天)|(?:new|create|start|open)\s+(?:chat|conversation|thread)|新建|新增|New)\s*[+＋›>]?$/i;
+        // verb, or New. A bare side-chat / side-chat-options label is a drawer/list
+        // entry, not a create action; + side chat, New side chat and
+        // Create side chat remain valid explicit entries.
+        const explicitSideRe = /^(?:(?:side\s+chat)\s*\+|\+\s*(?:side\s+chat)|(?:new|create|start|open)\s+side\s+(?:chat|conversation|thread))\s*[+›>]?$/i;
+        const genericNewRe = /^(?:\+\s*(?:chat|conversation)|(?:new|create|start|open)\s+(?:chat|conversation|thread)|New)\s*[+›>]?$/i;
         const clickables = Array.from(document.querySelectorAll(
           'button, a, [role="button"], [role="menuitem"], [role="option"], [role="tab"], [role="listitem"], [role="treeitem"], [tabindex="0"]'
         )).filter((el) => isVis(el) && isEnabled(el));
@@ -2303,7 +2473,7 @@ pub fn build_group_new_thread_click_js(adapter: &SiteAdapterConfig) -> String {
         if (!target) {
           const visibleButtonLabels = [];
           const seen = new Set();
-          const diagChromeLabelRe = /^[+＋]?\s*(?:聊天室|副聊天室|新副聊天室|新增副聊天室|建立副聊天室|開始副聊天室|開啟副聊天室|创建副聊天室|开始副聊天室|开启副聊天室|副聊天室選項|副聊天室选项|主要聊天室|主要聊天|建立空間|建立空间|旁聊|新旁聊|建立旁聊|新增旁聊|開始旁聊|開啟旁聊|开始旁聊|开启旁聊|對話|对话|新對話|新对话|建立對話|建立对话|新增對話|新增对话|聊天|新聊天|新建|新增|選單|菜单|側邊欄|侧边栏|chats?|side\s+chats?|new\s+side\s+chat|new\s+chat|threads?|conversation|menu|sidebar|drawer|new)\s*[+＋›>]?$/i;
+          const diagChromeLabelRe = /^\+?\s*(?:chats?|side\s+chats?|new\s+side\s+chat|new\s+chat|threads?|conversation|menu|sidebar|drawer|new)\s*[+›>]?$/i;
           for (const el of clickables) {
             const label = rawLabelOf(el) || rawAriaOf(el);
             if (!label || label.length > 18 || /\d/.test(label) || !diagChromeLabelRe.test(label) || seen.has(label)) continue;
@@ -2311,7 +2481,7 @@ pub fn build_group_new_thread_click_js(adapter: &SiteAdapterConfig) -> String {
             visibleButtonLabels.push(label);
             if (visibleButtonLabels.length >= 12) break;
           }
-          return JSON.stringify({ ok: true, clicked: false, beforeUrl, visibleButtonLabels, error: '未找到新对话入口' });
+          return JSON.stringify({ ok: true, clicked: false, beforeUrl, visibleButtonLabels, error: 'New chat entry point not found' });
         }
         const label = labelOf(target) || ariaOf(target);
         const rect = target.getBoundingClientRect();
@@ -2423,7 +2593,7 @@ pub fn build_group_send_js_with_recovery(
         }
         if ((typeof window.__museHasPendingApproval === 'function' && window.__museHasPendingApproval())
             || (typeof window.__museFindAuthPrompt === 'function' && window.__museFindAuthPrompt())) {
-          return JSON.stringify({ ok: false, status: 'needs_auth', error: '检测到页面授权确认，请前往该账号页面点击允许' });
+          return JSON.stringify({ ok: false, status: 'needs_auth', error: 'Page approval confirmation detected; go to that account page and click Allow' });
         }
 
         const loginInputs = document.querySelectorAll('input[type="password"], input[type="email"]');
@@ -2437,7 +2607,7 @@ pub fn build_group_send_js_with_recovery(
           const type = (el.getAttribute('type') || '').toLowerCase();
           if (type === 'hidden' || type === 'password' || type === 'email' || type === 'search') return false;
           const ph = ((el.getAttribute('placeholder') || el.getAttribute('aria-label') || '') + '').toLowerCase();
-          if (/\b(search|filter)\b|搜索|筛选/.test(ph)) return false;
+          if (/\b(search|filter)\b/.test(ph)) return false;
           return isVis(el, 80, 16);
         };
 
@@ -2470,18 +2640,18 @@ pub fn build_group_send_js_with_recovery(
 
         if (!composer) {
           if ((window.__museAuthCheck && window.__museAuthCheck.status === 'invalid') || hasLoginForm || /^\/(login|signin|signup|auth)\b/.test(path)) {
-            return JSON.stringify({ ok: false, status: 'logged_out', error: '该账号登录态已失效，请前往重新登录' });
+            return JSON.stringify({ ok: false, status: 'logged_out', error: 'This account sign-in session has expired; go and sign in again' });
           }
           const bodyTxt = (document.body && document.body.innerText) || '';
           const hasRetryBtn = Array.from(document.querySelectorAll('button, a, [role="button"]')).some((el) => {
             if (!isVis(el, 16, 12)) return false;
             const label = ((el.innerText || el.getAttribute('aria-label') || '') + '').trim();
-            return /^(?:重试|Try again|退出|Log out)$/i.test(label);
+            return /^(?:Try again|Retry)$/i.test(label);
           });
-          if (/^\/blocked\b/.test(path) || (/(?:^|\n)\s*(?:出错了|Something went wrong|Application Error|应用出错)\s*(?:\n|$)/.test(bodyTxt) && hasRetryBtn)) {
-            return JSON.stringify({ ok: false, status: 'page_error', error: '该账号页面出错，请检查代理或清理重登' });
+          if (/^\/blocked\b/.test(path) || (/(?:^|\n)\s*(?:Something went wrong|Application Error)\s*(?:\n|$)/.test(bodyTxt) && hasRetryBtn)) {
+            return JSON.stringify({ ok: false, status: 'page_error', error: 'This account page has an error; check the proxy or clear the session and sign in again' });
           }
-          return JSON.stringify({ ok: false, status: 'no_composer', error: '当前页面未找到聊天输入框，请切换至该账号页检查登录状态' });
+          return JSON.stringify({ ok: false, status: 'no_composer', error: 'No chat composer found on the current page; switch to that account page and check the sign-in state' });
         }
 
         const resolveChatColumn = (comp) => {
@@ -2586,7 +2756,7 @@ pub fn build_group_send_js_with_recovery(
         const stripBaselineTail = (raw) => {
           let s = (raw || '').trim();
           for (let k = 0; k < 6; k++) {
-            const next = s.replace(/(?:\r?\n|\s|^)(?:\d{1,2}:\d{2}|Muse|已阅读|已发送|已连接|空闲中|复制|Copy|消息|检查下载)$/i, '').trim();
+            const next = s.replace(/(?:\r?\n|\s|^)(?:\d{1,2}:\d{2}|Muse|Read|Sent|Connected|Idle|Copy|Message|Check downloads)$/i, '').trim();
             if (next === s) break;
             s = next;
           }
@@ -2613,7 +2783,7 @@ pub fn build_group_send_js_with_recovery(
         const baselineMainNorm = normWs(baselineMainText);
         const baselineBlockNorms = baselineBlocks.map((bt) => normWs(stripBaselineTail(bt))).filter((s) => s.length >= 8);
         const lines = promptText.split('\n').map((l) => l.trim()).filter(Boolean);
-        const isFooterLine = (l) => l.includes('不要复述上方方括号标题') || l.includes('不要重复上方协议标签') || l.includes('不要重复以上协议标签');
+        const isFooterLine = (l) => l.includes('do not repeat the bracketed headings above') || l.includes('do not repeat the protocol labels above');
         const promptNeedle = (lines.length >= 2 && isFooterLine(lines[lines.length - 1]))
           ? lines[lines.length - 2]
           : (lines.length > 0 ? lines[lines.length - 1] : promptText.trim());
@@ -2623,17 +2793,17 @@ pub fn build_group_send_js_with_recovery(
           return n40 && (!baselineMainNorm || !baselineMainNorm.includes(n40));
         }) || headCandidates[0] || '';
         const promptHead = headPick.slice(0, 48);
-        const endMarker = '（请直接回答「当前问题」，不要复述上方方括号标题）';
+        const endMarker = '(Answer the "Current question" directly; do not repeat the bracketed headings above)';
         const baselineMarkerCount = baselineMainText ? (baselineMainText.split(endMarker).length - 1) : 0;
         const baselineNeedleCount = (baselineMainText && promptNeedle) ? (baselineMainText.split(promptNeedle).length - 1) : 0;
         const baselineHeadCount = (baselineMainText && promptHead) ? (baselineMainText.split(promptHead).length - 1) : 0;
         // v6.1 busyRe trap fix: never scan document.body / reply prose
         // for busy words. A technical final answer routinely contains
-        // 工作中/執行中/子代理/背景工作, and a body-wide count then stays
+        // \"working\"/\"executing\"/\"subagent\"/\"background work\", and a body-wide count then stays
         // above baseline forever. Only explicit status phrases inside
         // status/composer chrome count, as a weak signal. Noun-like
-        // generic words (子代理/背景工作/工作中/執行中 alone) are removed.
-        const statusBusyRe = /^(?:Researching\s+\w+|Searching\s+for\b|正在搜索|正在搜尋|正在联网搜索|正在聯網搜尋|正在检索|正在檢索|正在读取|正在讀取|正在解析|正在加载|正在載入|正在生成|正在產生|正在处理|正在處理|正在执行|正在執行|仍在发送中|仍在傳送中|傳送中|送出中|正在傳送|正在送出|正在發送|努力思考中|努力工作中|工具调用中|工具呼叫中|Thinking|Working|Generating|Processing)[….\s]*$/i;
+        // generic words (subagent/background work/working/executing alone) are removed.
+        const statusBusyRe = /^(?:Researching\s+\w+|Searching\s+for\b|Searching|Searching the web|Searching online|Retrieving|Reading|Parsing|Loading|Generating|Processing|Executing|Still sending|Sending|Thinking|Working|Calling tools?)[….\s]*$/i;
         const countStatusBusyWords = () => {
           const seen = new Set();
           let count = 0;
@@ -2721,7 +2891,7 @@ pub fn build_group_send_js_with_recovery(
             || (promptNeedle && baselineNeedleCount >= 1 && promptHead && baselineHeadCount >= 1);
           if (!recoverAnchorInDom) {
             delete window.__museGroupJobs[jobId];
-            return JSON.stringify({ ok: false, status: 'recover_anchor_not_found', stage: 'dedupe', error: '導回後未確認本輪 prompt anchor' });
+            return JSON.stringify({ ok: false, status: 'recover_anchor_not_found', stage: 'dedupe', error: 'Prompt anchor for this round was not confirmed after navigating back' });
           }
           if (!preserveExistingJob) {
             jobRec.baselineCount = 0;
@@ -2816,7 +2986,7 @@ pub fn build_group_send_js_with_recovery(
           if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
           if (!isVis(b, 16, 16)) return false;
           const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
-          if (/stop|停止|attach|upload|voice|mic|record|menu|上传|上傳|附件|附加|语音|語音|录音|錄音|听写|聽寫|dictat|模型/.test(label)) return false;
+          if (/stop|attach|upload|voice|mic|record|menu|dictat|model/.test(label)) return false;
           return true;
         };
         const findSendBtn = (allowSvgFallback) => {
@@ -2836,7 +3006,7 @@ pub fn build_group_send_js_with_recovery(
             for (const b of scope.querySelectorAll('button, [role="button"]')) {
               if (!isUsableSendBtn(b)) continue;
               const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
-              if (b.getAttribute('type') === 'submit' || /send|submit|发送|傳送|送出|發送|提交|提问|提問/.test(label)) return b;
+              if (b.getAttribute('type') === 'submit' || /send|submit|ask/.test(label)) return b;
             }
           }
           if (allowSvgFallback) {
@@ -2845,7 +3015,7 @@ pub fn build_group_send_js_with_recovery(
               const btns = Array.from(near.querySelectorAll('button, [role="button"]')).filter((b) => {
                 if (!isUsableSendBtn(b)) return false;
                 const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
-                if (/plus|add|新建|历史|歷史|新增/.test(label)) return false;
+                if (/plus|add|new|history/.test(label)) return false;
                 return Boolean(b.querySelector('svg'));
               });
               if (btns.length > 0) return btns[btns.length - 1];
@@ -2949,7 +3119,7 @@ pub fn build_stop_group_webview_js(adapter: &SiteAdapterConfig) -> String {
         for (const b of document.querySelectorAll('button, [role="button"]')) {
           if (b.disabled || !isVis(b)) continue;
           const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
-          if (/^(?:stop|停止|停止生成|中止|abort|cancel generation)$/.test(lbl) || /stop\s+(?:generating|streaming|response)|停止生成/.test(lbl)) {
+          if (/^(?:stop|abort|cancel generation)$/.test(lbl) || /stop\s+(?:generating|streaming|response)/.test(lbl)) {
             b.click();
             return JSON.stringify({ clicked: true });
           }
@@ -3046,14 +3216,14 @@ pub fn build_group_return_to_thread_js(bound_thread_url: &str) -> String {
             returnResult: visibleLink ? 'clicked_visible_link' : 'clicked_hidden_link' });
         }
         // No link in DOM at all: expand the side-chat drawer first
-        // (副聊天室選項 / 副聊天室 / 聊天室), then the manager retries
-        // this script shortly after. Never click 新副聊天室 (create) or
-        // 主要聊天室 (main-chat navigation).
-        const NEW_SIDE_RE = /^(?:(?:副聊天室|旁聊)\s*[+＋]|[+＋]\s*(?:副聊天室|旁聊)|(?:新建|建立|新增|开始|開始|发起|發起|开启|開啟|创建|創建|开|開)\s*新?(?:副聊天室|旁聊)|新(?:副聊天室|旁聊)|(?:new|create|start|open)\s+side\s+(?:chat|conversation|thread))\s*[+＋›>]?$/i;
+        // (side-chat options / side chats / chats), then the manager retries
+        // this script shortly after. Never click New side chat (create) or
+        // Main chat (main-chat navigation).
+        const NEW_SIDE_RE = /^(?:(?:side\s+chat)\s*\+|\+\s*(?:side\s+chat)|(?:new|create|start|open)\s+side\s+(?:chat|conversation|thread))\s*[+›>]?$/i;
         const DRAWER_ENTRIES = [
-          { kind: 'side_chat_options', re: /^(?:副聊天室選項|副聊天室选项|旁聊選項|旁聊选项|side\s*chat\s*options?)$/i },
-          { kind: 'side_chat_section', re: /^(?:副聊天室|旁聊|子对话|子對話|侧边对话|側邊對話|全部旁聊|全部副聊天室|Side\s*chats?|Side\s*threads?|Threads?)$/i },
-          { kind: 'chat_section', re: /^(?:聊天室|聊天室選項|聊天室选项|Chats?)$/i },
+          { kind: 'side_chat_options', re: /^(?:side\s*chat\s*options?)$/i },
+          { kind: 'side_chat_section', re: /^(?:Side\s*chats?|Side\s*threads?|Threads?)$/i },
+          { kind: 'chat_section', re: /^(?:Chat\s*options?|Chats?)$/i },
         ];
         const clickables = Array.from(document.querySelectorAll('button, a, [role="button"], [role="tab"], [role="menuitem"], summary, div[tabindex="0"]'))
           .filter((el) => isVis(el, 16, 16) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
@@ -3109,7 +3279,7 @@ pub fn build_group_poll_js(
         const jobId = __args.jobId;
         const memberAlias = (__args.memberAlias || '').trim();
         const job = window.__museGroupJobs && window.__museGroupJobs[jobId];
-        if (!job) return JSON.stringify({ state: 'error', text: '', error: '页面已刷新或任务上下文已丢失' });
+        if (!job) return JSON.stringify({ state: 'error', text: '', error: 'The page was refreshed or the task context was lost' });
 
         // v6.1: lock polling to the bound dedicated thread. The account
         // WebView is shared with the user's manual browsing, so reading
@@ -3161,7 +3331,7 @@ pub fn build_group_poll_js(
         let anchorPreconfirmed = false;
         let anchorPreEvidence = 'none';
         try {
-          const endMarkerPre = '（请直接回答「当前问题」，不要复述上方方括号标题）';
+          const endMarkerPre = '(Answer the "Current question" directly; do not repeat the bracketed headings above)';
           // Strict: the full end marker alone, or needle AND head
           // together. A sidebar chat title containing the question line
           // must not override the URL lock in another chat.
@@ -3174,7 +3344,7 @@ pub fn build_group_poll_js(
           // v6.5: never scan the whole body. The unsent prompt in the
           // composer and sidebar chat titles contain the same anchor
           // text, so body-wide counts falsely proved delivery while
-          // the UI still showed 仍在傳送中 and no new chat existed.
+          // the UI still showed \"still sending\" and no new chat existed.
           // Only chat-column text outside chrome/composer counts, and
           // even that is medium evidence until a user-turn node or the
           // full end marker in the message column confirms delivery.
@@ -3286,7 +3456,7 @@ pub fn build_group_poll_js(
           recoveryStage: diagState.recoveryStage || 'none',
           blockedStreamingUpdate: Boolean(diagState.blockedStreamingUpdate),
           // v7.1 sending-stall diag: distinguishes a fake-generating
-          // 仍在傳送中 stall (no assistant turn, no candidate progress
+          // \"still sending\" stall (no assistant turn, no candidate progress
           // for the whole sending window) from true generation.
           assistantTurnPresent: Boolean(diagState.assistantTurnPresent),
           sendingStatusMs: Math.round(diagState.sendingStatusMs || (job.sendingStatusSince ? (Date.now() - job.sendingStatusSince) : 0)),
@@ -3351,7 +3521,7 @@ pub fn build_group_poll_js(
         }
         if ((typeof window.__museHasPendingApproval === 'function' && window.__museHasPendingApproval())
             || (typeof window.__museFindAuthPrompt === 'function' && window.__museFindAuthPrompt())) {
-          return JSON.stringify({ state: 'needs_auth', text: job.lastText || '', error: '该账号触发授权确认，请前往原生页面点击允许后重试' });
+          return JSON.stringify({ state: 'needs_auth', text: job.lastText || '', error: 'This account triggered an approval confirmation; go to the native page, click Allow, and retry' });
         }
 
         const isInteractiveBtn = (b) => {
@@ -3362,7 +3532,7 @@ pub fn build_group_poll_js(
         const sendBtns = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
           if (!isInteractiveBtn(b)) return false;
           const t = (b.innerText || b.getAttribute('aria-label') || b.getAttribute('title') || b.getAttribute('data-testid') || '').trim();
-          return /^(发送|发送消息|傳送|傳送訊息|送出|Send|Send message)$/i.test(t);
+          return /^(Send|Send message)$/i.test(t);
         });
         const overlapsSendBtn = (el) => {
           if (!el || !sendBtns.length) return false;
@@ -3375,7 +3545,7 @@ pub fn build_group_poll_js(
         };
 
         const adapterStops = Array.isArray(adapter.stopButtonSelectors) ? adapter.stopButtonSelectors.filter(Boolean) : [];
-        const baseStopSelector = 'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-testid*="stop" i]';
+        const baseStopSelector = 'button[aria-label*="Stop" i], button[data-testid*="stop" i]';
         const stopSelector = adapterStops.length ? adapterStops.join(', ') + ', ' + baseStopSelector : baseStopSelector;
         // v6.1: strong signals (a real stop control) may block done;
         // weak signals (status-chrome busy words, resident
@@ -3395,7 +3565,7 @@ pub fn build_group_poll_js(
           for (const b of document.querySelectorAll('button, [role="button"]')) {
             if (!isInteractiveBtn(b) || overlapsSendBtn(b)) continue;
             const txt = (b.innerText || b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
-            if (/^(停止|停止生成|停止產生|停止回覆|停止回應|取消生成|取消產生|Stop|Stop generating|Stop response)$/i.test(txt)) { strongGenerating = true; genSignals.push('stop_label'); break; }
+            if (/^(Stop|Stop generating|Stop response)$/i.test(txt)) { strongGenerating = true; genSignals.push('stop_label'); break; }
           }
         }
 
@@ -3460,11 +3630,11 @@ pub fn build_group_poll_js(
 
         // v6.1 busyRe trap fix: never scan document.body / reply prose
         // for busy words. A technical final answer routinely contains
-        // 工作中/執行中/子代理/背景工作, and a body-wide count then stays
+        // \"working\"/\"executing\"/\"subagent\"/\"background work\", and a body-wide count then stays
         // above baseline forever. Only explicit status phrases inside
         // status/composer chrome count, as a weak signal. Noun-like
-        // generic words (子代理/背景工作/工作中/執行中 alone) are removed.
-        const statusBusyRe = /^(?:Researching\s+\w+|Searching\s+for\b|正在搜索|正在搜尋|正在联网搜索|正在聯網搜尋|正在检索|正在檢索|正在读取|正在讀取|正在解析|正在加载|正在載入|正在生成|正在產生|正在处理|正在處理|正在执行|正在執行|仍在发送中|仍在傳送中|傳送中|送出中|正在傳送|正在送出|正在發送|努力思考中|努力工作中|工具调用中|工具呼叫中|Thinking|Working|Generating|Processing)[….\s]*$/i;
+        // generic words (subagent/background work/working/executing alone) are removed.
+        const statusBusyRe = /^(?:Researching\s+\w+|Searching\s+for\b|Searching|Searching the web|Searching online|Retrieving|Reading|Parsing|Loading|Generating|Processing|Executing|Still sending|Sending|Thinking|Working|Calling tools?)[….\s]*$/i;
         const countStatusBusyWords = () => {
           const seen = new Set();
           let count = 0;
@@ -3504,16 +3674,16 @@ pub fn build_group_poll_js(
         }
 
         const extraWords = Array.isArray(adapter.transientStatusWords) ? adapter.transientStatusWords.map((w) => String(w || '').trim()).filter(Boolean) : [];
-        const extraIdleRe = /^(?:空闲中|已连接|已阅读|消息|检查下载|Idle|Connected|Muse)$/i;
+        const extraIdleRe = /^(?:Idle|Connected|Read|Message|Check downloads|Muse)$/i;
         let statusBusy = false;
         let progressText = '';
-        const isIdleOnlyStatus = (s) => /^(?:(?:Muse|空闲中|已连接|已阅读|消息|检查下载|Idle|Connected)[….\s]*)+$/i.test((s || '').trim());
+        const isIdleOnlyStatus = (s) => /^(?:(?:Muse|Idle|Connected|Read|Message|Check downloads)[….\s]*)+$/i.test((s || '').trim());
         const isTransientStatusText = (s) => {
           const t = (s || '').trim();
           if (!t) return false;
           if (memberAlias && t.toLowerCase() === memberAlias.toLowerCase()) return true;
           if (extraWords.some((w) => t === w || t === ('Muse\n' + w))) return true;
-          return /^(?:(?:Muse)[ \t\r\n]+(?:正在[\u4e00-\u9fa5]{1,10}|[\u4e00-\u9fa5]{1,8}中|已连接|已阅读|消息|Thinking|Warming\s*up|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)[….\s]*|(?:Muse)[ \t\r\n]*|(?:正在预热|预热中|空闲中|已连接|连接中|正在连接|仍在发送中|发送中|仍在傳送中|傳送中|送出中|正在傳送|正在送出|正在發送|仍在發送中|努力工作中|工作中|努力思考中|正在思考|思考中|正在搜索|正在搜尋|正在搜索网页|正在搜尋網頁|正在联网搜索|正在聯網搜尋|搜索中|搜尋中|正在检索|正在檢索|检索中|檢索中|正在回复|正在回覆|回复中|回覆中|正在分析|分析中|正在查询|正在查詢|查询中|查詢中|正在处理|正在處理|处理中|處理中|正在生成|正在產生|生成中|產生中|正在准备|正在準備|准备中|準備中|加载中|載入中|执行中|執行中|正在执行|正在執行|待命中|已阅读|消息|检查下载|Thinking|Warming\s*up|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)[….\s]*)+$/i.test(t);
+          return /^(?:(?:Muse)[ \t\r\n]+(?:Thinking|Warming\s*up|Sending|Still sending|Working|Searching|Searching the web|Searching online|Researching|Replying|Retrieving|Analyzing|Querying|Processing|Generating|Preparing|Loading|Executing|Connecting|Idle|Connected|Read|Message|Check downloads)[….\s]*|(?:Muse)[ \t\r\n]*|(?:Warming\s*up|Idle|Connected|Connecting|Reconnecting|Still sending|Sending|Working|Thinking|Searching|Searching the web|Searching online|Retrieving|Replying|Analyzing|Querying|Processing|Generating|Preparing|Loading|Executing|Standby|Read|Message|Check downloads|Researching)[….\s]*)+$/i.test(t);
         };
         const isPreambleProgressOnly = (txt) => {
           const s = (txt || '').trim();
@@ -3521,11 +3691,11 @@ pub fn build_group_poll_js(
           const lines = s.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
           if (lines.length === 0 || lines.length > 2) return false;
           const joined = lines.join(' ');
-          if (/(?:成功了|完成了|已完成|結論是|结论是|答案是|結果是|结果是|可以|不行|是|否)[。！？.!?]?$/.test(joined) && joined.length <= 40) return false;
-          if (/^-?\d+(?:[.,]\d+)?(?:\s*(?:元|%|秒|分鐘|分钟|小時|小时))?[。！？.!?]?$/.test(joined)) return false;
-          const optAddr = '(?:(?:好的|收到|明白|了解|沒問題|没问题|好|行|OK|Okay|老闆|老板|大佬|指揮官|指挥官)[，,、:：\\s]+)?';
-          const leadRe = new RegExp('^' + optAddr + '(?:我先|我來|我来|讓我先|让我先|先來|先来|我現在先|我现在先|我會先|我会先|馬上先|马上先)[^。！？!?]{2,120}(?:再|然後|然后|接著|接着|之後|之后|並|并|，|,)[^。！？!?]{2,100}[。！？.!?…]*$');
-          const verbRe = new RegExp('^' + optAddr + '(?:我|讓我|让我)(?:現在|现在|馬上|马上)?(?:會先|会先|先|來|来|正在)(?:對照|对照|查看|檢查|检查|確認|确认|分析|整理|搜尋|搜索|查詢|查询|讀取|读取|閱讀|阅读|處理|处理|核對|核对|覆核|複核|復核|復查|复查|核查|審查|审查|研究|比較|比较|比對|比对|盤點|盘点|梳理|查證|查证|驗證|验证|翻查|排查|調閱|调阅|檢視|检视|逐條|逐条|拉取)[^。！？!?]{1,140}[。！？.!?…]*$');
+          if (/(?:done|completed|finished|succeeded|conclusion is|answer is|result is|yes|no)[.!?]?$/i.test(joined) && joined.length <= 40) return false;
+          if (/^-?\d+(?:[.,]\d+)?(?:\s*(?:%|seconds?|minutes?|hours?|dollars?))?[.!?]?$/i.test(joined)) return false;
+          const optAddr = '(?:(?:Sure|Got it|Understood|No problem|Okay|OK|Boss|Commander)[,:\\s]+)?';
+          const leadRe = new RegExp('^' + optAddr + '(?:Let me first|I will first|First,? let me|Let me start by)[^.!?]{2,120}(?:then|next|after that|and then|,)[^.!?]{2,100}[.!?…]*$', 'i');
+          const verbRe = new RegExp('^' + optAddr + '(?:I am|Let me|I will)\\s+(?:now\\s+|first\\s+)?(?:checking|check|verifying|verify|reviewing|review|analyzing|analyze|searching|search|querying|query|reading|read|processing|process|comparing|compare|researching|research|organizing|organize|validating|validate|looking into|pulling up)[^.!?]{1,140}[.!?…]*$', 'i');
           return leadRe.test(joined)
             || verbRe.test(joined)
             || /^(?:(?:Sure|Got it|Understood|Okay|OK|Boss)[,:\s]+)?(?:Let me first|I'll first|I will first|First,? let me|I'm going to first|Let me check|Let me verify|Let me review)\b[^.!?]{4,160}[.!?…]*$/i.test(joined);
@@ -3548,24 +3718,24 @@ pub fn build_group_poll_js(
           return lines.every((l) =>
             /^(?:Muse)$/i.test(l)
             || (memberAlias && l.toLowerCase() === memberAlias.toLowerCase())
-            || /^(?:正在|努力|准备|开始)[^\n。！？!?]{1,32}$/.test(l)
-            || /^[\u4e00-\u9fa5A-Za-z0-9 _\-]{1,18}中$/.test(l)
-            || /^(?:正在|努力|开始)?(?:搜索|联网搜索|检索|查询|思考|深度思考|分析|阅读|读取|读入|解析|打开|下载|提取|整合|合并|修订|完善|优化|确认|等待|接收|获取|拉取|同步|写入|保存|浏览|整理|生成|处理|准备|加载|连接|预热|调用|执行|工作|研究|检查|审阅|评审|核对|评估|起草|撰写|编写|规划|制定|综合|汇总|梳理|对比|查看|构思|草拟|校验|复核|总结)[^\n。！？!?]{0,30}$/.test(l)
-            || /^(?:已(?:搜索|阅读|读取|检索|解析|接收|获取|加载|打开|提取|合并|整合|浏览|思考|检查|审阅|核对)[^\n。！？!?]{0,24})$/.test(l)
+            || /^(?:Still sending|Warming up|Searching the web|Searching online|Deep thinking)\b[^\n.!?]{0,40}$/i.test(l)
+            || /^(?:Searched|Read|Retrieved|Parsed|Received|Fetched|Loaded|Opened|Extracted|Merged|Integrated|Browsed|Thought|Checked|Reviewed|Verified)\b[^\n.!?]{0,40}$/i.test(l)
+            || /^(?:Searching|Researching|Thinking|Analyzing|Reading|Browsing|Generating|Loading|Fetching|Parsing|Opening|Merging|Synthesizing|Processing|Preparing|Running|Calling|Executing|Working|Warming\s*up|Sending|Retrieving|Checking|Reviewing|Drafting|Writing|Planning|Summarizing|Verifying|Evaluating|Connecting|Replying|Querying|Waiting|Receiving|Downloading|Integrating|Revising|Optimizing|Syncing|Saving|Comparing|Viewing|Standby)\b[^\n.!?]{0,70}$/i.test(l)
+            || /^(?:Thought for \d+s?|Connected|Idle|Read)$/i.test(l)
             || /^(?:Searching|Researching|Thinking|Analyzing|Reading|Browsing|Generating|Loading|Fetching|Parsing|Opening|Merging|Synthesizing|Processing|Preparing|Running|Calling|Executing|Working|Warming\s*up|Sending|Retrieving|Checking|Reviewing|Drafting|Writing|Planning|Summarizing|Verifying|Evaluating)\b[^\n.!?]{0,70}$/i.test(l)
           );
         };
         const escRe = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const cleanChrome = (txt) => {
           let s = (txt || '')
-            .replace(/(\r?\n\s*(复制|Copy|Copy code|Regenerate|重新生成|重试|Retry|Share|分享|Edit|编辑|Like|Dislike)\s*)+$/gi, '')
+            .replace(/(\r?\n\s*(Copy|Copy code|Regenerate|Retry|Share|Edit|Like|Dislike)\s*)+$/gi, '')
             .trim();
           s = stripLeadingPreamble(s);
           if (isTransientProgressOnly(s)) { statusBusy = true; if (!progressText) progressText = s; return ''; }
           if (isTransientStatusText(s)) { if (!isIdleOnlyStatus(s) && !extraIdleRe.test(s)) statusBusy = true; return ''; }
-          const leadStatusRe = /^(?:(?:Muse)\s*\r?\n+|(?:正在预热|预热中|空闲中|仍在发送中|发送中|仍在傳送中|傳送中|送出中|正在傳送|正在送出|正在發送|仍在發送中|正在搜索网页|正在联网搜索|正在搜索|搜索中|正在思考|思考中|读取中|解析中|处理中|生成中|正在[^\r\n。！？!?]{1,28}[。….]?|已(?:搜索|阅读|读取|检索|解析)[^\r\n]{0,20}[。….]?|Thinking[.\s]*|Searching[.\s]*|Reading[.\s]*|Thought for \d+s?)\s*\r?\n+)+/i;
+          const leadStatusRe = /^(?:(?:Muse)\s*\r?\n+|(?:Warming\s*up|Idle|Still sending|Sending|Searching the web|Searching online|Searching|Thinking|Reading|Parsing|Processing|Generating|Connecting|Working|Replying|Analyzing|Querying|Preparing|Loading|Executing|Standby|Connected|Read|Message|Check downloads|Researching|Retrieving)[….\s]*\r?\n+|(?:Thinking|Searching|Reading)[.\s]*\r?\n+|Thought for \d+s?\s*\r?\n+)+/i;
           s = s.replace(leadStatusRe, '').trim();
-          const tailRe = /(?:(?:Muse)[ \t\r\n]+(?:正在[\u4e00-\u9fa5]{1,10}|[\u4e00-\u9fa5]{1,8}中|已连接|已連結|已阅读|消息|Thinking|Warming\s*up|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)(?:[ \t\r\n]+消息)?)+$|(?:\r?\n|\s|^)(?:Muse|已连接|已連結|连接中|正在连接|正在预热|预热中|空闲中|閒置|仍在发送中|发送中|仍在傳送中|傳送中|送出中|正在傳送|正在送出|正在發送|仍在發送中|努力工作中|工作中|努力思考中|正在思考|思考中|正在搜索|正在搜索网页|搜索中|正在检索|检索中|正在回复|回复中|正在分析|分析中|正在查询|查询中|正在处理|处理中|正在生成|生成中|正在准备|准备中|加载中|待命中|消息|检查下载|檢查下載|检查版本历史|檢查版本歷史|停止|发送|Sending|已阅读|附加文件|开始听写|添加附件|发送消息|留下心情|共享页面|更多选项|\d{1,2}:\d{2})$/i;
+          const tailRe = /(?:(?:Muse)[ \t\r\n]+(?:Thinking|Warming\s*up|Sending|Still sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected|Read|Message)(?:[ \t\r\n]+Message)?)+$|(?:\r?\n|\s|^)(?:Muse|Connected|Connecting|Reconnecting|Warming\s*up|Idle|Still sending|Sending|Working|Thinking|Searching|Searching the web|Searching online|Retrieving|Replying|Analyzing|Querying|Processing|Generating|Preparing|Loading|Executing|Standby|Message|Check downloads|Check version history|Stop|Send|Read|Attach file|Start dictation|Add attachment|Send message|React|Share page|More options|\d{1,2}:\d{2})$/i;
           for (let k = 0; k < 10; k++) {
             let next = s.replace(tailRe, '').trim();
             if (memberAlias) {
@@ -3593,9 +3763,9 @@ pub fn build_group_poll_js(
           const nt = normWs(s);
           if (nt.length >= 12 && promptNormWs.includes(nt)) return true;
           if (job.promptHead && s.includes(job.promptHead) && s.length <= promptNorm.length + 120) return true;
-          if (promptNorm.startsWith('[阶段要求]') && s.startsWith('[阶段要求]') && s.length <= promptNorm.length + 120) return true;
+          if (promptNorm.startsWith('[Stage requirements]') && s.startsWith('[Stage requirements]') && s.length <= promptNorm.length + 120) return true;
           if (job.promptNeedle && s === job.promptNeedle && s.length <= promptNorm.length + 12) return true;
-          if ((s.includes('不要复述上方方括号标题') || s.includes('不要重复上方协议标签') || s.includes('不要重复以上协议标签')) && (s.includes('[当前问题]') || s.includes('[用户问题]') || s.includes('[当前群聊发言]'))) return true;
+          if (s.includes('do not repeat the bracketed headings above') && (s.includes('[Current question]') || s.includes('[User question]') || s.includes('[Current group message]'))) return true;
           return false;
         };
 
@@ -3668,7 +3838,7 @@ pub fn build_group_poll_js(
         const stripTailLite = (raw) => {
           let s = (raw || '').trim();
           for (let k = 0; k < 6; k++) {
-            const next = s.replace(/(?:\r?\n|\s|^)(?:\d{1,2}:\d{2}|Muse|已阅读|已发送|已连接|空闲中|复制|Copy|消息|检查下载)$/i, '').trim();
+            const next = s.replace(/(?:\r?\n|\s|^)(?:\d{1,2}:\d{2}|Muse|Read|Sent|Connected|Idle|Copy|Message|Check downloads)$/i, '').trim();
             if (next === s) break;
             s = next;
           }
@@ -3716,7 +3886,7 @@ pub fn build_group_poll_js(
         const allNodes = rawNodeList.filter((el) => !isExcluded(el) && !isMessageWrapper(el) && isVis(el, 20, 12));
 
         const fullMain = extractCleanText(searchRoot, true);
-        const endMarker = '（请直接回答「当前问题」，不要复述上方方括号标题）';
+        const endMarker = '(Answer the "Current question" directly; do not repeat the bracketed headings above)';
         const markerIdx = fullMain.lastIndexOf(endMarker);
         const needleIdx = job.promptNeedle ? fullMain.lastIndexOf(job.promptNeedle) : -1;
         const curMarkerCount = fullMain ? (fullMain.split(endMarker).length - 1) : 0;
@@ -3768,7 +3938,7 @@ pub fn build_group_poll_js(
 
         let userTurnBox = userAnchorEl;
         if (userTurnBox) {
-          const trivialSiblingRe = /^(?:\d{1,2}:\d{2}|👍|❤️|😂|🎉|复制|编辑|重试|Copy|Edit|Retry|已发送|已读)$/i;
+          const trivialSiblingRe = /^(?:\d{1,2}:\d{2}|👍|❤️|😂|🎉|Copy|Edit|Retry|Sent|Read)$/i;
           let cur = userTurnBox.parentElement;
           while (cur && cur !== searchRoot && cur !== chatCol && cur !== document.body) {
             if (composerBar && cur.contains(composerBar)) break;
@@ -3833,7 +4003,7 @@ pub fn build_group_poll_js(
         // full end marker inside the message column proves delivery.
         // Sidebar titles, composer text and needle/head question lines
         // do not; they produced anchorConfirmed=true while Anna's
-        // message still showed 仍在傳送中 and no new chat existed.
+        // message still showed \"still sending\" and no new chat existed.
         const anchorConfirmed = confirmedNewTurn || hasNewMarker;
         const anchorEvidence = confirmedNewTurn
           ? 'user_turn'
@@ -3851,7 +4021,7 @@ pub fn build_group_poll_js(
         diagState.composerHasPrompt = composerHasPrompt;
         // v6.6 strong delivery: a new user turn in a formal thread
         // with the composer cleared proves the prompt was sent and
-        // generation started, even if a residual 仍在傳送中 status
+        // generation started, even if a residual \"still sending\" status
         // line is still visible. That status alone must never flip
         // stillUnsent back on or report a send-trigger error.
         // v7.0: right after sending from a fresh side chat the URL
@@ -4124,14 +4294,14 @@ pub fn build_group_poll_js(
         if (!isGenerating && fatalChatNet && (now - (fatalChatNet.updatedAt || fatalChatNet.startedAt)) >= 2500) {
           cleanupJob();
           const msg = (fatalChatNet.status === 401 || fatalChatNet.status === 403)
-            ? ('账号登录态已失效（HTTP ' + fatalChatNet.status + '），请前往该账号页面重新登录')
+            ? ('Account sign-in session has expired (HTTP ' + fatalChatNet.status + '); go to that account page and sign in again')
             : fatalChatNet.status === 429
-              ? '触发站点限流（HTTP 429），请稍后点击重试'
-              : ('接口返回异常（HTTP ' + fatalChatNet.status + (fatalChatNet.errorSnippet ? '：' + fatalChatNet.errorSnippet : '') + '）');
+              ? 'Site rate limit triggered (HTTP 429); click retry later'
+              : ('API returned an error (HTTP ' + fatalChatNet.status + (fatalChatNet.errorSnippet ? ': ' + fatalChatNet.errorSnippet : '') + ')');
           return JSON.stringify({ state: 'error', text: '', error: msg, diag: makeDiag(genSignals, 0, anchorConfirmed) });
         }
 
-        const sendingRe = /(?:仍在(?:发送|傳送|發送)中|(?:正在)?(?:傳送|送出|發送|发送)中|正在(?:傳送|送出|發送|发送))/;
+        const sendingRe = /(?:still sending|sending)/i;
         let sendingStatusText = Boolean(progressText && sendingRe.test(progressText));
         if (!sendingStatusText) {
           // The pending-message status may live on the user bubble or
@@ -4146,7 +4316,7 @@ pub fn build_group_poll_js(
               const el = n.parentElement;
               if (!el || (el.closest && el.closest('nav, aside, header, footer, script, style, [class*="markdown" i], [class*="prose" i]'))) continue;
               if (activeComposer && activeComposer.contains(el)) continue;
-              if (/^(?:仍在(?:发送|傳送|發送)中|(?:正在)?(?:傳送|送出|發送|发送)中|正在(?:傳送|送出|發送|发送))$/.test(v)) { sendingStatusText = true; break; }
+              if (/^(?:still sending|sending)$/i.test(v)) { sendingStatusText = true; break; }
             }
           } catch (_) {}
         }
@@ -4158,7 +4328,7 @@ pub fn build_group_poll_js(
               ? 'progress'
               : 'none';
         // v7.1: strongDelivery used to suppress stalled_retry forever,
-        // so a web-side 仍在傳送中 fake-generating stall (user turn in
+        // so a web-side \"still sending\" fake-generating stall (user turn in
         // DOM, composer cleared, stop/status/aria lit, candidate empty
         // for the full 270s) never recovered. Keep the first 45s of
         // strong-delivery protection, then treat a *continuous* sending
@@ -4185,13 +4355,13 @@ pub fn build_group_poll_js(
           diagState.sendStage = 'sending_stall_reconcile';
           diagState.recoveryStage = 'sending_stall_reconcile';
           diagState.stillUnsent = false;
-          return JSON.stringify({ state: 'sending_stall_reconcile', text: '疑似卡在傳送中，正在確認…', transient: true, error: '', diag: makeDiag(genSignals, 0, anchorConfirmed) });
+          return JSON.stringify({ state: 'sending_stall_reconcile', text: 'Possibly stuck sending; confirming…', transient: true, error: '', diag: makeDiag(genSignals, 0, anchorConfirmed) });
         }
         // A persistent sending status with no strong delivery proof
         // (or an expected new thread that never materialised) is a
         // genuine stall even when the composer was already cleared
         // into a pending bubble: diag stillUnsent must not say false
-        // while the UI says 仍在傳送中.
+        // while the UI says \"still sending\".
         const expectedNewThread = Boolean(__args.expectedNewThread);
         // job.startThreadId may already be the freshly created
         // thread (baseline captured after creation), making
@@ -4227,12 +4397,12 @@ pub fn build_group_poll_js(
         }
 
         if (!job.lastText && sendingStallSuspected) {
-          progressText = '疑似卡在傳送中，正在確認…';
+          progressText = 'Possibly stuck sending; confirming…';
         } else if (!job.lastText && (strongDelivery || (anchorConfirmed && !newThreadMissing)) && effectiveGenerating && sendingStatusText) {
-          progressText = '已送達，正在生成…';
+          progressText = 'Delivered; generating…';
         }
         if (isAsyncAgent && !job.lastText && !progressText && anchorConfirmed && elapsedMs >= 7000) {
-          progressText = okPost ? ('已送达（HTTP ' + okPost.status + '），等待回复…') : '消息已发出，等待回复…';
+          progressText = okPost ? ('Delivered (HTTP ' + okPost.status + '); waiting for a reply…') : 'Message sent; waiting for a reply…';
         }
 
         const timedOut = stillUnsentEffective
@@ -4244,12 +4414,12 @@ pub fn build_group_poll_js(
           cleanupJob();
           const waitedSec = Math.round(elapsedMs / 1000);
           const msg = stillUnsentEffective
-            ? '消息已填入但未能自动触发发送，请前往该账号页面检查输入框'
+            ? 'Message was filled in but could not be sent automatically; go to that account page and check the composer'
             : okPost
-              ? ('消息已送达（已等待 ' + waitedSec + ' 秒），但未收到新回复，可前往该账号页查看或点击重试')
+              ? ('Message delivered (waited ' + waitedSec + ' s) but no new reply received; check that account page or click retry')
               : (!anchorConfirmed && !relevantNet.some((e) => e.method === 'POST'))
-                ? '未检测到发送请求发出，请检查该账号登录或网络状态后重试'
-                : ('发送后未检测到新回复（已等待 ' + waitedSec + ' 秒），可前往查看或点击重试');
+                ? 'No send request was detected; check that account sign-in or network state and retry'
+                : ('No new reply detected after sending (waited ' + waitedSec + ' s); check the page or click retry');
           return JSON.stringify({ state: 'error', text: '', error: msg, diag: makeDiag(genSignals, 0, anchorConfirmed) });
         }
 
@@ -4291,7 +4461,7 @@ pub fn build_inject_composer_js_with_url(text: &str, auto_submit: bool, expected
         const list = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]'))
           .filter((el) => !el.disabled && !el.readOnly && el.getBoundingClientRect().width >= 80);
         const el = list.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)[0];
-        if (!el) return JSON.stringify({ ok: false, error: '未在当前页面找到 Muse 输入框' });
+        if (!el) return JSON.stringify({ ok: false, error: 'Muse composer not found on the current page' });
         el.focus();
         if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
           const desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
@@ -4323,7 +4493,7 @@ pub fn build_inject_composer_js_with_url(text: &str, auto_submit: bool, expected
         if (autoSubmit) {
           setTimeout(() => {
             if (!sameSession()) return;
-            const btn = document.querySelector('button[aria-label*="发送"], button[aria-label*="傳送"], button[aria-label*="送出"], button[aria-label*="發送"], button[aria-label*="Send" i], button[type="submit"]');
+            const btn = document.querySelector('button[aria-label*="Send" i], button[type="submit"]');
             if (btn && !btn.disabled) btn.click();
           }, 120);
         }
@@ -4356,9 +4526,9 @@ pub fn build_submit_composer_js(expected_url: &str) -> String {
         if (expectedUrl && normUrl(location.href) !== normUrl(expectedUrl)) {
           return JSON.stringify({ ok: false, error: 'SESSION_MISMATCH', currentUrl: location.href });
         }
-        const btn = document.querySelector('button[aria-label*="发送"], button[aria-label*="傳送"], button[aria-label*="送出"], button[aria-label*="發送"], button[aria-label*="Send" i], button[type="submit"]');
+        const btn = document.querySelector('button[aria-label*="Send" i], button[type="submit"]');
         if (!btn || btn.disabled) {
-          return JSON.stringify({ ok: false, error: '发送按钮不可用', pageUrl: location.href });
+          return JSON.stringify({ ok: false, error: 'Send button is unavailable', pageUrl: location.href });
         }
         btn.click();
         return JSON.stringify({ ok: true, pageUrl: location.href });
@@ -4477,7 +4647,7 @@ pub const RELAY_READ_CHAT_JS: &str = r####"(() => {
     }
 
     let isGenerating = false;
-    const stopEls = document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-testid*="stop" i]');
+    const stopEls = document.querySelectorAll('button[aria-label*="Stop" i], button[data-testid*="stop" i]');
     for (const s of stopEls) {
       if (s.closest && s.closest('nav, aside, header')) continue;
       if (isLayoutVisible(s, 12, 12) && !s.disabled) { isGenerating = true; break; }
@@ -4524,7 +4694,7 @@ pub const RELAY_READ_CHAT_JS: &str = r####"(() => {
       return false;
     };
 
-    const CHROME_LINE_RE = /^(?:Muse|已阅读|已读|已发送|已送达|已连接|空闲中|连接中|正在连接|消息|发送|发送消息|停止|复制|Copy|Copy code|Regenerate|重新生成|重试|Retry|Share|分享|Edit|编辑|Like|Dislike|留下心情|回复|共享页面|更多选项|附加文件|开始听写|添加附件|检查下载|Spaces|设置|新建|新对话|New chat|Today|Yesterday|今天|昨天|\d{1,2}:\d{2}|(?:上午|下午|AM|PM)?\s*\d{1,2}:\d{2}|(?:\d{4}年)?\d{1,2}月\d{1,2}日(?:\s+\d{1,2}:\d{2})?|星期[一二三四五六日天](?:\s+\d{1,2}:\d{2})?)$/i;
+    const CHROME_LINE_RE = /^(?:Muse|Read|Sent|Delivered|Connected|Idle|Connecting|Reconnecting|Message|Send|Send message|Stop|Copy|Copy code|Regenerate|Retry|Share|Edit|Like|Dislike|React|Reply|Share page|More options|Attach file|Start dictation|Add attachment|Check downloads|Spaces|Settings|New|New chat|Today|Yesterday|\d{1,2}:\d{2}|(?:AM|PM)?\s*\d{1,2}:\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,?\s+\d{4})?(?:\s+\d{1,2}:\d{2})?|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)(?:\s+\d{1,2}:\d{2})?)$/i;
 
     const extractCleanText = (rootNode) => {
       if (!rootNode) return '';
@@ -5024,9 +5194,9 @@ pub fn build_relay_approve_pending_js(decision: &str) -> String {
       return false;
     };
     const getLbl = (b) => ((b.innerText || b.getAttribute('aria-label') || b.getAttribute('title') || '').replace(/\s+/g, ' ').trim());
-    const allowRe = /^(?:允许|允許|同意|确认|確認|批准|继续|繼續|仅本次允许|僅本次允許|始终允许|始終允許|运行|運行|执行|執行|Allow|Approve|Confirm|Continue|Accept|Allow once|Always allow|Run|Run command|Proceed)$/i;
-    const denyRe = /^(?:拒绝|拒絕|取消|不允许|不允許|不同意|Deny|Reject|Cancel|Decline|Don't allow)$/i;
-    const dangerRe = /(?:删除|刪除|清除|重置|覆盖|覆蓋|强制|強制|格式化|退出|注销|登出|delete|remove|drop|reset|overwrite|format|logout)/i;
+    const allowRe = /^(?:Allow|Approve|Confirm|Continue|Accept|Allow once|Always allow|Run|Run command|Proceed)$/i;
+    const denyRe = /^(?:Deny|Reject|Cancel|Decline|Don't allow)$/i;
+    const dangerRe = /(?:delete|remove|clear|reset|overwrite|force|format|logout|sign out)/i;
 
     const authBtn = typeof window.__museFindAuthPrompt === 'function' ? window.__museFindAuthPrompt() : null;
     if (decision === 'allow' && authBtn && !authBtn.disabled && authBtn.getAttribute('aria-disabled') !== 'true') {
@@ -5086,17 +5256,17 @@ pub const RELAY_OPEN_SIDE_CHATS_JS: &str = r####"(() => {
     const labelOf = (el) => clean((el.innerText || '').split(/\r?\n/)[0] || '')
       || clean(el.getAttribute('aria-label') || el.getAttribute('title') || '');
     const ariaOf = (el) => clean(el.getAttribute('aria-label') || el.getAttribute('title') || '');
-    // Drawer/section entries only. Bare 副聊天室/副聊天室選項/聊天室 opens
-    // the side-chat list; 新副聊天室 is a create action and 主要聊天室 is
+    // Drawer/section entries only. A bare side-chat / side-chat-options / chats label opens
+    // the side-chat list; New side chat is a create action and Main chat is
     // main-chat navigation, so neither is ever clicked here. Existing chat
     // titles never match these anchored labels.
-    const NEW_SIDE_RE = /^(?:(?:副聊天室|旁聊)\s*[+＋]|[+＋]\s*(?:副聊天室|旁聊)|(?:新建|建立|新增|开始|開始|发起|發起|开启|開啟|创建|創建|开|開)\s*新?(?:副聊天室|旁聊)|新(?:副聊天室|旁聊)|(?:new|create|start|open)\s+side\s+(?:chat|conversation|thread))\s*[+＋›>]?$/i;
+    const NEW_SIDE_RE = /^(?:(?:side\s+chat)\s*\+|\+\s*(?:side\s+chat)|(?:new|create|start|open)\s+side\s+(?:chat|conversation|thread))\s*[+›>]?$/i;
     const DRAWER_ENTRIES = [
-      { kind: 'side_chat_options', re: /^(?:副聊天室選項|副聊天室选项|旁聊選項|旁聊选项|side\s*chat\s*options?)$/i },
-      { kind: 'side_chat_section', re: /^(?:副聊天室|旁聊|子对话|子對話|侧边对话|側邊對話|全部旁聊|全部副聊天室|Side\s*chats?|Side\s*threads?|Threads?)$/i },
-      { kind: 'chat_section', re: /^(?:聊天室|聊天室選項|聊天室选项|Chats?)$/i },
+      { kind: 'side_chat_options', re: /^(?:side\s*chat\s*options?)$/i },
+      { kind: 'side_chat_section', re: /^(?:Side\s*chats?|Side\s*threads?|Threads?)$/i },
+      { kind: 'chat_section', re: /^(?:Chat\s*options?|Chats?)$/i },
     ];
-    const MENU_BTN_RE = /(?:副聊天室|聊天室|旁聊|side\s*chat|thread|sidebar|drawer|menu|侧边栏|側邊欄|菜单|選單|会话列表|對話列表)/i;
+    const MENU_BTN_RE = /(?:side\s*chat|chats?|thread|sidebar|drawer|menu|chat list)/i;
     const clickEl = (el) => {
       const rect = el.getBoundingClientRect();
       const base = { bubbles: true, cancelable: true, view: window,
@@ -5163,7 +5333,7 @@ pub const RELAY_CLOSE_OVERLAY_JS: &str = r####"(() => {
     for (const d of document.querySelectorAll('[role="dialog"], [aria-modal="true"]')) {
       const r = d.getBoundingClientRect();
       if (r.width < 100 || r.height < 100) continue;
-      const closeBtn = Array.from(d.querySelectorAll('button, [role="button"]')).find((b) => /^(?:关闭|Close|×|✕|返回|Back)$/i.test(((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.innerText || '')).trim()));
+      const closeBtn = Array.from(d.querySelectorAll('button, [role="button"]')).find((b) => /^(?:Close|×|✕|Back)$/i.test(((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.innerText || '')).trim()));
       if (closeBtn) closeBtn.click();
     }
     return JSON.stringify({ ok: true });
@@ -5185,9 +5355,9 @@ pub const RELAY_OPEN_SPACES_JS: &str = r####"(() => {
       return true;
     };
     const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-    const MAIN_OR_FEED_RE = /^(?:主聊|主聊天|主对话|Main\s*chat|动态|Feed|Activity)$/i;
-    const SPACE_TAB_RE = /^(?:空间|全部空间|我的空间|Spaces|Workspace|工作空间)$/i;
-    const SIDEBAR_BTN_RE = /(?:侧边栏|展开|菜单|sidebar|drawer|menu|navigation|nav)/i;
+    const MAIN_OR_FEED_RE = /^(?:Main\s*chat|Feed|Activity)$/i;
+    const SPACE_TAB_RE = /^(?:All spaces|My spaces|Spaces|Workspace)$/i;
+    const SIDEBAR_BTN_RE = /(?:expand|sidebar|drawer|menu|navigation|nav)/i;
     const clickables = Array.from(document.querySelectorAll('a, button, [role="button"], [role="tab"], [role="menuitem"], summary, div[tabindex="0"]'))
       .filter((el) => isVis(el, 16, 16));
     const leftRailVisible = clickables.some((el) => {
@@ -5205,7 +5375,7 @@ pub const RELAY_OPEN_SPACES_JS: &str = r####"(() => {
     if (spaceTab) {
       if (spaceTab.getAttribute('aria-expanded') === 'true') return JSON.stringify({ ok: true, clicked: false, alreadyOpen: true });
       spaceTab.click();
-      return JSON.stringify({ ok: true, clicked: true, kind: 'space_tab', label: clean(spaceTab.innerText || spaceTab.getAttribute('aria-label') || '空间') });
+      return JSON.stringify({ ok: true, clicked: true, kind: 'space_tab', label: clean(spaceTab.innerText || spaceTab.getAttribute('aria-label') || 'Spaces') });
     }
     const topLeftBtns = clickables.filter((b) => {
       const r = b.getBoundingClientRect();
@@ -5235,14 +5405,14 @@ pub const RELAY_LIST_THREADS_JS: &str = r####"(() => {
       return true;
     };
     const cleanLine = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-    const NAV_SECTION_RE = /^(?:对话|聊天|主页|首页|消息|Chat|Chats|Home|空间|Spaces|工作台|电脑|Computer|Workspace|邮件|收件箱|Inbox|Mail|媒体|视频|Media|应用|插件|工具|连接|Apps|Tools|Integrations|设置|偏好|偏好设置|Settings|Preferences)$/i;
-    const MAIN_CHAT_RE = /^(?:主聊|主聊天|主对话|Main\s*chat|Main)$/i;
-    const FEED_RE = /^(?:动态|Activity|Feed|Updates|探索|Discover)$/i;
-    const TRIGGER_OR_CHROME_RE = /^(?:旁聊|子对话|侧边对话|Side\s*chats?|Side\s*threads?|Threads?|最近|历史|全部|置顶|Pinned|Recent|History|All|关闭|Close|返回|Back|退出|注销|登录|注册|Log out|Sign out|Upgrade|升级|帮助|Help|隐私|Privacy|条款|Terms|折叠|收起|展开|Collapse|Expand|Search|搜索|更多|更多选项|More|发送|Send|停止|Stop|分享|Share|编辑|Edit|删除|Delete|取消|Cancel|确认|Confirm)$/i;
-    const NEW_THREAD_RE = /^(?:新建旁聊|新旁聊|开始旁聊|新建对话|新对话|发起旁聊|New\s*side\s*chat|New\s*thread|New\s*chat|\+\s*(?:旁聊|新建|New))$/i;
-    const NEW_SPACE_RE = /^(?:新建空间|新空间|创建空间|New\s*space|Create\s*space|\+\s*空间)$/i;
-    const SPACE_HEADING_RE = /(?:空间|Spaces?|工作空间|Workspace|文档|笔记|知识库)/i;
-    const SIDE_HEADING_RE = /(?:旁聊|子对话|Side\s*chats?|Side\s*threads?|Threads?)/i;
+    const NAV_SECTION_RE = /^(?:Chat|Chats|Home|Messages|Spaces|Workspace|Computer|Inbox|Mail|Media|Apps|Tools|Integrations|Settings|Preferences)$/i;
+    const MAIN_CHAT_RE = /^(?:Main\s*chat|Main)$/i;
+    const FEED_RE = /^(?:Activity|Feed|Updates|Discover)$/i;
+    const TRIGGER_OR_CHROME_RE = /^(?:Side\s*chats?|Side\s*threads?|Threads?|Pinned|Recent|History|All|Close|Back|Log out|Sign out|Upgrade|Help|Privacy|Terms|Collapse|Expand|Search|More|More options|Send|Stop|Share|Edit|Delete|Cancel|Confirm)$/i;
+    const NEW_THREAD_RE = /^(?:New\s*side\s*chat|New\s*thread|New\s*chat|\+\s*New)$/i;
+    const NEW_SPACE_RE = /^(?:New\s*space|Create\s*space|\+\s*Space)$/i;
+    const SPACE_HEADING_RE = /(?:Spaces?|Workspace|Documents|Notes|Knowledge base)/i;
+    const SIDE_HEADING_RE = /(?:Side\s*chats?|Side\s*threads?|Threads?)/i;
 
     const curPath = (location.pathname || '/').replace(/\/+$/, '') || '/';
     const winW = window.innerWidth || 1000;
@@ -5283,7 +5453,7 @@ pub const RELAY_LIST_THREADS_JS: &str = r####"(() => {
       const key = (pathname || label).toLowerCase();
       if (!key || seenNavKeys.has(key)) return;
       seenNavKeys.add(key);
-      navTabs.push({ label: label || pathname.replace(/^\//, '') || '主聊天', href: fullHref, pathname, active: Boolean(isActive), unread: Boolean(hasUnread) });
+      navTabs.push({ label: label || pathname.replace(/^\//, '') || 'Main chat', href: fullHref, pathname, active: Boolean(isActive), unread: Boolean(hasUnread) });
     };
 
     for (const el of document.querySelectorAll('nav a, nav button, aside a, aside button, [role="navigation"] a, [role="navigation"] button, a[href^="/"]')) {
@@ -5297,8 +5467,8 @@ pub const RELAY_LIST_THREADS_JS: &str = r####"(() => {
       const isKnownPath = /^\/(?:spaces|settings|inbox|mail|media|apps|tools|computer|profile|account|explore|files|memory|feed|activity)?$/.test(pathname);
       if ((NAV_SECTION_RE.test(label) || FEED_RE.test(label) || (isKnownPath && pathname)) && inBottomOrNav) {
         const isActive = el.getAttribute('aria-current') === 'page' || el.getAttribute('aria-selected') === 'true' || (pathname && pathname === curPath);
-        const hasUnread = Boolean(el.querySelector('[class*="unread" i], [class*="dot" i], [class*="badge" i]') || /未读|unread/i.test(aria));
-        const displayLabel = label || (pathname === '/' ? '主聊天' : pathname === '/spaces' ? '空间' : pathname === '/settings' ? '设置' : pathname.replace(/^\//, ''));
+        const hasUnread = Boolean(el.querySelector('[class*="unread" i], [class*="dot" i], [class*="badge" i]') || /unread/i.test(aria));
+        const displayLabel = label || (pathname === '/' ? 'Main chat' : pathname === '/spaces' ? 'Spaces' : pathname === '/settings' ? 'Settings' : pathname.replace(/^\//, ''));
         addNavTab(displayLabel, fullHref, pathname, isActive, hasUnread);
       }
     }
@@ -5401,7 +5571,7 @@ pub const RELAY_LIST_THREADS_JS: &str = r####"(() => {
       if (NAV_SECTION_RE.test(title) && !MAIN_CHAT_RE.test(title)) continue;
 
       const isActive = el.getAttribute('aria-current') === 'page' || el.getAttribute('aria-selected') === 'true' || el.getAttribute('data-active') === 'true' || el.getAttribute('data-state') === 'active' || (pathname && pathname === curPath && pathname !== '/');
-      const hasUnread = Boolean(el.querySelector('[class*="unread" i], [class*="dot" i], [class*="badge" i], [data-unread="true"]') || /未读|unread/i.test(aria + ' ' + preview));
+      const hasUnread = Boolean(el.querySelector('[class*="unread" i], [class*="dot" i], [class*="badge" i], [data-unread="true"]') || /unread/i.test(aria + ' ' + preview));
 
       let kind = '';
       if (MAIN_CHAT_RE.test(title) || pathname === '/') {
@@ -5409,10 +5579,10 @@ pub const RELAY_LIST_THREADS_JS: &str = r####"(() => {
         if (r.left < 240) mainRailLeft = r.left;
       } else if (/^\/(?:spaces?|canvas|docs?|notes?|boards?|workspaces?|projects?)(?:\/|$)/i.test(pathname)) kind = 'space';
       else if (/^\/(?:c|chat|chats|side|side-chat|sidechat|thread|threads|conversation|conversations|dm)\//i.test(pathname)) kind = 'side_chat';
-      else if (/未读更新|unread/i.test(preview)) kind = 'side_chat';
+      else if (/unread/i.test(preview)) kind = 'side_chat';
       else kind = findSectionHint(el);
       if (!kind) {
-        if (/空间/.test(title) || /^(?:点子|目标|备忘|待办|日程|Ideas|Goals|Notes|Tasks)$/i.test(title)) kind = 'space';
+        if (/spaces?/i.test(title) || /^(?:Ideas|Goals|Notes|Tasks)$/i.test(title)) kind = 'space';
       }
       parsedRows.push({
         el, r, colBucket: Math.round(r.left / 70), inDialogOrDrawer, kind,
@@ -5504,11 +5674,11 @@ pub const RELAY_OPEN_MUSE_SETTINGS_JS: &str = r####"(() => {
       return true;
     };
     const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-    const SET_RE = /^(?:设置|偏好设置|账号设置|账户设置|通用设置|Settings|Preferences|Account\s*settings)$/i;
-    const MORE_RE = /^(?:更多|菜单|个人|账号|账户|我的|Menu|More|Profile|Account)$/i;
+    const SET_RE = /^(?:Settings|Preferences|Account\s*settings|General\s*settings)$/i;
+    const MORE_RE = /^(?:Menu|More|Profile|Account)$/i;
 
     if (/\/settings\b/i.test(location.pathname)) return JSON.stringify({ ok: true, alreadyOpen: true, method: 'url' });
-    const openDialog = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]')).find((d) => isVis(d, 200, 180) && /(?:设置|订阅|账号|通用|Settings|Subscription|Account|Preferences)/i.test((d.innerText || '').slice(0, 400)));
+    const openDialog = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]')).find((d) => isVis(d, 200, 180) && /(?:Settings|Subscription|Account|Preferences)/i.test((d.innerText || '').slice(0, 400)));
     if (openDialog) return JSON.stringify({ ok: true, alreadyOpen: true, method: 'dialog' });
 
     const els = Array.from(document.querySelectorAll('a, button, [role="button"], [role="menuitem"], [role="tab"]')).filter((el) => isVis(el, 18, 18));
@@ -5600,7 +5770,7 @@ pub fn build_relay_click_item_js(href: Option<&str>, label: Option<&str>) -> Str
         }}
       }}
     }}
-    return JSON.stringify({{ ok: false, error: '未找到对应入口' }});
+    return JSON.stringify({{ ok: false, error: 'Matching entry point not found' }});
   }} catch (err) {{
     return JSON.stringify({{ ok: false, error: String(err && (err.message || err)) }});
   }}
@@ -5636,7 +5806,7 @@ pub const RELAY_READ_SECTION_VIEW_JS: &str = r####"(() => {
       const r = t.getBoundingClientRect();
       if (r.top > winH - 76 && !activeDialog) continue;
       const label = clean((t.innerText || '').split(/\r?\n/)[0] || t.getAttribute('aria-label') || '').slice(0, 32);
-      if (!label || label.length < 2 || /^(?:关闭|Close|×|✕)$/i.test(label)) continue;
+      if (!label || label.length < 2 || /^(?:Close|×|✕)$/i.test(label)) continue;
       const key = label.toLowerCase();
       if (seenTabs.has(key)) continue;
       seenTabs.add(key);
@@ -5661,7 +5831,7 @@ pub const RELAY_READ_SECTION_VIEW_JS: &str = r####"(() => {
       const lines = (row.innerText || '').split(/\r?\n/).map(clean).filter(Boolean);
       if (lines.length === 0) continue;
       const title = lines[0].slice(0, 80);
-      if (title.length < 2 || /^(?:关闭|Close|×|✕)$/i.test(title)) continue;
+      if (title.length < 2 || /^(?:Close|×|✕)$/i.test(title)) continue;
       if (seenTabs.has(title.toLowerCase()) && !row.querySelector('input[type="checkbox"], [role="switch"]')) continue;
       const subtitle = lines.slice(1, 4).join(' · ').slice(0, 160);
       let href = '';
@@ -5687,7 +5857,7 @@ pub const RELAY_READ_SECTION_VIEW_JS: &str = r####"(() => {
       if (!activeDialog && btn.closest('nav, aside')) continue;
       if (btn.closest('[role="tablist"]')) continue;
       const label = clean(btn.innerText || btn.getAttribute('aria-label') || '').slice(0, 36);
-      if (!label || label.length < 2 || /^(?:关闭|Close|×|✕)$/i.test(label)) continue;
+      if (!label || label.length < 2 || /^(?:Close|×|✕)$/i.test(label)) continue;
       if (seenAct.has(label.toLowerCase()) || seenTabs.has(label.toLowerCase())) continue;
       seenAct.add(label.toLowerCase());
       actions.push({ label });
@@ -5696,7 +5866,7 @@ pub const RELAY_READ_SECTION_VIEW_JS: &str = r####"(() => {
 
     const navTabs = [];
     const seenNav = new Set();
-    const NAV_RE = /^(?:对话|主聊|空间|Spaces|工作台|电脑|Computer|邮件|收件箱|Inbox|Mail|媒体|视频|Media|应用|插件|工具|连接|Apps|Tools|设置|Settings)$/i;
+    const NAV_RE = /^(?:Chat|Main chat|Spaces|Workspace|Computer|Inbox|Mail|Media|Apps|Tools|Settings)$/i;
     for (const el of document.querySelectorAll('nav a, nav button, aside a, aside button, [role="navigation"] a, [role="navigation"] button, a[href^="/"]')) {
       if (!isVis(el, 18, 18)) continue;
       const hrefRaw = el.getAttribute('href') || '';
@@ -5707,7 +5877,7 @@ pub const RELAY_READ_SECTION_VIEW_JS: &str = r####"(() => {
       const label = clean((el.innerText || '').split(/\r?\n/)[0] || el.getAttribute('aria-label') || el.getAttribute('title') || '').slice(0, 28);
       const isKnown = /^\/(?:spaces|settings|inbox|mail|media|apps|tools|computer|files|memory)$/.test(pathname);
       if (!NAV_RE.test(label) && !isKnown) continue;
-      if (pathname === '/' || /^(?:对话|主聊)$/i.test(label)) continue;
+      if (pathname === '/' || /^(?:Chat|Main chat)$/i.test(label)) continue;
       const key = (pathname || label).toLowerCase();
       if (seenNav.has(key)) continue;
       seenNav.add(key);
@@ -5800,7 +5970,7 @@ pub fn build_relay_tap_point_js(x: f64, y: f64) -> String {
     const vx = {x};
     const vy = {y};
     const hit = document.elementFromPoint(vx, vy);
-    if (!hit) return JSON.stringify({{ ok: false, error: '点击位置超出页面范围' }});
+    if (!hit) return JSON.stringify({{ ok: false, error: 'Click position is outside the page bounds' }});
     if (hit.tagName === 'IFRAME') {{
       try {{
         const ir = hit.getBoundingClientRect();
@@ -6094,7 +6264,7 @@ pub const RELAY_CAPTURE_SPACE_HTML_JS: &str = r####"(() => {
     const isChatLike = sourceKind === 'main' && Boolean(
       targetRoot &&
       (
-        /^\s*(?:助手消息：|用户消息：)/.test((targetRoot.textContent || '').trim()) ||
+        /^\s*(?:Assistant message:|User message:)/i.test((targetRoot.textContent || '').trim()) ||
         (targetRoot.querySelector('textarea, [contenteditable="true"]') && iframeCount > 0)
       )
     );
@@ -6153,7 +6323,7 @@ pub fn build_relay_click_act_js(act_id: &str, label: &str) -> String {
     for (const f of document.querySelectorAll('iframe')) {{
       try {{ if (tryDoc(f.contentDocument)) return JSON.stringify({{ ok: true, method: 'same_origin_iframe_act' }}); }} catch (_) {{}}
     }}
-    return JSON.stringify({{ ok: false, error: '未找到对应交互元素' }});
+    return JSON.stringify({{ ok: false, error: 'Matching interactive element not found' }});
   }} catch (err) {{
     return JSON.stringify({{ ok: false, error: String(err && (err.message || err)) }});
   }}
@@ -6171,11 +6341,11 @@ pub fn scan_scheduled_tasks_js(skip_refresh: bool) -> String {
     const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
     const tasks = [];
     const seen = new Set();
-    const STRONG_SCHED_RE = /(?:每天|每日|每周|每月|每小时|每隔|工作日|定时任务|预定任务|计划任务|每日同步|心跳|下次执行|即将执行|cron|daily|weekly|monthly|hourly|every\s+(?:\d+\s*)?(?:min|minute|hour|day|week|month|weekday|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|scheduled\s+task|recurring|next\s+run|upcoming\s+task)/i;
-    const PANEL_SCHED_RE = /(?:每天|每日|每周|每月|每小时|每隔|工作日|明天|下周|定时|预定|计划|下次|即将|cron|daily|weekly|monthly|hourly|every\s+|tomorrow|next\s+week|scheduled|recurring|upcoming|at\s+\d{{1,2}}:\d{{2}}|\d{{1,2}}:\d{{2}}\s*(?:AM|PM)?)/i;
-    const SECTION_HEAD_RE = /(?:定时任务|预定任务|计划任务|即将执行|计划中|scheduled\s+tasks?|upcoming(?:\s+tasks?)?|automations?|routines?)/i;
-    const STATUS_RE = /(?:已启用|运行中|启用|active|enabled|paused|已暂停|暂停|disabled|已完成|completed|待执行|upcoming|scheduled)/i;
-    const UI_CHROME_RE = /^(?:定时任务|预定任务|计划任务|即将执行|全部|刷新|新建|添加|创建|编辑|删除|查看全部|展开|收起|scheduled\s*tasks?|upcoming|all|new|add|create|edit|delete|refresh|view\s*all|more)$/i;
+    const STRONG_SCHED_RE = /(?:cron|daily|weekly|monthly|hourly|every\s+(?:\d+\s*)?(?:min|minute|hour|day|week|month|weekday|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|scheduled\s+task|recurring|next\s+run|upcoming\s+task|heartbeat)/i;
+    const PANEL_SCHED_RE = /(?:cron|daily|weekly|monthly|hourly|every\s+|tomorrow|next\s+week|scheduled|recurring|upcoming|at\s+\d{{1,2}}:\d{{2}}|\d{{1,2}}:\d{{2}}\s*(?:AM|PM)?)/i;
+    const SECTION_HEAD_RE = /(?:scheduled\s+tasks?|upcoming(?:\s+tasks?)?|automations?|routines?)/i;
+    const STATUS_RE = /(?:active|enabled|running|paused|disabled|completed|upcoming|scheduled)/i;
+    const UI_CHROME_RE = /^(?:scheduled\s*tasks?|upcoming|all|refresh|new|add|create|edit|delete|view\s*all|expand|collapse|more)$/i;
 
     const pushTask = (title, schedule, status, nextRun, source) => {{
       const t = clean(title).slice(0, 90);
@@ -6185,8 +6355,8 @@ pub fn scan_scheduled_tasks_js(skip_refresh: bool) -> String {
       seen.add(key);
       tasks.push({{
         title: t,
-        schedule: clean(schedule).slice(0, 64) || '定时执行',
-        status: clean(status).slice(0, 24) || '已启用',
+        schedule: clean(schedule).slice(0, 64) || 'Scheduled',
+        status: clean(status).slice(0, 24) || 'Enabled',
         nextRun: clean(nextRun).slice(0, 40) || '',
         source: clean(source) || 'dom',
       }});
@@ -6333,7 +6503,7 @@ pub fn scan_scheduled_tasks_js(skip_refresh: bool) -> String {
           const raw = m[0];
           const titleM = raw.match(/"(?:title|name|label|summary|prompt|description)"\s*:\s*"([^"]{{2,90}})"/);
           const stM = raw.match(/"(?:status|state)"\s*:\s*"([^"]{{2,24}})"/);
-          if (titleM) pushTask(titleM[1], m[1], stM ? stM[1] : '已启用', '', 'next_f');
+          if (titleM) pushTask(titleM[1], m[1], stM ? stM[1] : 'Enabled', '', 'next_f');
         }}
       }}
     }}
@@ -6384,7 +6554,7 @@ pub fn build_upload_local_file_js(
         return cands[cands.length - 1] || null;
       };
 
-      const ATTACH_REJECT_RE = /(?:too\s+large\s+to\s+attach|file\s+(?:is\s+)?too\s+large|exceeds?\s+(?:the\s+)?(?:size\s+)?limit|附件过大|图片过大|文件过大|超出.*大小限制|檔案過大|圖片過大|파일이\s*너무\s*큽니다)/i;
+      const ATTACH_REJECT_RE = /(?:too\s+large\s+to\s+attach|file\s+(?:is\s+)?too\s+large|exceeds?\s+(?:the\s+)?(?:size\s+)?limit)/i;
       const collectVisibleRejects = () => {
         const out = [];
         const nodes = document.querySelectorAll('[role="alert"], [role="status"], [class*="toast" i], [class*="error" i]');
@@ -6431,7 +6601,7 @@ pub fn build_upload_local_file_js(
         }
       }
       if (attachedVia === 'none') {
-        return JSON.stringify({ ok: false, error: '未在 Muse 页面找到可上传文件的输入框' });
+        return JSON.stringify({ ok: false, error: 'No file-upload input found on the Muse page' });
       }
 
       let promptInjected = false;
@@ -6456,7 +6626,7 @@ pub fn build_upload_local_file_js(
       let submitScheduled = false;
       const immediateReject = findNewAttachmentRejection();
       if (immediateReject) {
-        return JSON.stringify({ ok: false, error: '附件被 Muse 拒收：' + immediateReject, attachmentRejected: true });
+        return JSON.stringify({ ok: false, error: 'Attachment rejected by Muse: ' + immediateReject, attachmentRejected: true });
       }
       if (cfg.autoSubmit === true) {
         submitScheduled = true;
@@ -6468,8 +6638,8 @@ pub fn build_upload_local_file_js(
             const btns = Array.from(scope.querySelectorAll('button, [role="button"]')).filter((b) => {
               if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
               const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.textContent || '')).toLowerCase();
-              if (/stop|停止|attach|upload|voice|mic|上传|附件|语音/.test(lbl)) return false;
-              return b.type === 'submit' || /send|submit|发送|提交/.test(lbl);
+              if (/stop|attach|upload|voice|mic|record|menu|dictat|model/.test(lbl)) return false;
+              return b.type === 'submit' || /send|submit/.test(lbl);
             });
             const target = btns[btns.length - 1];
             if (target) {
@@ -6497,8 +6667,283 @@ pub fn build_upload_local_file_js(
   tpl.replace("__PAYLOAD__", &payload)
 }
 
+/// Scan the current chat for a downloadable Transfer export attachment.
+///
+/// With `click` false this only reports candidates, which the caller uses as
+/// the pre-export baseline. With `click` true it clicks the newest candidate
+/// that was not in `baseline_keys`, preferring a `muse-chat-transfer-*.zip`
+/// or `.md` file over any other new `.zip` / `.md` download control. Inside
+/// a file card it prefers an explicit download/save link or button over the
+/// card itself. Returns JSON:
+/// `{ ok, candidates: [{ key, name, preferred, isNew, href }], clicked,
+///    clickedName, clickedKey }`.
+pub fn build_transfer_attachment_js(baseline_keys: &[String], click: bool) -> String {
+  let payload = serde_json::json!({
+    "baselineKeys": baseline_keys,
+    "click": click
+  })
+  .to_string();
+  let tpl = r####"(() => {
+    try {
+      const cfg = __PAYLOAD__;
+      const baseline = new Set(Array.isArray(cfg.baselineKeys) ? cfg.baselineKeys : []);
+      const shouldClick = cfg.click === true;
+
+      const isVis = (el) => {
+        if (!el || !el.isConnected) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width < 8 || r.height < 8) return false;
+        try {
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden') return false;
+          const op = parseFloat(st.opacity);
+          if (!Number.isNaN(op) && op <= 0.02) return false;
+        } catch (_) {}
+        return true;
+      };
+      const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+      const decodeSafe = (s) => {
+        try { return decodeURIComponent(String(s || '')); } catch (_) { return String(s || ''); }
+      };
+      const inChrome = (el) => Boolean(el.closest && el.closest(
+        'nav, aside, header, footer, form, [role="navigation"], [role="banner"], [contenteditable="true"]'
+      ));
+      const labelOf = (el) => clean(
+        (el.getAttribute && (el.getAttribute('aria-label') || '')) + ' ' +
+        (el.getAttribute && (el.getAttribute('title') || '')) + ' ' +
+        (el.getAttribute && (el.getAttribute('data-testid') || '')) + ' ' +
+        (el.innerText || el.textContent || '')
+      );
+      const hrefOf = (el) => {
+        const raw = (el.getAttribute && (el.getAttribute('href') || '')) || el.href || '';
+        return decodeSafe(raw);
+      };
+      const hrefPathOf = (href) => {
+        try {
+          const u = new URL(href, location.href);
+          return (u.origin + u.pathname).toLowerCase();
+        } catch (_) {
+          return String(href || '').split(/[?#]/)[0].toLowerCase();
+        }
+      };
+
+      const PREFERRED_RE = /muse-chat-transfer-[^\s"'<>\/\\]+?\.(?:zip|md)\b/i;
+      const GENERIC_FILE_RE = /[^\s"'<>\/\\]+?\.(?:zip|md)\b/i;
+      const DOWNLOAD_LABEL_RE = /\b(?:download|save)\b/i;
+
+      // Find the downloadable file name an element refers to, if any.
+      // Preferred Transfer names count anywhere in the element text, label,
+      // download attribute, or href. A generic .zip/.md name only counts
+      // when the element actually looks like a download control (download
+      // attribute, file-extension href, or download/save label), so plain
+      // mentions of a file name in message text are ignored.
+      const fileNameFor = (el) => {
+        const downloadAttr = decodeSafe((el.getAttribute && el.getAttribute('download')) || '');
+        const href = hrefOf(el);
+        const haystack = clean(downloadAttr + ' ' + href + ' ' + labelOf(el));
+        const preferred = haystack.match(PREFERRED_RE);
+        if (preferred) return { name: preferred[0], preferred: true, href };
+        const generic = haystack.match(GENERIC_FILE_RE);
+        if (!generic) return null;
+        const hrefPath = hrefPathOf(href);
+        const looksLikeDownload = Boolean(downloadAttr) ||
+          /\.(?:zip|md)$/.test(hrefPath) ||
+          DOWNLOAD_LABEL_RE.test(labelOf(el)) ||
+          /(?:download|attachment|file)/i.test(hrefPath);
+        if (!looksLikeDownload) return null;
+        return { name: generic[0], preferred: false, href };
+      };
+
+      // The control to click for a candidate root: an explicit download/save
+      // link or button inside a file card wins over the card itself.
+      const clickTargetFor = (root) => {
+        if (root.querySelectorAll) {
+          const inner = Array.from(root.querySelectorAll('a[href], button, [role="button"], [role="link"]'))
+            .filter((el) => el !== root && isVis(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+          const explicit = inner.find((el) => {
+            if (el.hasAttribute && el.hasAttribute('download')) return true;
+            if (/\.(?:zip|md)$/.test(hrefPathOf(hrefOf(el)))) return true;
+            const lbl = labelOf(el);
+            return lbl.length <= 60 && DOWNLOAD_LABEL_RE.test(lbl);
+          });
+          if (explicit) return explicit;
+        }
+        const tag = (root.tagName || '').toUpperCase();
+        const role = ((root.getAttribute && root.getAttribute('role')) || '').toLowerCase();
+        if (tag === 'A' || tag === 'BUTTON' || role === 'button' || role === 'link') return root;
+        if (root.querySelectorAll) {
+          const inner = Array.from(root.querySelectorAll('a[href], button, [role="button"], [role="link"]'))
+            .filter((el) => el !== root && isVis(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+          if (inner.length > 0) return inner[0];
+        }
+        return null;
+      };
+
+      const collect = () => {
+        const roots = [];
+        const seenRoots = new Set();
+        const addRoot = (el) => {
+          if (!el || seenRoots.has(el) || !isVis(el) || inChrome(el)) return;
+          if (el.disabled || el.getAttribute('aria-disabled') === 'true') return;
+          seenRoots.add(el);
+          roots.push(el);
+        };
+        for (const el of document.querySelectorAll('a[href], button, [role="button"], [role="link"]')) {
+          addRoot(el);
+        }
+        for (const el of document.querySelectorAll(
+          '[data-testid*="attachment" i], [data-testid*="file-card" i], [data-testid*="download" i]'
+        )) {
+          addRoot(el);
+        }
+
+        const candidates = [];
+        const occurrence = new Map();
+        for (const root of roots) {
+          const found = fileNameFor(root);
+          if (!found) continue;
+          // A huge container that merely contains a file name somewhere in
+          // a long message is not a file card unless it is the preferred
+          // Transfer file and has a real click target.
+          const textLen = clean(root.innerText || root.textContent || '').length;
+          if (textLen > 400 && !found.preferred) continue;
+          const target = clickTargetFor(root);
+          if (!target) continue;
+          const hrefPath = hrefPathOf(found.href || hrefOf(target));
+          const baseKey = found.name.toLowerCase() + '|' + hrefPath;
+          const seenCount = occurrence.get(baseKey) || 0;
+          occurrence.set(baseKey, seenCount + 1);
+          const key = baseKey + '|' + seenCount;
+          candidates.push({
+            key,
+            name: found.name,
+            preferred: found.preferred,
+            isNew: !baseline.has(key),
+            href: found.href || hrefOf(target) || '',
+            order: candidates.length,
+            target
+          });
+        }
+        // Drop duplicates that resolve to the same click target and name
+        // (for example a file card and the download button inside it),
+        // keeping the first, most specific entry.
+        const deduped = [];
+        for (const c of candidates) {
+          const id = c.name.toLowerCase();
+          let duplicate = false;
+          for (const kept of deduped) {
+            if (kept.target === c.target && kept.name.toLowerCase() === id) { duplicate = true; break; }
+          }
+          if (!duplicate) deduped.push(c);
+        }
+        // Order by position in the chat so the last candidate is the newest,
+        // regardless of which selector found it first.
+        deduped.sort((a, b) => {
+          if (a.target === b.target) return a.order - b.order;
+          try {
+            const pos = a.target.compareDocumentPosition(b.target);
+            if (pos & 4) return -1;
+            if (pos & 2) return 1;
+          } catch (_) {}
+          return a.order - b.order;
+        });
+        return deduped;
+      };
+
+      let candidates = collect();
+      const pickNew = (list) => {
+        const fresh = list.filter((c) => c.isNew);
+        const preferred = fresh.filter((c) => c.preferred);
+        const pool = preferred.length > 0 ? preferred : fresh;
+        return pool.length > 0 ? pool[pool.length - 1] : null;
+      };
+
+      let clicked = false;
+      let clickedName = '';
+      let clickedKey = '';
+      if (shouldClick) {
+        let pick = pickNew(candidates);
+        if (!pick) {
+          // The newest reply may be below the fold in a virtualized list;
+          // scroll to the bottom (at most once every 15 seconds, and not
+          // while a dialog such as a file preview is open) so the next
+          // scan can see it.
+          const now = Date.now();
+          const dialogOpen = Boolean(document.querySelector('[role="dialog"], [aria-modal="true"]'));
+          if (!dialogOpen && now - (window.__museTransferScrolledAt || 0) > 15000) {
+            window.__museTransferScrolledAt = now;
+            try { window.scrollTo(0, document.documentElement.scrollHeight); } catch (_) {}
+            const main = document.querySelector('main, [role="main"]') || document.body;
+            if (main) {
+              for (const el of main.querySelectorAll('div, section, ul, ol')) {
+                try {
+                  const st = getComputedStyle(el);
+                  if (el.scrollHeight > el.clientHeight + 24 && /(auto|scroll|overlay)/.test(st.overflowY || st.overflow || '')) {
+                    el.scrollTop = el.scrollHeight;
+                  }
+                } catch (_) {}
+              }
+            }
+            candidates = collect();
+            pick = pickNew(candidates);
+          }
+        }
+        if (pick && pick.target) {
+          const btn = pick.target;
+          try { btn.focus && btn.focus({ preventScroll: true }); } catch (_) {}
+          try {
+            const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
+            const cx = r && r.width > 0 ? Math.round(r.left + r.width / 2) : 1;
+            const cy = r && r.height > 0 ? Math.round(r.top + r.height / 2) : 1;
+            const base = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 };
+            if (typeof PointerEvent === 'function') {
+              btn.dispatchEvent(new PointerEvent('pointerdown', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1 }));
+            }
+            btn.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1 }));
+            if (typeof PointerEvent === 'function') {
+              btn.dispatchEvent(new PointerEvent('pointerup', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 }));
+            }
+            btn.dispatchEvent(new MouseEvent('mouseup', { ...base, buttons: 0 }));
+          } catch (_) {}
+          try {
+            if (typeof btn.click === 'function') btn.click();
+            else btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+            clicked = true;
+            clickedName = pick.name;
+            clickedKey = pick.key;
+          } catch (_) {}
+        }
+      }
+
+      return JSON.stringify({
+        ok: true,
+        candidates: candidates.slice(0, 20).map((c) => ({
+          key: c.key,
+          name: c.name,
+          preferred: c.preferred,
+          isNew: c.isNew,
+          href: c.href
+        })),
+        clicked,
+        clickedName,
+        clickedKey
+      });
+    } catch (err) {
+      return JSON.stringify({
+        ok: false,
+        candidates: [],
+        clicked: false,
+        clickedName: '',
+        clickedKey: '',
+        error: String(err && (err.message || err))
+      });
+    }
+  })();"####;
+  tpl.replace("__PAYLOAD__", &payload)
+}
+
 /// Two-phase synchronous DOM helper for MCP `muse_download_media` to trigger Muse's
-/// native "更多选项 / More options -> 保存 / Save / 下载 / Download" action on the latest
+/// native "More options -> Save / Download" action on the latest
 /// assistant turn's media cards so full-resolution original images (.webp/.png) and
 /// original videos (.mp4) are downloaded instead of chat-list thumbnails.
 pub fn build_mcp_media_card_action_js(card_index: usize, phase: &str) -> String {
@@ -6548,10 +6993,10 @@ pub fn build_mcp_media_card_action_js(card_index: usize, phase: &str) -> String 
         (el.innerText || el.textContent || '')
       ).replace(/\s+/g, ' ').trim();
 
-      const SAVE_ITEM_RE = /^(?:保存|保存原图|保存原圖|保存图片|保存圖片|保存视频|保存影片|下载|下載|下载原图|下載原圖|下载视频|下載影片|저장|원본\s*저장|이미지\s*저장|동영상\s*저장|다운로드|save|save image|save video|save original|download|download original|download image|download video)$/i;
-      const SAVE_LOOSE_RE = /(?:保存|下载|下載|저장|다운로드|\bsave\b|\bdownload\b)/i;
-      const SAVE_EXCLUDE_RE = /(?:复制|複製|链接|連結|分享|删除|刪除|移除|举报|檢舉|복사|링크|공유|삭제|신고|copy|link|share|delete|remove|report)/i;
-      const MORE_BTN_RE = /(?:更多选项|更多選項|更多操作|更多|더보기|옵션|more\s*options?|more\s*actions?|options|menu)/i;
+      const SAVE_ITEM_RE = /^(?:save|save image|save video|save original|download|download original|download image|download video)$/i;
+      const SAVE_LOOSE_RE = /(?:\bsave\b|\bdownload\b)/i;
+      const SAVE_EXCLUDE_RE = /(?:copy|link|share|delete|remove|report)/i;
+      const MORE_BTN_RE = /(?:more\s*options?|more\s*actions?|options|menu)/i;
 
       if (cfg.phase === 'click_menu_save') {
         const isFloatingMenu = (el) => {
@@ -6671,7 +7116,7 @@ pub fn build_mcp_media_card_action_js(card_index: usize, phase: &str) -> String 
         const imgEl = m.tagName === 'IMG' ? m : bestCard.querySelector('img');
         const cardTxt = (bestCard.innerText || '').trim();
         const hasDurationBadge = /\b\d{1,2}:\d{2}\b/.test(cardTxt);
-        const hasPlayHint = Boolean(videoEl) || hasDurationBadge || Boolean(bestCard.querySelector('[aria-label*="play" i], [aria-label*="播放"], [data-testid*="video" i]'));
+        const hasPlayHint = Boolean(videoEl) || hasDurationBadge || Boolean(bestCard.querySelector('[aria-label*="play" i], [data-testid*="video" i]'));
         const videoSrc = videoEl ? (videoEl.currentSrc || videoEl.src || (videoEl.querySelector('source')?.src || '')) : '';
         const imageSrc = imgEl ? bestImgSrc(imgEl) : '';
         cards.push({

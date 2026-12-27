@@ -159,7 +159,7 @@ impl McpGatewayServer {
       Err(e) => {
         let mut st = self.inner.lock().await;
         st.running = false;
-        st.last_error = Some(format!("绑定 {addr} 失败: {e}"));
+        st.last_error = Some(format!("Failed to bind {addr}: {e}"));
       }
     }
   }
@@ -189,7 +189,7 @@ fn tool_definitions() -> Value {
   json!([
     {
       "name": "muse_list_accounts",
-      "description": "List signed-in Meta Muse accounts in Muse Switcher with remaining quota and current status.",
+      "description": "List signed-in Meta Muse accounts in Muse Manager with remaining quota and current status.",
       "inputSchema": { "type": "object", "properties": {} }
     },
     {
@@ -217,7 +217,7 @@ fn tool_definitions() -> Value {
     },
     {
       "name": "muse_switch_account",
-      "description": "Switch the active foreground account in Muse Switcher.",
+      "description": "Switch the active foreground account in Muse Manager.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -421,7 +421,7 @@ async fn handle_conn(
           "result": {
             "protocolVersion": "2024-11-05",
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "muse-switcher-mcp-gateway", "version": "1.0.0" }
+            "serverInfo": { "name": "muse-manager-mcp-gateway", "version": "1.0.0" }
           }
         }),
       )

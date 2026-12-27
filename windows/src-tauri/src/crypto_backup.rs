@@ -34,13 +34,13 @@ pub fn normalize_account_proxy(raw: Option<&str>) -> Result<Option<String>, Stri
     return Ok(None);
   }
   let parsed = url::Url::parse(trimmed)
-    .map_err(|_| "代理地址格式无效，请使用 http://、https:// 或 socks5://".to_string())?;
+    .map_err(|_| "Invalid proxy address format; use http://, https://, or socks5://".to_string())?;
   let scheme = parsed.scheme().to_lowercase();
   if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
-    return Err("不支持的代理协议，仅支持 http / https / socks5".to_string());
+    return Err("Unsupported proxy protocol; only http / https / socks5 are supported".to_string());
   }
   if parsed.host_str().unwrap_or("").is_empty() {
-    return Err("代理地址缺少主机名".to_string());
+    return Err("Proxy address is missing a hostname".to_string());
   }
   Ok(Some(trimmed.to_string()))
 }
@@ -48,7 +48,7 @@ pub fn normalize_account_proxy(raw: Option<&str>) -> Result<Option<String>, Stri
 pub fn parse_cookie_input(raw: &str) -> Result<Vec<CookieSpec>, String> {
   let text = raw.trim();
   if text.is_empty() {
-    return Err("Cookie 内容为空".to_string());
+    return Err("Cookie content is empty".to_string());
   }
   let mut out: Vec<CookieSpec> = Vec::new();
   if text.starts_with('[') || text.starts_with('{') {
@@ -177,7 +177,7 @@ pub fn parse_cookie_input(raw: &str) -> Result<Vec<CookieSpec>, String> {
   }
 
   if out.is_empty() {
-    return Err("未解析到有效的 Muse / Meta Cookie".to_string());
+    return Err("No valid Muse / Meta cookie could be parsed".to_string());
   }
   Ok(out)
 }
@@ -278,11 +278,11 @@ pub struct LegacyChromeAccount {
 }
 
 pub fn parse_legacy_chrome_export(raw: &str) -> Result<Vec<LegacyChromeAccount>, String> {
-  let val: Value = serde_json::from_str(raw).map_err(|_| "旧版导出 JSON 格式无效".to_string())?;
+  let val: Value = serde_json::from_str(raw).map_err(|_| "Invalid legacy export JSON format".to_string())?;
   let arr = val
     .as_array()
     .or_else(|| val.get("accounts").and_then(|a| a.as_array()))
-    .ok_or_else(|| "未在文件中找到账号数组".to_string())?;
+    .ok_or_else(|| "No account array found in the file".to_string())?;
   let mut out = Vec::new();
   for (i, item) in arr.iter().enumerate() {
     let alias = item
@@ -291,7 +291,7 @@ pub fn parse_legacy_chrome_export(raw: &str) -> Result<Vec<LegacyChromeAccount>,
       .and_then(|v| v.as_str())
       .map(|s| s.trim().to_string())
       .filter(|s| !s.is_empty())
-      .unwrap_or_else(|| format!("迁移账号 {}", i + 1));
+      .unwrap_or_else(|| format!("Migrated account {}", i + 1));
     let note = item
       .get("note")
       .and_then(|v| v.as_str())
@@ -327,9 +327,9 @@ pub fn encrypt_backup_payload(
 ) -> Result<BackupEnvelope, String> {
   let clean_pass = passphrase.trim();
   if clean_pass.len() < 4 {
-    return Err("加密口令至少需要 4 位字符".to_string());
+    return Err("Encryption passphrase must be at least 4 characters".to_string());
   }
-  let plain = serde_json::to_vec(payload).map_err(|e| format!("序列化失败: {e}"))?;
+  let plain = serde_json::to_vec(payload).map_err(|e| format!("Serialization failed: {e}"))?;
   let mut salt = [0u8; 16];
   let mut iv = [0u8; 12];
   rand::thread_rng().fill_bytes(&mut salt);
@@ -337,12 +337,12 @@ pub fn encrypt_backup_payload(
 
   let mut key = [0u8; 32];
   let _ = pbkdf2::<Hmac<Sha256>>(clean_pass.as_bytes(), &salt, PBKDF2_ITERATIONS, &mut key);
-  let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "初始化加密器失败".to_string())?;
+  let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "Failed to initialize the cipher".to_string())?;
   let sealed = cipher
     .encrypt(Nonce::from_slice(&iv), plain.as_ref())
-    .map_err(|_| "加密备份失败".to_string())?;
+    .map_err(|_| "Failed to encrypt the backup".to_string())?;
   if sealed.len() < 16 {
-    return Err("密文异常".to_string());
+    return Err("Ciphertext is malformed".to_string());
   }
   let (ct, tag) = sealed.split_at(sealed.len() - 16);
   let cookie_account_count = payload
@@ -378,28 +378,28 @@ pub fn encrypt_backup_payload(
 pub fn decrypt_backup_envelope(raw: &[u8], passphrase: &str) -> Result<BackupPayload, String> {
   let clean_pass = passphrase.trim();
   if clean_pass.len() < 4 {
-    return Err("请输入至少 4 位解密口令".to_string());
+    return Err("Enter a decryption passphrase of at least 4 characters".to_string());
   }
   let stripped = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
   let env: BackupEnvelope =
-    serde_json::from_slice(stripped).map_err(|_| "备份文件格式无效".to_string())?;
+    serde_json::from_slice(stripped).map_err(|_| "Invalid backup file format".to_string())?;
   if env.format != BACKUP_FORMAT {
-    return Err("不支持的备份文件格式".to_string());
+    return Err("Unsupported backup file format".to_string());
   }
-  let salt = B64.decode(&env.salt).map_err(|_| "Salt 解码失败".to_string())?;
-  let iv = B64.decode(&env.iv).map_err(|_| "IV 解码失败".to_string())?;
-  let tag = B64.decode(&env.tag).map_err(|_| "Tag 解码失败".to_string())?;
+  let salt = B64.decode(&env.salt).map_err(|_| "Failed to decode the salt".to_string())?;
+  let iv = B64.decode(&env.iv).map_err(|_| "Failed to decode the IV".to_string())?;
+  let tag = B64.decode(&env.tag).map_err(|_| "Failed to decode the tag".to_string())?;
   let ct = B64
     .decode(&env.ciphertext)
-    .map_err(|_| "密文解码失败".to_string())?;
+    .map_err(|_| "Failed to decode the ciphertext".to_string())?;
   if iv.len() != 12 || tag.len() != 16 {
-    return Err("备份加密头无效".to_string());
+    return Err("Invalid backup encryption header".to_string());
   }
   let mut combined = Vec::with_capacity(ct.len() + tag.len());
   combined.extend_from_slice(&ct);
   combined.extend_from_slice(&tag);
   if env.iterations < 10_000 || env.iterations > 1_000_000 {
-    return Err("备份加密迭代次数超出安全允许范围（10,000 ~ 1,000,000）".to_string());
+    return Err("Backup encryption iteration count is outside the safe allowed range (10,000 to 1,000,000)".to_string());
   }
   let iters = env.iterations;
 
@@ -420,8 +420,8 @@ pub fn decrypt_backup_envelope(raw: &[u8], passphrase: &str) -> Result<BackupPay
         Err(())
       }
     })
-    .map_err(|_| "口令错误或备份文件已损坏".to_string())?;
-  serde_json::from_slice::<BackupPayload>(&plain).map_err(|e| format!("解密后内容解析失败: {e}"))
+    .map_err(|_| "Incorrect passphrase or the backup file is corrupted".to_string())?;
+  serde_json::from_slice::<BackupPayload>(&plain).map_err(|e| format!("Failed to parse the decrypted content: {e}"))
 }
 
 /// Cloudflare's trace endpoint echoes back the address it saw the request
@@ -496,7 +496,7 @@ fn parse_cloudflare_trace(body: &str) -> Result<(String, Option<String>), String
   }
   match ip {
     Some(addr) => Ok((addr.to_string(), country)),
-    None => Err("响应里没有有效的出口 IP".to_string()),
+    None => Err("No valid egress IP in the response".to_string()),
   }
 }
 
@@ -517,19 +517,19 @@ fn to_reqwest_proxy_url(raw: &str) -> String {
 fn summarize_network_cause(is_timeout: bool, detail: &str) -> Option<&'static str> {
   let lower = detail.to_ascii_lowercase();
   if is_timeout || lower.contains("timed out") || lower.contains("timeout") {
-    return Some("请求超时（请检查代理是否可用，海外代理国内直连需加 ?front= 本地前置代理）");
+    return Some("Request timed out (check that the proxy works; a local front proxy via ?front= may be needed)");
   }
   if lower.contains("connection refused") || lower.contains("os error 10061") || lower.contains("actively refused") {
-    return Some("代理端口拒绝连接（请确认代理软件已启动且端口/协议填写正确）");
+    return Some("Proxy port refused the connection (make sure the proxy app is running and the port/protocol are correct)");
   }
   if lower.contains("407") || lower.contains("proxy auth") || lower.contains("authentication") || lower.contains("unauthorized") {
-    return Some("代理账号或密码认证失败");
+    return Some("Proxy username or password authentication failed");
   }
   if lower.contains("dns error") || lower.contains("failed to lookup") || lower.contains("no such host") || lower.contains("getaddrinfo") {
-    return Some("域名解析失败（请检查网络或代理 DNS）");
+    return Some("Domain resolution failed (check your network or proxy DNS)");
   }
   if lower.contains("tls") || lower.contains("handshake") || lower.contains("unexpected eof") || lower.contains("connection reset") || lower.contains("10054") {
-    return Some("连接被中断或 TLS 握手失败（请检查 http/socks5 协议是否写反或节点是否可用）");
+    return Some("Connection was interrupted or the TLS handshake failed (check that the http/socks5 protocol is not swapped and the node is available)");
   }
   None
 }
@@ -554,7 +554,7 @@ fn format_reqwest_error(e: &reqwest::Error, proxy: Option<&str>) -> String {
   let combined = if joined.is_empty() { detail.clone() } else { joined };
   let sanitized_detail = redact_proxy_credentials(detail, proxy);
   if let Some(hint) = summarize_network_cause(e.is_timeout(), &combined) {
-    format!("{hint}（{sanitized_detail}）")
+    format!("{hint} ({sanitized_detail})")
   } else {
     sanitized_detail
   }
@@ -577,7 +577,7 @@ async fn lookup_exit_ip(
     .map_err(|e| format_reqwest_error(&e, proxy))?;
   let code = resp.status().as_u16();
   if code != 200 {
-    return Err(format!("查询端点返回 HTTP {code}"));
+    return Err(format!("Lookup endpoint returned HTTP {code}"));
   }
   let mut body: Vec<u8> = Vec::new();
   while let Some(chunk) = resp
@@ -586,7 +586,7 @@ async fn lookup_exit_ip(
     .map_err(|e| format_reqwest_error(&e, proxy))?
   {
     if body.len() + chunk.len() > EXIT_IP_BODY_LIMIT {
-      return Err("查询端点响应过大，已放弃解析".to_string());
+      return Err("Lookup endpoint response is too large; parsing aborted".to_string());
     }
     body.extend_from_slice(&chunk);
   }
@@ -617,7 +617,7 @@ pub async fn test_proxy_connection(raw_proxy: &str) -> ProxyTestResult {
             false,
             None,
             start.elapsed().as_millis() as i64,
-            format!("启动本机转发失败：{e}"),
+            format!("Failed to start local forwarding: {e}"),
           );
         }
       }
@@ -635,7 +635,7 @@ pub async fn test_proxy_connection(raw_proxy: &str) -> ProxyTestResult {
           None,
           0,
           format!(
-            "代理配置无效: {}",
+            "Invalid proxy configuration: {}",
             redact_proxy_credentials(format!("{e}"), norm.as_deref())
           ),
         );
@@ -643,7 +643,7 @@ pub async fn test_proxy_connection(raw_proxy: &str) -> ProxyTestResult {
     }
   }
   let Ok(client) = builder.build() else {
-    return proxy_test_result(false, None, 0, "创建网络客户端失败".into());
+    return proxy_test_result(false, None, 0, "Failed to create the network client".into());
   };
   let mut result = match client.get("https://muse.ai/").send().await {
     Ok(resp) => {
@@ -655,9 +655,9 @@ pub async fn test_proxy_connection(raw_proxy: &str) -> ProxyTestResult {
         Some(code),
         ms,
         if ok {
-          format!("连接正常（HTTP {code} · {ms} ms）")
+          format!("Connection OK (HTTP {code} · {ms} ms)")
         } else {
-          format!("服务端返回 HTTP {code}（{ms} ms）")
+          format!("Server returned HTTP {code} ({ms} ms)")
         },
       )
     }
@@ -665,7 +665,7 @@ pub async fn test_proxy_connection(raw_proxy: &str) -> ProxyTestResult {
       false,
       None,
       start.elapsed().as_millis() as i64,
-      format!("连接失败：{}", format_reqwest_error(&e, norm.as_deref())),
+      format!("Connection failed: {}", format_reqwest_error(&e, norm.as_deref())),
     ),
   };
   // The exit IP lookup runs after the latency above was captured, so the
@@ -707,15 +707,15 @@ fn is_strict_lan_webdav_host(host: &str) -> bool {
 }
 
 fn validate_webdav_base(raw: &str) -> Result<url::Url, String> {
-  let parsed = url::Url::parse(raw.trim()).map_err(|_| "WebDAV 地址格式无效".to_string())?;
+  let parsed = url::Url::parse(raw.trim()).map_err(|_| "Invalid WebDAV address format".to_string())?;
   let host = parsed
     .host_str()
     .filter(|h| !h.is_empty())
-    .ok_or_else(|| "WebDAV 地址缺少主机名".to_string())?;
+    .ok_or_else(|| "WebDAV address is missing a hostname".to_string())?;
   match parsed.scheme() {
     "https" => Ok(parsed),
     "http" if is_strict_lan_webdav_host(host) => Ok(parsed),
-    _ => Err("公网 WebDAV 仅支持 HTTPS（局域网地址支持 HTTP）".into()),
+    _ => Err("Public WebDAV only supports HTTPS (HTTP is allowed for LAN addresses)".into()),
   }
 }
 
@@ -745,16 +745,16 @@ pub async fn test_webdav_connection(cfg: &WebDavConfig) -> Result<WebDavTestResu
   if !cfg.username.is_empty() {
     req = req.basic_auth(&cfg.username, Some(&cfg.password));
   }
-  let resp = req.send().await.map_err(|e| format!("WebDAV 连接失败：{e}"))?;
+  let resp = req.send().await.map_err(|e| format!("WebDAV connection failed: {e}"))?;
   let code = resp.status().as_u16() as i32;
   let ok = code < 400 || code == 405;
   Ok(WebDavTestResult {
     ok,
     status_code: Some(code),
     message: if ok {
-      format!("WebDAV 连接成功（HTTP {code}）")
+      format!("WebDAV connected (HTTP {code})")
     } else {
-      format!("WebDAV 认证或路径失败（HTTP {code}）")
+      format!("WebDAV authentication or path failed (HTTP {code})")
     },
   })
 }
@@ -780,9 +780,9 @@ pub async fn push_encrypted_webdav(
   if !cfg.username.is_empty() {
     req = req.basic_auth(&cfg.username, Some(&cfg.password));
   }
-  let resp = req.send().await.map_err(|e| format!("WebDAV 上传失败：{e}"))?;
+  let resp = req.send().await.map_err(|e| format!("WebDAV upload failed: {e}"))?;
   if !resp.status().is_success() {
-    return Err(format!("WebDAV 上传失败（HTTP {}）", resp.status().as_u16()));
+    return Err(format!("WebDAV upload failed (HTTP {})", resp.status().as_u16()));
   }
   Ok(WebDavPushResult {
     ok: true,
@@ -806,9 +806,9 @@ pub async fn pull_encrypted_webdav(
   if !cfg.username.is_empty() {
     req = req.basic_auth(&cfg.username, Some(&cfg.password));
   }
-  let resp = req.send().await.map_err(|e| format!("WebDAV 拉取失败：{e}"))?;
+  let resp = req.send().await.map_err(|e| format!("WebDAV download failed: {e}"))?;
   if !resp.status().is_success() {
-    return Err(format!("WebDAV 拉取失败（HTTP {}）", resp.status().as_u16()));
+    return Err(format!("WebDAV download failed (HTTP {})", resp.status().as_u16()));
   }
   let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
   decrypt_backup_envelope(&bytes, passphrase)
@@ -1001,12 +1001,12 @@ mod tests {
     );
     assert!(summarize_network_cause(false, "tcp connect error: Connection refused (os error 10061)")
       .unwrap()
-      .contains("拒绝连接"));
+      .contains("refused the connection"));
     assert!(summarize_network_cause(true, "operation timed out")
       .unwrap()
-      .contains("请求超时"));
+      .contains("Request timed out"));
     assert!(summarize_network_cause(false, "HTTP 407 Proxy Authentication Required")
       .unwrap()
-      .contains("认证失败"));
+      .contains("authentication failed"));
   }
 }

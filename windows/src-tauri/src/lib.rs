@@ -33,7 +33,7 @@ async fn muse_dispatch(
   args: Vec<Value>,
 ) -> Result<Value, String> {
   if webview.label() != "manager" {
-    return Err("仅主管理视图可调用本地桥接".into());
+    return Err("Only the main management view can call the local bridge".into());
   }
   mgr.dispatch(&app, &method, args).await
 }
@@ -61,9 +61,9 @@ pub fn run() {
     .plugin(tauri_plugin_notification::init())
     .manage(Arc::clone(&mgr))
     .setup(move |app| {
-      let show_item = MenuItemBuilder::with_id("tray_toggle", "显示 / 隐藏 Muse Switcher").build(app)?;
-      let upd_item = MenuItemBuilder::with_id("tray_update", "检查更新…").build(app)?;
-      let quit_item = MenuItemBuilder::with_id("tray_quit", "退出 Muse Switcher").build(app)?;
+      let show_item = MenuItemBuilder::with_id("tray_toggle", "Show / Hide Muse Manager").build(app)?;
+      let upd_item = MenuItemBuilder::with_id("tray_update", "Check for Updates…").build(app)?;
+      let quit_item = MenuItemBuilder::with_id("tray_quit", "Quit Muse Manager").build(app)?;
       let tray_menu = MenuBuilder::new(app)
         .item(&show_item)
         .item(&upd_item)
@@ -72,8 +72,8 @@ pub fn run() {
         .build()?;
 
       let mgr_tray = Arc::clone(&mgr);
-      let mut tray_builder = TrayIconBuilder::with_id("muse-switcher-tray")
-        .tooltip("Muse Switcher")
+      let mut tray_builder = TrayIconBuilder::with_id("muse-manager-tray")
+        .tooltip("Muse Manager")
         .menu(&tray_menu)
         .on_menu_event(move |app_handle, ev| match ev.id().as_ref() {
           "tray_toggle" => toggle_main_window(app_handle),
@@ -86,7 +86,7 @@ pub fn run() {
           }
           "tray_quit" => {
             QUIT_REQUESTED.store(true, Ordering::SeqCst);
-            if let Some(tray) = app_handle.remove_tray_by_id("muse-switcher-tray") {
+            if let Some(tray) = app_handle.remove_tray_by_id("muse-manager-tray") {
               let _ = tray.set_visible(false);
             }
             app_handle.exit(0);
@@ -109,7 +109,7 @@ pub fn run() {
       let _ = tray_builder.build(app)?;
 
       let main_window = tauri::window::WindowBuilder::new(app, "main")
-        .title("Muse Switcher")
+        .title("Muse Manager")
         .inner_size(1360.0, 880.0)
         .min_inner_size(980.0, 640.0)
         .build()?;
@@ -210,10 +210,10 @@ pub fn run() {
     })
     .invoke_handler(tauri::generate_handler![muse_dispatch])
     .build(tauri::generate_context!())
-    .expect("error while building Muse Switcher Windows app")
+    .expect("error while building Muse Manager Windows app")
     .run(|app_handle, event| {
       if matches!(event, tauri::RunEvent::Exit) {
-        if let Some(tray) = app_handle.remove_tray_by_id("muse-switcher-tray") {
+        if let Some(tray) = app_handle.remove_tray_by_id("muse-manager-tray") {
           let _ = tray.set_visible(false);
         }
       }
@@ -297,7 +297,7 @@ static HOTKEY_PENDING_REQ: std::sync::OnceLock<std::sync::Mutex<Option<HotkeyReb
 
 #[cfg(target_os = "windows")]
 pub fn update_global_quick_send_hotkey(raw: &str) -> Result<(), String> {
-  let (mods, vk) = parse_win32_hotkey(raw).ok_or_else(|| format!("无效的快捷键组合: {raw}"))?;
+  let (mods, vk) = parse_win32_hotkey(raw).ok_or_else(|| format!("Invalid shortcut combination: {raw}"))?;
   let packed = ((mods as u64) << 32) | (vk as u64);
   let tid = HOTKEY_THREAD_ID.load(Ordering::SeqCst);
   if tid == 0 {
@@ -343,11 +343,11 @@ pub fn update_global_quick_send_hotkey(raw: &str) -> Result<(), String> {
         let _ = guard.take();
       }
     }
-    return Err("热键线程暂不可用，请重试".into());
+    return Err("Hotkey thread is temporarily unavailable; please retry".into());
   }
   match rx.recv_timeout(std::time::Duration::from_millis(1200)) {
     Ok(true) => Ok(()),
-    Ok(false) => Err(format!("全局快捷键 {raw} 已被系统或其他应用占用，已恢复原绑定")),
+    Ok(false) => Err(format!("Global shortcut {raw} is already in use by the system or another app; the previous binding was restored")),
     Err(_) => {
       // Single atomic CAS arbitrates timeout vs commit: only one side can win.
       match state.compare_exchange(
@@ -362,10 +362,10 @@ pub fn update_global_quick_send_hotkey(raw: &str) -> Result<(), String> {
               let _ = guard.take();
             }
           }
-          Err("等待系统热键注册超时，已保留原绑定".into())
+          Err("Timed out waiting for system hotkey registration; the previous binding was kept".into())
         }
         Err(HOTKEY_REQ_COMMITTED) => Ok(()),
-        Err(_) => Err("等待系统热键注册超时，已保留原绑定".into()),
+        Err(_) => Err("Timed out waiting for system hotkey registration; the previous binding was kept".into()),
       }
     }
   }
@@ -495,7 +495,7 @@ fn encode_wide_z(s: &str) -> Vec<u16> {
   s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Ensures only one Muse Switcher process runs per Windows user session.
+/// Ensures only one Muse Manager process runs per Windows user session.
 /// If an existing instance is already running (foreground or hidden in tray),
 /// signals it to restore & focus its main window and returns `false` so the
 /// duplicate launch exits immediately without creating a second tray icon.
@@ -550,7 +550,7 @@ fn acquire_single_instance_or_wake_existing() -> bool {
         let _ = CloseHandle(ev);
       }
     } else {
-      let title = encode_wide_z("Muse Switcher");
+      let title = encode_wide_z("Muse Manager");
       let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
       if !hwnd.is_null() {
         unsafe {

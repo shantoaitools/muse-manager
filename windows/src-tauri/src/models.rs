@@ -1036,6 +1036,93 @@ pub struct MuseCodeTestResult {
   pub message: String,
 }
 
+
+// ---- Muse Network projects ----
+// Exact contract shape shared with the renderer and mobile/Android relay
+// (see src/shared/network.ts). Dedicated-chat thread bindings and the
+// synthetic integration task id live in separate store maps so they never
+// leak into the project payload.
+
+fn default_worker_role() -> String {
+  "worker".to_string()
+}
+fn default_pending_status() -> String {
+  "pending".to_string()
+}
+fn default_draft_status() -> String {
+  "draft".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkMember {
+  pub account_id: String,
+  #[serde(default)]
+  pub alias: String,
+  #[serde(default)]
+  pub responsibility: String,
+  /// "worker" | "integrator" | "coordinator"
+  #[serde(default = "default_worker_role")]
+  pub role: String,
+  #[serde(default)]
+  pub skill_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkTask {
+  pub id: String,
+  #[serde(default)]
+  pub title: String,
+  #[serde(default)]
+  pub instructions: String,
+  #[serde(default)]
+  pub assignee_account_id: String,
+  #[serde(default)]
+  pub depends_on: Vec<String>,
+  /// "pending" | "running" | "done" | "failed" | "blocked"
+  #[serde(default = "default_pending_status")]
+  pub status: String,
+  #[serde(default)]
+  pub result: String,
+  #[serde(default)]
+  pub error: String,
+  #[serde(default)]
+  pub skill_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkActivityEntry {
+  pub at_ms: i64,
+  pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkProject {
+  pub id: String,
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub goal: String,
+  /// "draft" | "ready" | "running" | "paused" | "done" | "failed" | "cancelled"
+  #[serde(default = "default_draft_status")]
+  pub status: String,
+  #[serde(default)]
+  pub members: Vec<NetworkMember>,
+  #[serde(default)]
+  pub tasks: Vec<NetworkTask>,
+  #[serde(default)]
+  pub final_result: String,
+  #[serde(default)]
+  pub activity_log: Vec<NetworkActivityEntry>,
+  #[serde(default = "now_ms")]
+  pub created_at_ms: i64,
+  #[serde(default = "now_ms")]
+  pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MuseStoreFile {
@@ -1046,6 +1133,14 @@ pub struct MuseStoreFile {
   pub last_active_account_id: Option<String>,
   #[serde(default)]
   pub group_chats: Vec<GroupChatRecord>,
+  #[serde(default)]
+  pub network_projects: Vec<NetworkProject>,
+  /// projectId -> accountId -> dedicated project chat URL (not in payload).
+  #[serde(default)]
+  pub network_thread_bindings: HashMap<String, HashMap<String, String>>,
+  /// projectId -> synthetic integration task id (not in payload).
+  #[serde(default)]
+  pub network_integration_task_ids: HashMap<String, String>,
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
   #[serde(default)]
@@ -1092,6 +1187,7 @@ pub struct ManagerSnapshot {
   pub syncing_account_ids: Vec<String>,
   pub group_chats: Vec<GroupChatRecord>,
   pub active_group_id: Option<String>,
+  pub network_projects: Vec<NetworkProject>,
   pub external_agents: Vec<ExternalAgentRecord>,
   pub muse_code_providers: Vec<MuseCodeProviderRecord>,
   pub muse_code_status: Option<MuseCodeStatus>,
@@ -1244,23 +1340,23 @@ pub fn default_quick_prompts() -> Vec<QuickPromptRecord> {
   vec![
     QuickPromptRecord {
       id: "qp-summary".into(),
-      label: "总结要点".into(),
-      content: "请将上述内容提炼为 3~5 条核心结论，并列出下一步行动项：".into(),
+      label: "Summarize key points".into(),
+      content: "Distill the above into 3-5 core conclusions and list the next action items:".into(),
     },
     QuickPromptRecord {
       id: "qp-verify".into(),
-      label: "核查来源".into(),
-      content: "请逐条核查上述结论中的关键事实与数据来源，标出不确定项：".into(),
+      label: "Verify sources".into(),
+      content: "Verify the key facts and data sources in the above conclusions one by one, and flag anything uncertain:".into(),
     },
     QuickPromptRecord {
       id: "qp-table".into(),
-      label: "转成表格".into(),
-      content: "请把上述信息整理为结构化 Markdown 对比表格，突出差异与结论：".into(),
+      label: "Convert to a table".into(),
+      content: "Organize the above information into a structured Markdown comparison table highlighting the differences and conclusions:".into(),
     },
     QuickPromptRecord {
       id: "qp-continue".into(),
-      label: "继续深入".into(),
-      content: "请顺着当前思路继续展开细节，补充可执行方案与潜在风险：".into(),
+      label: "Go deeper".into(),
+      content: "Continue developing the current line of thinking in detail, adding an actionable plan and potential risks:".into(),
     },
   ]
 }
@@ -1269,11 +1365,11 @@ pub fn default_skills(ts: i64) -> Vec<SkillRecord> {
   vec![
     SkillRecord {
       id: "skill-research-brief".into(),
-      name: "深度调研简报".into(),
+      name: "In-depth research brief".into(),
       slug: "research-brief".into(),
-      description: "先给结论，再按事实、数据来源、竞品对比、风险与建议分节输出。".into(),
-      category: "调研分析".into(),
-      content: "# 深度调研简报规范\n- 开篇先给出 3 句以内的核心结论。\n- 区分【已核实事实】与【合理推断】，关键结论标注来源或依据。\n- 至少列出 2 条反面观点或潜在风险。\n- 结尾附带可执行的下一步行动清单。".into(),
+      description: "Lead with the conclusion, then present sections on facts, data sources, competitor comparison, risks, and recommendations.".into(),
+      category: "Research & analysis".into(),
+      content: "# In-depth research brief guidelines\n- Open with the core conclusion in 3 sentences or fewer.\n- Distinguish [verified facts] from [reasonable inferences], and cite sources or evidence for key conclusions.\n- List at least 2 counterarguments or potential risks.\n- End with an actionable next-steps checklist.".into(),
       enabled: true,
       scope: "global".into(),
       source_path: None,
@@ -1282,11 +1378,11 @@ pub fn default_skills(ts: i64) -> Vec<SkillRecord> {
     },
     SkillRecord {
       id: "skill-code-reviewer".into(),
-      name: "严格代码评审".into(),
+      name: "Strict code review".into(),
       slug: "code-reviewer".into(),
-      description: "按 P0/P1/P2 优先级定位安全漏洞、并发竞态与边界缺陷并给出最小修复补丁。".into(),
-      category: "研发工程".into(),
-      content: "# 严格代码评审清单\n- 按 P0（阻断/安全）、P1（逻辑缺陷/性能）、P2（可维护性）分级。\n- 重点核查空值边界、并发锁、鉴权越权、错误吞没与资源泄漏。\n- 每条问题给出具体代码位置与最小可行修复方案。".into(),
+      description: "Locate security vulnerabilities, concurrency races, and edge-case defects by P0/P1/P2 priority and provide minimal fix patches.".into(),
+      category: "Engineering".into(),
+      content: "# Strict code review checklist\n- Grade findings as P0 (blocking/security), P1 (logic defects/performance), or P2 (maintainability).\n- Focus on null/empty edge cases, concurrency locks, authorization bypasses, swallowed errors, and resource leaks.\n- For each issue, give the exact code location and the smallest viable fix.".into(),
       enabled: true,
       scope: "global".into(),
       source_path: None,
@@ -1295,11 +1391,11 @@ pub fn default_skills(ts: i64) -> Vec<SkillRecord> {
     },
     SkillRecord {
       id: "skill-concise-cn".into(),
-      name: "精炼中文表达".into(),
-      slug: "concise-cn".into(),
-      description: "去除空话与客套，直击要点，优先使用短句与结构化列表。".into(),
-      category: "写作排版".into(),
-      content: "# 精炼表达约束\n- 禁止开场寒暄和复述问题。\n- 优先用编号列表与 Markdown 表格表达复杂信息。\n- 若问题存在关键前提缺失，先给最优默认答案，再补充 1~2 个澄清问题。".into(),
+      name: "Concise expression".into(),
+      slug: "concise-expression".into(),
+      description: "Cut filler and pleasantries, get straight to the point, and prefer short sentences and structured lists.".into(),
+      category: "Writing & formatting".into(),
+      content: "# Concise expression constraints\n- No opening pleasantries and no restating the question.\n- Prefer numbered lists and Markdown tables for complex information.\n- If a key premise is missing, give the best default answer first, then add 1-2 clarifying questions.".into(),
       enabled: true,
       scope: "global".into(),
       source_path: None,
@@ -1331,10 +1427,10 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
   vec![
     PluginRecord {
       id: "builtin-auto-approve".into(),
-      name: "Muse 自动授权确认守护".into(),
+      name: "Muse auto-approve guard".into(),
       version: "1.0.0".into(),
-      description: "监听 Muse 工具/网页操作授权弹窗，自动点击「单次允许」；遇到删除、支付、登出等高危操作自动跳过。".into(),
-      author: "Muse Switcher".into(),
+      description: "Watches for Muse tool/web action approval dialogs and automatically clicks "Allow once"; automatically skips high-risk actions such as delete, payment, and sign-out.".into(),
+      author: "Muse Manager".into(),
       builtin: true,
       enabled: false,
       category: "automation".into(),
@@ -1347,10 +1443,10 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
     },
     PluginRecord {
       id: "builtin-quick-skill-palette".into(),
-      name: "页内 Skill 快捷指令 (/slash)".into(),
+      name: "In-page Skill shortcuts (/slash)".into(),
       version: "1.0.0".into(),
-      description: "在 Muse 对话框中输入 / 触发全局 Skill 与插件快捷指令补全，一键展开技能模板，并支持顶栏快捷注入。".into(),
-      author: "Muse Switcher".into(),
+      description: "Type / in the Muse composer to trigger global Skill and plugin shortcut completion, expand skill templates in one click, and inject from the top bar.".into(),
+      author: "Muse Manager".into(),
       builtin: true,
       enabled: true,
       category: "prompt".into(),
@@ -1359,15 +1455,15 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
       slash_commands: Some(vec![
         PluginSlashCommand {
           command: "summary".into(),
-          title: "总结要点".into(),
-          description: "将当前内容提炼为 3-5 条核心结论".into(),
-          template: "请将以下内容提炼为 3~5 条核心结论，并列出待办事项：\n\n{{input}}".into(),
+          title: "Summarize key points".into(),
+          description: "Distill the current content into 3-5 core conclusions".into(),
+          template: "Distill the following content into 3-5 core conclusions and list the action items:\n\n{{input}}".into(),
         },
         PluginSlashCommand {
           command: "translate".into(),
-          title: "中英互译（信达雅）".into(),
-          description: "自动识别语言并给出自然流畅的译文".into(),
-          template: "请将以下内容自然流畅地翻译（中文翻英文，其他语言翻简体中文），保留术语准确性：\n\n{{input}}".into(),
+          title: "Translate to English".into(),
+          description: "Detect the language automatically and produce a natural, fluent translation".into(),
+          template: "Translate the following content into natural, fluent English, preserving terminology accuracy:\n\n{{input}}".into(),
         },
       ]),
       webhooks: None,
@@ -1376,10 +1472,10 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
     },
     PluginRecord {
       id: "builtin-conversation-exporter".into(),
-      name: "Muse 对话导出 Markdown".into(),
+      name: "Muse conversation export (Markdown)".into(),
       version: "1.0.0".into(),
-      description: "一键提取当前 Muse 会话的完整消息记录，导出为结构化 Markdown 文件。".into(),
-      author: "Muse Switcher".into(),
+      description: "Extract the full message history of the current Muse session in one click and export it as a structured Markdown file.".into(),
+      author: "Muse Manager".into(),
       builtin: true,
       enabled: true,
       category: "automation".into(),
@@ -1392,15 +1488,15 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
     },
     PluginRecord {
       id: "builtin-custom-theme-css".into(),
-      name: "Muse 页面布局与样式增强".into(),
+      name: "Muse page layout & style enhancements".into(),
       version: "1.0.0".into(),
-      description: "向 Muse 页面安全注入自定义 CSS（如宽屏对话、紧凑排版、隐藏冗余横幅等）。".into(),
-      author: "Muse Switcher".into(),
+      description: "Safely inject custom CSS into Muse pages (e.g. wide chat layout, compact typography, hiding redundant banners).".into(),
+      author: "Muse Manager".into(),
       builtin: true,
       enabled: false,
       category: "ui".into(),
       config: p4_cfg,
-      custom_css: Some("/* Muse 宽屏阅读增强 */\nmain [class*='max-w-'] { max-width: 1080px !important; }".into()),
+      custom_css: Some("/* Muse wide reading enhancement */\nmain [class*='max-w-'] { max-width: 1080px !important; }".into()),
       slash_commands: None,
       webhooks: None,
       bundled_skills: None,
@@ -1408,10 +1504,10 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
     },
     PluginRecord {
       id: "builtin-quota-keepalive".into(),
-      name: "后台保活与额度自动巡检".into(),
+      name: "Background keep-alive & quota checks".into(),
       version: "1.0.0".into(),
-      description: "定时检测已登录 Muse 账号的会话有效性与订阅/额外额度，支持后台预热秒切与可选同代理隔离。".into(),
-      author: "Muse Switcher".into(),
+      description: "Periodically check signed-in Muse accounts' session validity and subscription/extra quota, with background warm-up for instant switching and optional same-proxy isolation.".into(),
+      author: "Muse Manager".into(),
       builtin: true,
       enabled: true,
       category: "automation".into(),
@@ -1435,6 +1531,13 @@ pub fn ensure_builtin_plugins(existing: Vec<PluginRecord>) -> Vec<PluginRecord> 
   for def in defaults {
     if let Some(mut prev) = by_id.remove(&def.id) {
       prev.builtin = true;
+      // Built-in display copy always follows the shipped (English) defaults;
+      // user state (enabled, config, custom CSS) is preserved.
+      prev.name = def.name.clone();
+      prev.description = def.description.clone();
+      prev.author = def.author.clone();
+      prev.category = def.category.clone();
+      prev.slash_commands = def.slash_commands.clone();
       for (k, v) in def.config {
         prev.config.entry(k).or_insert(v);
       }
@@ -1458,20 +1561,19 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       id: "muse".into(),
       name: "Muse · Meta".into(),
       host_patterns: sv(&["muse.ai", "*.muse.ai"]),
-      composer_selectors: sv(&["textarea[placeholder*=\"消息\"]", "textarea[placeholder*=\"訊息\"]", "textarea[placeholder*=\"Message\" i]", "textarea"]),
-      send_button_selectors: sv(&["button[aria-label*=\"发送\"]", "button[title*=\"发送\"]", "button[aria-label*=\"傳送\"]", "button[title*=\"傳送\"]", "button[aria-label*=\"送出\"]", "button[title*=\"送出\"]", "button[aria-label*=\"發送\"]", "button[title*=\"發送\"]", "button[aria-label*=\"Send\" i]", "button[title*=\"Send\" i]", "button[type=\"submit\"]"]),
-      stop_button_selectors: sv(&["button[aria-label*=\"停止\"]", "button[aria-label*=\"Stop\" i]", "button[data-testid*=\"stop\" i]"]),
+      composer_selectors: sv(&["textarea[placeholder*=\"Message\" i]", "textarea"]),
+      send_button_selectors: sv(&["button[aria-label*=\"Send\" i]", "button[title*=\"Send\" i]", "button[type=\"submit\"]"]),
+      stop_button_selectors: sv(&["button[aria-label*=\"Stop\" i]", "button[data-testid*=\"stop\" i]"]),
       message_list_selectors: sv(&["[data-testid=\"message-list\"]"]),
       assistant_message_selectors: sv(&["[data-message-author-role=\"assistant\"]", "[data-testid*=\"assistant\" i]"]),
-      new_chat_selectors: sv(&["button[aria-label*=\"新对话\"]", "button[aria-label*=\"新對話\"]", "button[aria-label*=\"开始旁聊\"]", "button[aria-label*=\"開始旁聊\"]", "button[aria-label*=\"发起旁聊\"]", "button[aria-label*=\"發起旁聊\"]", "button[aria-label*=\"新建旁聊\"]", "button[aria-label*=\"建立旁聊\"]", "button[aria-label*=\"新增旁聊\"]", "button[aria-label*=\"開啟旁聊\"]", "button[aria-label*=\"New side chat\" i]", "button[aria-label*=\"New chat\" i]", "a[aria-label*=\"新對話\"]", "a[aria-label*=\"New chat\" i]", "button[aria-label*=\"新副聊天室\"]", "button[aria-label*=\"新增副聊天室\"]", "button[aria-label*=\"建立副聊天室\"]", "button[aria-label*=\"開始副聊天室\"]", "button[aria-label*=\"開啟副聊天室\"]", "button[title*=\"新副聊天室\"]", "button[title*=\"建立副聊天室\"]", "a[aria-label*=\"新副聊天室\"]", "a[aria-label*=\"建立副聊天室\"]"]),
+      new_chat_selectors: sv(&["button[aria-label*=\"New side chat\" i]", "button[aria-label*=\"New chat\" i]", "a[aria-label*=\"New chat\" i]"]),
       new_chat_url: Some("https://muse.ai/".into()),
       thread_url_patterns: sv(&["/c/", "/chat/", "/thread/", "/s/"]),
       transient_status_words: sv(&[
-        "正在预热", "预热中", "空闲中", "已连接", "连接中", "正在连接", "仍在发送中", "发送中", "仍在傳送中", "傳送中", "送出中", "正在傳送", "正在送出", "正在發送", "仍在發送中",
-        "努力工作中", "工作中", "努力思考中", "检索中", "正在检索", "正在回复", "回复中",
-        "正在分析", "分析中", "正在查询", "查询中", "正在处理", "处理中", "正在生成", "生成中",
-        "正在准备", "准备中", "搜索中", "正在搜索", "正在搜索网页", "正在联网搜索",
-        "Researching channels", "Researching", "Searching", "加载中", "待命中",
+        "Warming up", "Idle", "Connected", "Connecting", "Reconnecting", "Still sending", "Sending",
+        "Working", "Thinking", "Retrieving", "Replying", "Analyzing", "Querying",
+        "Processing", "Generating", "Preparing", "Searching the web", "Searching online",
+        "Researching channels", "Researching", "Searching", "Loading", "Standby",
       ]),
       chat_api_patterns: sv(&["/api/", "/events", "/chat", "/view"]),
       prefer_enter_submit: false,
@@ -1479,14 +1581,14 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
     },
     SiteAdapterConfig {
       id: "generic".into(),
-      name: "通用适配兜底".into(),
+      name: "Generic fallback adapter".into(),
       host_patterns: sv(&["*"]),
       composer_selectors: sv(&["textarea", "[contenteditable=\"true\"]", "[role=\"textbox\"]"]),
-      send_button_selectors: sv(&["button[data-testid*=\"send\" i]", "button[aria-label*=\"Send\" i]", "button[aria-label*=\"发送\"]", "button[aria-label*=\"傳送\"]", "button[aria-label*=\"送出\"]", "button[aria-label*=\"發送\"]", "button[type=\"submit\"]"]),
-      stop_button_selectors: sv(&["button[aria-label*=\"Stop\" i]", "button[aria-label*=\"停止\"]", "button[data-testid*=\"stop\" i]", "[aria-busy=\"true\"]"]),
+      send_button_selectors: sv(&["button[data-testid*=\"send\" i]", "button[aria-label*=\"Send\" i]", "button[type=\"submit\"]"]),
+      stop_button_selectors: sv(&["button[aria-label*=\"Stop\" i]", "button[data-testid*=\"stop\" i]", "[aria-busy=\"true\"]"]),
       message_list_selectors: sv(&["[data-testid=\"message-list\"]", "[data-testid*=\"chat-messages\" i]"]),
       assistant_message_selectors: sv(&["[data-message-author-role=\"assistant\"]", "[data-role=\"assistant\"]"]),
-      new_chat_selectors: sv(&["button[aria-label*=\"New chat\" i]", "button[aria-label*=\"新对话\"]", "button[aria-label*=\"新對話\"]", "button[aria-label*=\"New side chat\" i]", "button[aria-label*=\"新副聊天室\"]", "button[aria-label*=\"建立副聊天室\"]", "a[aria-label*=\"新副聊天室\"]"]),
+      new_chat_selectors: sv(&["button[aria-label*=\"New chat\" i]", "button[aria-label*=\"New side chat\" i]"]),
       new_chat_url: None,
       thread_url_patterns: sv(&["/c/", "/chat/", "/app/", "/s/", "cid="]),
       transient_status_words: vec![],
@@ -1545,6 +1647,9 @@ pub fn create_default_store() -> MuseStoreFile {
     accounts: vec![],
     last_active_account_id: None,
     group_chats: vec![],
+    network_projects: vec![],
+    network_thread_bindings: HashMap::new(),
+    network_integration_task_ids: HashMap::new(),
     external_agents: vec![],
     muse_code_providers: vec![],
     active_muse_code_provider_id: None,

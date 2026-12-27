@@ -206,8 +206,8 @@ pub fn apply_provider_at(
 ) -> Result<(), String> {
   let dir = settings_path
     .parent()
-    .ok_or_else(|| "无法解析 settings.json 所在目录".to_string())?;
-  fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败: {}", e))?;
+    .ok_or_else(|| "Could not resolve the directory containing settings.json".to_string())?;
+  fs::create_dir_all(dir).map_err(|e| format!("Failed to create the config directory: {}", e))?;
 
   let backup_path = backup_file_path_for(settings_path);
   let mut root = Map::new();
@@ -227,7 +227,7 @@ pub fn apply_provider_at(
   if let Some(p) = provider {
     let clean_base = normalize_base_url(&p.base_url);
     if clean_base.is_empty() {
-      return Err("Base URL 不能为空".to_string());
+      return Err("Base URL must not be empty".to_string());
     }
     let mut transport = Map::new();
     if let Some(p_base) = proxy_base_url.map(normalize_base_url).filter(|s| !s.is_empty()) {
@@ -261,12 +261,12 @@ pub fn apply_provider_at(
   }
 
   let pretty =
-    serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| format!("序列化失败: {}", e))?;
-  let tmp_path = dir.join("settings.json.muse-switcher.tmp");
-  fs::write(&tmp_path, format!("{}\n", pretty)).map_err(|e| format!("写入临时文件失败: {}", e))?;
+    serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| format!("Serialization failed: {}", e))?;
+  let tmp_path = dir.join("settings.json.muse-manager.tmp");
+  fs::write(&tmp_path, format!("{}\n", pretty)).map_err(|e| format!("Failed to write the temporary file: {}", e))?;
   fs::rename(&tmp_path, settings_path).or_else(|_| {
     let _ = fs::remove_file(settings_path);
-    fs::rename(&tmp_path, settings_path).map_err(|e| format!("更新 settings.json 失败: {}", e))
+    fs::rename(&tmp_path, settings_path).map_err(|e| format!("Failed to update settings.json: {}", e))
   })?;
   Ok(())
 }
@@ -282,13 +282,13 @@ pub fn apply_provider(
 pub fn restore_backup_at(settings_path: &Path) -> Result<(), String> {
   let backup_path = backup_file_path_for(settings_path);
   if !backup_path.is_file() {
-    return Err("未找到自动备份文件".to_string());
+    return Err("Automatic backup file not found".to_string());
   }
-  let raw = fs::read(&backup_path).map_err(|e| format!("读取备份失败: {}", e))?;
+  let raw = fs::read(&backup_path).map_err(|e| format!("Failed to read the backup: {}", e))?;
   if let Some(parent) = settings_path.parent() {
-    fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
+    fs::create_dir_all(parent).map_err(|e| format!("Failed to create the directory: {}", e))?;
   }
-  fs::write(settings_path, raw).map_err(|e| format!("恢复配置失败: {}", e))?;
+  fs::write(settings_path, raw).map_err(|e| format!("Failed to restore the configuration: {}", e))?;
   Ok(())
 }
 
@@ -304,7 +304,7 @@ pub fn open_settings_file() -> Result<String, String> {
   } else {
     let parent = path
       .parent()
-      .ok_or_else(|| "无法解析配置目录".to_string())?
+      .ok_or_else(|| "Could not resolve the config directory".to_string())?
       .to_path_buf();
     let _ = fs::create_dir_all(&parent);
     parent
@@ -340,7 +340,7 @@ pub async fn test_provider(base_url: &str, api_key: &str, auth_mode: &str) -> Mu
       latency_ms: 0,
       status_code: None,
       models: Vec::new(),
-      message: "Base URL 仅支持有效的 http/https 地址".to_string(),
+      message: "Base URL must be a valid http/https address".to_string(),
     };
   }
   let target = format!("{}/models", clean_base);
@@ -355,7 +355,7 @@ pub async fn test_provider(base_url: &str, api_key: &str, auth_mode: &str) -> Mu
         latency_ms: 0,
         status_code: None,
         models: Vec::new(),
-        message: format!("HTTP 客户端初始化失败: {}", e),
+        message: format!("Failed to initialize the HTTP client: {}", e),
       };
     }
   };
@@ -401,9 +401,9 @@ pub async fn test_provider(base_url: &str, api_key: &str, auth_mode: &str) -> Mu
       }
       let models: Vec<String> = model_set.into_iter().take(200).collect();
       let msg = if models.is_empty() {
-        format!("连接成功（{}ms），未返回模型列表", elapsed)
+        format!("Connected ({} ms); no model list was returned", elapsed)
       } else {
-        format!("连接成功（{}ms），拉取到 {} 个模型", elapsed, models.len())
+        format!("Connected ({} ms); fetched {} models", elapsed, models.len())
       };
       MuseCodeTestResult {
         ok: true,
@@ -420,7 +420,7 @@ pub async fn test_provider(base_url: &str, api_key: &str, auth_mode: &str) -> Mu
         latency_ms: elapsed,
         status_code: None,
         models: Vec::new(),
-        message: format!("连接失败：{}", e),
+        message: format!("Connection failed: {}", e),
       }
     }
   }

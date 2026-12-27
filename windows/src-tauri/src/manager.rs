@@ -18,6 +18,7 @@ use crate::models::{
   AccountPageError, BackupPayload, CookieSpec, DownloadItemRecord, ExternalAgentRecord,
   GroupChatAttachment, GroupChatMessage, GroupChatRecord, GroupMemberRole, GroupQuoteRef,
   GroupSharedSkill, ManagerSnapshot, MemberKey, MuseAccountRecord, MuseCodeProviderRecord,
+  NetworkActivityEntry, NetworkMember, NetworkProject, NetworkTask,
   MuseStoreFile, PluginSlashCommand, QuickPromptRecord, QuotaDetail, RelayState,
   RelayVaultAccountProfile, RelayVaultConfig, RelayVaultEmergencyTask, RelayVaultStatus,
   SiteAdapterConfig, SiteAdaptersSnapshot, SkillRecord, SyncImportSummary, UpdateState,
@@ -47,6 +48,48 @@ const ACCOUNT_SUBBAR_HEIGHT: f64 = 78.0;
 const SPLIT_HEADER_HEIGHT: f64 = 32.0;
 const SPLIT_DIVIDER_WIDTH: f64 = 6.0;
 const MAX_WARM_VIEWS: usize = 8;
+/// Largest file the Transfer import will attach in the target account.
+/// Matches the 20 MB cap used by the local-bridge file upload.
+const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+/// Most skills one "attachSkillsToActiveChat" call may attach at once.
+const MAX_SKILLS_PER_ATTACH: usize = 8;
+
+/// Exact prompt Transfer sends in the current chat to make Muse produce one
+/// complete export file of only that chat.
+const TRANSFER_EXPORT_PROMPT: &str = r#"[Muse Manager Transfer] Please create ONE complete export/backup file of ONLY this specific chat and attach it to your reply as a downloadable file.
+
+Requirements:
+- Cover this chat from the very beginning to now: the full transcript (every user and assistant message), all decisions, files/attachments shared or produced, current progress, pending items, blockers, and the exact next step. Do not include any other chat or account-wide data.
+- Prefer a single .zip named muse-chat-transfer-<short-topic>.zip containing chat-export.md (progress summary, decisions, pending items, and the exact next step at the top, then the full transcript), manifest.md, and attachments/ with copies of every file/attachment you can include. If a .zip is not possible, attach one .md file using the same name pattern, containing everything and explicitly listing anything you could not include and why.
+- Attach the file to this reply and add only a one-line confirmation naming the file. Do not ask follow-up questions."#;
+
+/// Exact prompt Transfer sends with the export file attached in a new chat in
+/// the target account.
+const TRANSFER_IMPORT_PROMPT: &str = "[Muse Manager Transfer] Import and read the attached complete chat export file. It contains the full previous chat, its files/attachments, decisions, progress, pending items, and the exact next step. Understand what was being worked on and how far it progressed, briefly confirm what you understood and the next step, then continue from exactly where the previous chat left off. Do not restart work that is already done.";
+
+/// Reports whether the target account page has loaded far enough (composer
+/// present, not still loading) for the Transfer import attach step.
+const TRANSFER_PAGE_READY_JS: &str = r#"(() => {
+  try {
+    const comp = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]'))
+      .find((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width >= 80 && r.height >= 14 && !el.closest('header, nav');
+      });
+    return JSON.stringify({
+      href: location.href,
+      readyState: document.readyState,
+      hasComposer: Boolean(comp)
+    });
+  } catch (_) {
+    return JSON.stringify({ href: location.href, readyState: document.readyState, hasComposer: false });
+  }
+})();"#;
+
+/// Reports the page's own current URL (the native WebView2 URL can stay on
+/// the root during SPA navigation).
+const CURRENT_HREF_JS: &str =
+  "JSON.stringify({ href: location.href, readyState: document.readyState });";
 
 /// Stage insets measured by the manager webview, in CSS pixels, together
 /// with the CSS viewport they were measured in. WebView2 scales the manager
@@ -62,6 +105,81 @@ struct MeasuredStageLayout {
   viewport_height: f64,
 }
 const AUTO_ROUTE_COOLDOWN_MS: i64 = 45_000;
+/// How long a warm account view must have been in the background before a
+/// switch back to it triggers a wake + health check. Matches the idle
+/// threshold after which background views are reclaimed, so a view that
+/// survived eviction (pause setting off, working, split pane) still gets
+/// checked once it has been away just as long.
+const RESTORE_IDLE_THRESHOLD_MS: i64 = 4 * 60 * 1000;
+/// Minimum gap between restore checks for one account, so rapid switching
+/// or a persistently failing page can never turn into a reload loop.
+const RESTORE_COOLDOWN_MS: i64 = 90_000;
+/// Waits after each restore reload attempt before re-checking health.
+const RESTORE_BACKOFF_MS: [u64; 3] = [2_000, 5_000, 12_000];
+/// Foreground watchdog grace: the exact error-boundary page must still be
+/// showing this long after first detection (the probe loop runs every 5s,
+/// so at least two sightings) before the watchdog reloads it. Switch-back
+/// detection is immediate instead: the page was already settled while away.
+const ERROR_BOUNDARY_GRACE_MS: i64 = 8_000;
+
+/// What the error-boundary watchdog/switch-back check should do with one
+/// health-probe result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorBoundaryDecision {
+  /// Not the error-boundary page (healthy chat, still loading, other page).
+  Ignore,
+  /// Error page, but working / needs-auth / draft / busy with Transfer,
+  /// Skills attach, Muse Network, or a group turn: never reload.
+  Protected,
+  /// Error page seen; waiting out the foreground grace period.
+  Wait,
+  /// A bounded recovery sequence already exhausted recently; cooling down.
+  Cooldown,
+  Reload,
+}
+
+/// Pure decision for the exact "Something went wrong" / "Application Error"
+/// error-boundary page. Reload only when the probe classified it unhealthy
+/// with reason "error_page" (short page, heading line, no composer, no
+/// chat), nothing protected/busy is in flight, the exhausted-cooldown has
+/// passed, and either this is a switch-back (immediate) or the foreground
+/// grace period has elapsed since first sighting.
+fn error_boundary_decision(
+  health: &Value,
+  busy: bool,
+  first_seen_ms: Option<i64>,
+  exhausted_until_ms: i64,
+  now_ms: i64,
+  immediate: bool,
+) -> ErrorBoundaryDecision {
+  let flag = |key: &str| health.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+  if !flag("errorBoundary") {
+    return ErrorBoundaryDecision::Ignore;
+  }
+  if flag("protected") || flag("working") || flag("needsAuth") || flag("draft") || busy {
+    return ErrorBoundaryDecision::Protected;
+  }
+  if health.get("readyState").and_then(|v| v.as_str()) == Some("loading") {
+    // Still loading after a load/switch: grace restarts once it settles.
+    return ErrorBoundaryDecision::Ignore;
+  }
+  let state = health.get("state").and_then(|v| v.as_str()).unwrap_or("");
+  let reason = health.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+  if state != "unhealthy" || reason != "error_page" {
+    // Sign-in page or still loading: a reload cannot fix it / must not race it.
+    return ErrorBoundaryDecision::Ignore;
+  }
+  if exhausted_until_ms > now_ms {
+    return ErrorBoundaryDecision::Cooldown;
+  }
+  if immediate {
+    return ErrorBoundaryDecision::Reload;
+  }
+  match first_seen_ms {
+    Some(first) if now_ms - first >= ERROR_BOUNDARY_GRACE_MS => ErrorBoundaryDecision::Reload,
+    _ => ErrorBoundaryDecision::Wait,
+  }
+}
 
 struct WarmEntry {
   account_id: String,
@@ -69,6 +187,37 @@ struct WarmEntry {
   ready: bool,
   is_foreground: bool,
   last_used_ms: i64,
+  /// When this view last went to the background (hidden/suspended), or
+  /// None while it is in the foreground. Idle eviction and the switch-back
+  /// health check both measure from here, not from when the account was
+  /// selected, so a long session is not evicted seconds after switching
+  /// away from it.
+  background_since_ms: Option<i64>,
+}
+
+/// Snapshot of the latest chat Transfer job, reported to the mobile relay
+/// via relay.transferStatus. Status is "running", "succeeded", or "failed";
+/// the absence of a job is reported as "idle".
+#[derive(Clone)]
+struct TransferJobState {
+  id: String,
+  status: String,
+  message: String,
+  source_account_id: Option<String>,
+  target_account_id: Option<String>,
+  target_alias: Option<String>,
+  export_path: Option<String>,
+  export_filename: Option<String>,
+  started_at_ms: i64,
+  updated_at_ms: i64,
+  finished_at_ms: Option<i64>,
+}
+
+enum NetworkDispatchOutcome {
+  Done(String),
+  Blocked(String),
+  Failed(String, String),
+  Cancelled,
 }
 
 struct InnerState {
@@ -90,6 +239,25 @@ struct InnerState {
   notice: Option<String>,
   update_state: UpdateState,
   warm_pool: HashMap<String, WarmEntry>,
+  /// Last known muse.ai URL per account (in-memory), captured while the
+  /// account is probed and before its view is evicted/closed, so a cold
+  /// recreate returns to the chat the user was in instead of home.
+  last_account_urls: HashMap<String, String>,
+  /// Accounts whose view became foreground after a long background stay
+  /// outside ensure_account_view (modal close, layout recompute); the
+  /// probe loop drains this and starts their restore check.
+  pending_restore_checks: HashSet<String>,
+  /// Accounts that returned to the foreground after a short absence; the
+  /// probe loop checks them for the exact error-boundary page, which is
+  /// recovered on switch-back regardless of how long they were away.
+  pending_error_page_checks: HashSet<String>,
+  restore_in_progress: HashSet<String>,
+  restore_cooldown_until_ms: HashMap<String, i64>,
+  /// Foreground watchdog: when the error-boundary page was first seen on
+  /// the shown account, and until when a just-exhausted recovery sequence
+  /// suppresses another one (same cooldown as restore checks).
+  error_boundary_first_seen_ms: HashMap<String, i64>,
+  error_boundary_exhausted_until_ms: HashMap<String, i64>,
   account_errors: HashMap<String, String>,
   account_bot_states: HashMap<String, String>,
   account_auto_approve_counts: HashMap<String, u32>,
@@ -108,6 +276,23 @@ struct InnerState {
   sticky_channel_account: HashMap<String, MemberKey>,
   group_context_synced: HashMap<String, String>,
   downloads: Vec<DownloadItemRecord>,
+  /// True while a Transfer (export this chat, import it into another
+  /// account) is running; rejects concurrent transfers.
+  transfer_in_progress: bool,
+  /// Latest Transfer job (desktop- or mobile-relay-initiated), kept after
+  /// it finishes so relay.transferStatus can report the final result to a
+  /// phone that reconnects or reloads mid-transfer. In-memory only.
+  transfer_job: Option<TransferJobState>,
+  /// True while skills are being attached to the active chat; rejects a
+  /// second concurrent attach (and a Transfer, which also drives the
+  /// composer) so the two flows cannot interleave in one chat.
+  attach_skills_in_progress: bool,
+  /// Muse Network engine guards: one run loop and one planning job per
+  /// project, plus the accounts a network dispatch is currently driving
+  /// (Transfer/Skills attach refuse those accounts).
+  network_running_projects: HashSet<String>,
+  network_planning_projects: HashSet<String>,
+  network_active_accounts: HashSet<String>,
   relay_state: RelayState,
   relay_vault_status: RelayVaultStatus,
   relay_vault_cooldowns: HashMap<String, i64>,
@@ -193,13 +378,13 @@ fn remap_group_chat_account_ids(g: &mut GroupChatRecord, remapped: &HashMap<Stri
 
 fn safe_profile_dir(user_data_dir: &std::path::Path, account_id: &str) -> Result<PathBuf, String> {
   if !is_safe_account_id(account_id) {
-    return Err("无效的账号 ID".into());
+    return Err("Invalid account ID".into());
   }
   let profiles_root = user_data_dir.join("profiles");
   let _ = fs::create_dir_all(&profiles_root);
   let target = profiles_root.join(account_id);
   if target.parent() != Some(profiles_root.as_path()) {
-    return Err("账号数据目录路径越界".into());
+    return Err("Account data directory path is out of bounds".into());
   }
   Ok(target)
 }
@@ -219,7 +404,33 @@ impl AppManager {
     let skills_dir = base.join("skills");
     let _ = fs::create_dir_all(&skills_dir);
     let store_path = base.join("muse-switcher-store.json");
-    let store = load_store(&store_path);
+    let mut store = load_store(&store_path);
+    // Muse Network: a run cannot survive an app restart. Park interrupted
+    // runs as paused and reset in-flight tasks to pending so Resume
+    // re-dispatches them honestly instead of faking completion.
+    {
+      let mut recovered = false;
+      for project in store.network_projects.iter_mut() {
+        if project.status == "running" {
+          project.status = "paused".into();
+          for task in project.tasks.iter_mut() {
+            if task.status == "running" {
+              task.status = "pending".into();
+              task.error = String::new();
+            }
+          }
+          project.activity_log.push(NetworkActivityEntry {
+            at_ms: now_ms(),
+            message: "Run interrupted by an app restart; it is paused. Resume to continue — in-flight tasks were reset to pending."
+              .into(),
+          });
+          recovered = true;
+        }
+      }
+      if recovered {
+        save_store_atomic(&store, &store_path);
+      }
+    }
     let usage_tracker = Arc::new(crate::usage::UsageTracker::new(&base));
     let muse_code_proxy = Arc::new(crate::muse_code_proxy::MuseCodeProxyServer::new(
       Arc::clone(&usage_tracker),
@@ -262,6 +473,13 @@ impl AppManager {
         notice: None,
         update_state: UpdateState::initial(app_version),
         warm_pool: HashMap::new(),
+        last_account_urls: HashMap::new(),
+        pending_restore_checks: HashSet::new(),
+        pending_error_page_checks: HashSet::new(),
+        restore_in_progress: HashSet::new(),
+        restore_cooldown_until_ms: HashMap::new(),
+        error_boundary_first_seen_ms: HashMap::new(),
+        error_boundary_exhausted_until_ms: HashMap::new(),
         account_errors: HashMap::new(),
         account_bot_states: HashMap::new(),
         account_auto_approve_counts: HashMap::new(),
@@ -280,6 +498,12 @@ impl AppManager {
         sticky_channel_account: HashMap::new(),
         group_context_synced: HashMap::new(),
         downloads: Vec::new(),
+        transfer_in_progress: false,
+        transfer_job: None,
+        attach_skills_in_progress: false,
+        network_running_projects: HashSet::new(),
+        network_planning_projects: HashSet::new(),
+        network_active_accounts: HashSet::new(),
         relay_state: RelayState::idle(17420),
         relay_vault_status: RelayVaultStatus::default(),
         relay_vault_cooldowns: HashMap::new(),
@@ -470,6 +694,7 @@ impl AppManager {
       syncing_account_ids: st.syncing_account_ids.iter().cloned().collect(),
       group_chats: st.store.group_chats.clone(),
       active_group_id: st.active_group_id.clone(),
+      network_projects: st.store.network_projects.clone(),
       external_agents: st.store.external_agents.clone(),
       muse_code_providers: st.store.muse_code_providers.clone(),
       muse_code_status: Some(muse_code::read_status(
@@ -629,6 +854,7 @@ impl AppManager {
       (top_inset, stage_h, stage_w, left_w, stage_w)
     };
 
+    let layout_now_ms = now_ms();
     for (acc_id, entry) in st.warm_pool.iter_mut() {
       let is_primary = show_stage && st.active_account_id.as_deref() == Some(acc_id.as_str());
       let is_secondary =
@@ -650,11 +876,30 @@ impl AppManager {
         });
         let _ = wv.show();
         entry.is_foreground = true;
+        if became_fg {
+          // Back after a long background stay: queue a wake + health
+          // check. ensure_account_view also starts one immediately on the
+          // select path; the restore guard/cooldown dedupes the two.
+          let background_ms = entry
+            .background_since_ms
+            .map(|since| layout_now_ms - since)
+            .unwrap_or(0);
+          if entry.ready && background_ms >= RESTORE_IDLE_THRESHOLD_MS {
+            st.pending_restore_checks.insert(acc_id.clone());
+          } else if entry.ready {
+            // Short absence: no full restore check, but the exact
+            // error-boundary page is still recovered on switch-back.
+            st.pending_error_page_checks.insert(acc_id.clone());
+          }
+          entry.background_since_ms = None;
+          entry.last_used_ms = layout_now_ms;
+        }
         let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
         if became_fg && entry.ready {
           let _ = wv.eval(muse_scripts::FOREGROUND_RESUME_REFLOW_JS);
         }
       } else {
+        let was_foreground = entry.is_foreground;
         entry.is_foreground = false;
         let is_group_working = st.busy_members.contains(&format!("muse:{acc_id}"));
         if is_group_working {
@@ -668,9 +913,22 @@ impl AppManager {
             size: LogicalSize::new(offscreen_w, offscreen_h).into(),
           });
           let _ = wv.show();
+          // Offscreen but actively working: not idle, not suspended.
+          entry.background_since_ms = None;
+          if was_foreground {
+            entry.last_used_ms = layout_now_ms;
+          }
           let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
         } else {
           let _ = wv.hide();
+          if was_foreground {
+            // Idle time counts from leaving the foreground, so a long
+            // session is not reclaimed seconds after switching away.
+            entry.background_since_ms = Some(layout_now_ms);
+            entry.last_used_ms = layout_now_ms;
+          } else if entry.background_since_ms.is_none() {
+            entry.background_since_ms = Some(entry.last_used_ms);
+          }
           if st.store.settings.pause_background_connections {
             let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(true);");
           }
@@ -685,6 +943,10 @@ impl AppManager {
   }
 
   async fn eval_json(wv: &tauri::Webview, js: &str) -> Option<Value> {
+    Self::eval_json_timeout(wv, js, 5000).await
+  }
+
+  async fn eval_json_timeout(wv: &tauri::Webview, js: &str, timeout_ms: u64) -> Option<Value> {
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     let cell = Arc::new(std::sync::Mutex::new(Some(tx)));
     let inner = Arc::clone(&cell);
@@ -694,7 +956,7 @@ impl AppManager {
       }
     })
     .ok()?;
-    let raw = tokio::time::timeout(Duration::from_millis(5000), rx)
+    let raw = tokio::time::timeout(Duration::from_millis(timeout_ms), rx)
       .await
       .ok()?
       .ok()?;
@@ -704,6 +966,430 @@ impl AppManager {
       }
     }
     serde_json::from_str::<Value>(&raw).ok()
+  }
+
+  /// A remembered/restore target must be an https muse.ai page the user
+  /// can meaningfully return to. Sign-in, blocked, and API URLs are
+  /// rejected so restoring falls back to home, which redirects correctly
+  /// for the account's current sign-in state.
+  fn validated_muse_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 2048 {
+      return None;
+    }
+    let mut url = Url::parse(raw).ok()?;
+    if url.scheme() != "https" {
+      return None;
+    }
+    let host = url.host_str()?.to_lowercase();
+    if host != "muse.ai" && !host.ends_with(".muse.ai") {
+      return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+      return None;
+    }
+    let path = url.path().to_lowercase();
+    for prefix in ["/login", "/signin", "/signup", "/auth", "/blocked", "/api"] {
+      if path == prefix || path.starts_with(&format!("{prefix}/")) {
+        return None;
+      }
+    }
+    url.set_fragment(None);
+    Some(url.to_string())
+  }
+
+  fn muse_url_is_home(raw: &str) -> bool {
+    Url::parse(raw)
+      .map(|u| (u.path() == "/" || u.path().is_empty()) && u.query().is_none())
+      .unwrap_or(false)
+  }
+
+  fn remember_account_url_locked(st: &mut InnerState, account_id: &str, raw: &str) {
+    let Some(next) = Self::validated_muse_url(raw) else {
+      return;
+    };
+    // WebView2's native URL can stay on the root for SPA navigation, so a
+    // home URL must never overwrite a deeper chat URL captured from the
+    // page itself.
+    if Self::muse_url_is_home(&next) {
+      if let Some(existing) = st.last_account_urls.get(account_id) {
+        if !Self::muse_url_is_home(existing) {
+          return;
+        }
+      }
+    }
+    st.last_account_urls.insert(account_id.to_string(), next);
+  }
+
+  /// Capture a view's current URL, then remove and close it. Used by every
+  /// eviction/recreate path so the account can later reopen where it was.
+  fn close_warm_entry_locked(app: &AppHandle, st: &mut InnerState, account_id: &str) {
+    if let Some(rem) = st.warm_pool.remove(account_id) {
+      if let Some(wv) = app.get_webview(&rem.webview_label) {
+        if let Ok(url) = wv.url() {
+          Self::remember_account_url_locked(st, account_id, url.as_str());
+        }
+        let _ = wv.close();
+      }
+    }
+  }
+
+  /// True while another flow is driving this account's page (group turn,
+  /// Muse Network dispatch, sync, or a Transfer / Skills attach involving
+  /// it). Restore/watchdog reloads must never interrupt those.
+  fn account_busy_locked(st: &InnerState, account_id: &str) -> bool {
+    if st.busy_members.contains(&format!("muse:{account_id}"))
+      || st.network_active_accounts.contains(account_id)
+      || st.syncing_account_ids.contains(account_id)
+    {
+      return true;
+    }
+    if st.attach_skills_in_progress && st.active_account_id.as_deref() == Some(account_id) {
+      return true;
+    }
+    if st.transfer_in_progress {
+      if st.active_account_id.as_deref() == Some(account_id) {
+        return true;
+      }
+      if let Some(job) = &st.transfer_job {
+        if job.status == "running"
+          && (job.source_account_id.as_deref() == Some(account_id)
+            || job.target_account_id.as_deref() == Some(account_id))
+        {
+          return true;
+        }
+      }
+    }
+    false
+  }
+
+  fn spawn_restore_check(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    account_id: &str,
+    cold_start: bool,
+    error_boundary: bool,
+  ) {
+    let mgr = Arc::clone(self);
+    let app_c = app.clone();
+    let account_id = account_id.to_string();
+    tauri::async_runtime::spawn(async move {
+      mgr
+        .restore_account_view_if_stale(app_c, account_id, cold_start, error_boundary)
+        .await;
+    });
+  }
+
+  fn spawn_error_boundary_check(self: &Arc<Self>, app: &AppHandle, account_id: &str) {
+    let mgr = Arc::clone(self);
+    let app_c = app.clone();
+    let account_id = account_id.to_string();
+    tauri::async_runtime::spawn(async move {
+      mgr
+        .check_foreground_error_boundary(&app_c, &account_id, true)
+        .await;
+    });
+  }
+
+  /// Probe a shown account for the exact error-boundary page and, when the
+  /// decision says so, start the bounded restore sequence for it.
+  /// `immediate` is the switch-back path (no grace); the foreground
+  /// watchdog passes false and requires the grace period of repeated
+  /// sightings first.
+  async fn check_foreground_error_boundary(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    account_id: &str,
+    immediate: bool,
+  ) {
+    let label = {
+      let mut st = self.inner.lock().await;
+      if Self::account_busy_locked(&st, account_id) {
+        // Busy sightings reset the grace clock: recovery after the busy
+        // flow ends must earn a fresh grace period, not fire at once.
+        st.error_boundary_first_seen_ms.remove(account_id);
+        return;
+      }
+      if st.restore_in_progress.contains(account_id) {
+        return;
+      }
+      match st.warm_pool.get(account_id) {
+        Some(entry) if entry.ready && entry.is_foreground => entry.webview_label.clone(),
+        _ => return,
+      }
+    };
+    if !self.restore_target_still_foreground(account_id).await {
+      return;
+    }
+    let Some(wv) = app.get_webview(&label) else {
+      return;
+    };
+    let Some(health) =
+      Self::eval_json_timeout(&wv, muse_scripts::RESTORE_HEALTH_PROBE_JS, 3_000).await
+    else {
+      return;
+    };
+    let now = now_ms();
+    let decision = {
+      let mut st = self.inner.lock().await;
+      if st.restore_in_progress.contains(account_id) {
+        return;
+      }
+      let busy = Self::account_busy_locked(&st, account_id);
+      let first_seen = st.error_boundary_first_seen_ms.get(account_id).copied();
+      let exhausted_until = st
+        .error_boundary_exhausted_until_ms
+        .get(account_id)
+        .copied()
+        .unwrap_or(0);
+      let decision =
+        error_boundary_decision(&health, busy, first_seen, exhausted_until, now, immediate);
+      match decision {
+        ErrorBoundaryDecision::Wait => {
+          st.error_boundary_first_seen_ms
+            .entry(account_id.to_string())
+            .or_insert(now);
+        }
+        ErrorBoundaryDecision::Ignore
+        | ErrorBoundaryDecision::Protected
+        | ErrorBoundaryDecision::Cooldown
+        | ErrorBoundaryDecision::Reload => {
+          // Healthy/protected/cooldown sightings reset the grace clock, so
+          // a later episode always earns a fresh grace period.
+          st.error_boundary_first_seen_ms.remove(account_id);
+        }
+      }
+      decision
+    };
+    if decision == ErrorBoundaryDecision::Reload
+      && self.restore_target_still_foreground(account_id).await
+    {
+      self.spawn_restore_check(app, account_id, false, true);
+    }
+  }
+
+  async fn restore_target_still_foreground(&self, account_id: &str) -> bool {
+    let st = self.inner.lock().await;
+    let is_shown_account = st.active_account_id.as_deref() == Some(account_id)
+      || st.split_secondary_account_id.as_deref() == Some(account_id);
+    is_shown_account
+      && st
+        .warm_pool
+        .get(account_id)
+        .map(|e| e.is_foreground)
+        .unwrap_or(false)
+  }
+
+  /// Wake a foreground account view that was away for a long time (or was
+  /// just cold-created after eviction), health-check it, and only if it is
+  /// genuinely stale (offline/reconnecting banner, browser error page,
+  /// blank shell) reload the remembered/current chat URL with bounded
+  /// retries. A healthy page, a typed draft, and a running generation are
+  /// never reloaded. Runs fully async; the inner lock is never held across
+  /// an eval or a sleep.
+  async fn restore_account_view_if_stale(
+    self: Arc<Self>,
+    app: AppHandle,
+    account_id: String,
+    cold_start: bool,
+    error_boundary: bool,
+  ) {
+    let previous_error = {
+      let mut st = self.inner.lock().await;
+      if st.restore_in_progress.contains(&account_id) {
+        return;
+      }
+      if Self::account_busy_locked(&st, &account_id) {
+        // Transfer / Skills / Network / group work owns the page right now.
+        return;
+      }
+      // The exact error-boundary page bypasses the generic restore
+      // cooldown (a healthy check minutes ago must not leave it stuck),
+      // but a just-exhausted error-boundary sequence still cools down.
+      if error_boundary {
+        if st
+          .error_boundary_exhausted_until_ms
+          .get(&account_id)
+          .map(|until| *until > now_ms())
+          .unwrap_or(false)
+        {
+          return;
+        }
+      } else if st
+        .restore_cooldown_until_ms
+        .get(&account_id)
+        .map(|until| *until > now_ms())
+        .unwrap_or(false)
+      {
+        return;
+      }
+      if !st.warm_pool.contains_key(&account_id) {
+        return;
+      }
+      st.restore_in_progress.insert(account_id.clone());
+      st.pending_restore_checks.remove(&account_id);
+      // A stale error from before the account went away must not keep
+      // showing while we check; a genuine failure re-surfaces below.
+      st.account_errors.remove(&account_id)
+    };
+    if previous_error.is_some() {
+      self.emit_snapshot(&app).await;
+    }
+
+    // Let a cold load get going, or a warm page run its own reconnect
+    // logic after the wake events, before judging it.
+    tokio::time::sleep(Duration::from_millis(if cold_start { 3_500 } else { 1_200 })).await;
+
+    let mut reload_attempts = 0usize;
+    let mut pending_checks = 0usize;
+    let mut eval_failures = 0usize;
+    let mut last_error_boundary = error_boundary;
+    let outcome: &'static str = loop {
+      if !self.restore_target_still_foreground(&account_id).await {
+        break "aborted";
+      }
+      let label = {
+        let st = self.inner.lock().await;
+        match st.warm_pool.get(&account_id) {
+          Some(entry) => entry.webview_label.clone(),
+          None => break "aborted",
+        }
+      };
+      let Some(wv) = app.get_webview(&label) else {
+        break "aborted";
+      };
+      let _ = Self::eval_json_timeout(&wv, muse_scripts::WAKE_ACCOUNT_VIEW_JS, 3_000).await;
+      let health =
+        Self::eval_json_timeout(&wv, muse_scripts::RESTORE_HEALTH_PROBE_JS, 3_000).await;
+
+      let state = match &health {
+        Some(obj) => {
+          if let Some(href) = obj.get("href").and_then(|v| v.as_str()) {
+            let mut st = self.inner.lock().await;
+            Self::remember_account_url_locked(&mut st, &account_id, href);
+          }
+          last_error_boundary = obj
+            .get("errorBoundary")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && obj.get("reason").and_then(|v| v.as_str()) == Some("error_page");
+          obj
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unhealthy")
+            .to_string()
+        }
+        None => {
+          // No answer at all: the page may still be navigating, or it may
+          // be a browser error page that cannot run our script. Give it a
+          // few short chances before treating it as unhealthy.
+          eval_failures += 1;
+          if eval_failures <= 3 {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            continue;
+          }
+          "unhealthy".to_string()
+        }
+      };
+
+      match state.as_str() {
+        "healthy" => break "healthy",
+        "protected" => break "protected",
+        "pending" => {
+          pending_checks += 1;
+          if pending_checks <= 8 {
+            tokio::time::sleep(Duration::from_millis(2_000)).await;
+            continue;
+          }
+          // Still not loaded after the pending budget: fall through to a
+          // bounded reload of the remembered URL.
+        }
+        _ => {}
+      }
+
+      if reload_attempts >= RESTORE_BACKOFF_MS.len() {
+        break "exhausted";
+      }
+      {
+        let st = self.inner.lock().await;
+        if Self::account_busy_locked(&st, &account_id) {
+          break "protected";
+        }
+      }
+      if !self.restore_target_still_foreground(&account_id).await {
+        break "aborted";
+      }
+      let target = {
+        let st = self.inner.lock().await;
+        st.last_account_urls
+          .get(&account_id)
+          .cloned()
+          .unwrap_or_else(|| "https://muse.ai/".to_string())
+      };
+      let Some(wv) = app.get_webview(&label) else {
+        break "aborted";
+      };
+      match Url::parse(&target) {
+        Ok(url) => {
+          if wv.navigate(url).is_err() {
+            let js = format!(
+              "location.href = {};",
+              serde_json::to_string(&target).unwrap_or_else(|_| "\"https://muse.ai/\"".into())
+            );
+            let _ = wv.eval(&js);
+          }
+        }
+        Err(_) => {
+          let _ = wv.eval("location.href = 'https://muse.ai/';");
+        }
+      }
+      reload_attempts += 1;
+      pending_checks = 0;
+      eval_failures = 0;
+      tokio::time::sleep(Duration::from_millis(RESTORE_BACKOFF_MS[reload_attempts - 1])).await;
+    };
+
+    {
+      let mut st = self.inner.lock().await;
+      st.restore_in_progress.remove(&account_id);
+      match outcome {
+        "healthy" | "protected" => {
+          // Recovered (or never needed recovery): clear any stale error
+          // and the watchdog's episode state.
+          st.account_errors.remove(&account_id);
+          st.error_boundary_first_seen_ms.remove(&account_id);
+          if outcome == "healthy" {
+            st.error_boundary_exhausted_until_ms.remove(&account_id);
+          }
+          st.restore_cooldown_until_ms
+            .insert(account_id.clone(), now_ms() + RESTORE_COOLDOWN_MS);
+        }
+        "exhausted" => {
+          let message = if last_error_boundary {
+            "This account's page showed \"Something went wrong\" and could not recover after several tries. Check your connection, then switch away and back or reload the page.".to_string()
+          } else {
+            "This account's page could not reconnect after several tries. Check your connection, then switch away and back or reload the page.".to_string()
+          };
+          st.account_errors.insert(account_id.clone(), message.clone());
+          if st.active_account_id.as_deref() == Some(account_id.as_str()) {
+            st.notice = Some(message);
+          }
+          st.error_boundary_first_seen_ms.remove(&account_id);
+          if last_error_boundary {
+            st.error_boundary_exhausted_until_ms
+              .insert(account_id.clone(), now_ms() + RESTORE_COOLDOWN_MS);
+          }
+          st.restore_cooldown_until_ms
+            .insert(account_id.clone(), now_ms() + RESTORE_COOLDOWN_MS);
+        }
+        _ => {
+          if let Some(prev) = previous_error {
+            st.account_errors.insert(account_id.clone(), prev);
+          }
+        }
+      }
+    }
+    self.emit_snapshot(&app).await;
   }
 
   fn is_valid_absolute_or_unc_download_path(p: &str) -> bool {
@@ -735,18 +1421,18 @@ impl AppManager {
       return Ok(String::new());
     }
     if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-      return Err("下载目录路径包含非法控制字符".into());
+      return Err("Download directory path contains illegal control characters".into());
     }
     if !Self::is_valid_absolute_or_unc_download_path(trimmed) {
-      return Err("下载目录必须是绝对路径（例如 D:\\Downloads）或 UNC 路径（例如 \\\\server\\share）".into());
+      return Err("Download directory must be an absolute path (e.g. D:\\Downloads) or a UNC path (e.g. \\\\server\\share)".into());
     }
     let pb = PathBuf::from(trimmed);
     if pb.exists() {
       if !pb.is_dir() {
-        return Err("该路径是一个文件而非文件夹".into());
+        return Err("That path is a file, not a folder".into());
       }
     } else if let Err(e) = fs::create_dir_all(&pb) {
-      return Err(format!("无法创建或访问下载目录：{e}"));
+      return Err(format!("Could not create or access the download directory: {e}"));
     }
     Ok(trimmed.to_string())
   }
@@ -858,6 +1544,9 @@ impl AppManager {
         if st.syncing_account_ids.contains(*acc_id) {
           return false;
         }
+        if st.restore_in_progress.contains(*acc_id) {
+          return false;
+        }
         if !force_all {
           if let Some(bot) = st.account_bot_states.get(*acc_id) {
             if bot == "working" || bot == "needs_auth" {
@@ -865,17 +1554,16 @@ impl AppManager {
             }
           }
         }
-        force_all || (now - entry.last_used_ms >= threshold_ms)
+        // Idle counts from when the view went to the background, not from
+        // when the account was selected.
+        let idle_since_ms = entry.background_since_ms.unwrap_or(entry.last_used_ms);
+        force_all || (now - idle_since_ms >= threshold_ms)
       })
       .map(|(k, _)| k.clone())
       .collect();
     let count = to_evict.len();
     for id in to_evict {
-      if let Some(rem) = st.warm_pool.remove(&id) {
-        if let Some(wv) = app.get_webview(&rem.webview_label) {
-          let _ = wv.close();
-        }
-      }
+      Self::close_warm_entry_locked(app, st, &id);
     }
     count
   }
@@ -923,11 +1611,7 @@ impl AppManager {
         })
         .min_by_key(|id| st.warm_pool.get(id).map(|e| e.last_used_ms).unwrap_or(0));
       let Some(vid) = victim else { break };
-      if let Some(removed) = st.warm_pool.remove(&vid) {
-        if let Some(wv) = app.get_webview(&removed.webview_label) {
-          let _ = wv.close();
-        }
-      }
+      Self::close_warm_entry_locked(app, st, &vid);
     }
   }
 
@@ -937,7 +1621,7 @@ impl AppManager {
     account_id: &str,
     foreground: bool,
   ) -> Result<String, String> {
-    let (existing_label, acc, profile_dir, sidebar_collapsed, mini_mode, measured_layout) = {
+    let (existing_label, acc, profile_dir, sidebar_collapsed, mini_mode, measured_layout, remembered_url) = {
       let mut st = self.inner.lock().await;
       let acc = st
         .store
@@ -945,12 +1629,50 @@ impl AppManager {
         .iter()
         .find(|a| a.id == account_id)
         .cloned()
-        .ok_or_else(|| "账号不存在".to_string())?;
-      if let Some(entry) = st.warm_pool.get_mut(account_id) {
-        entry.last_used_ms = now_ms();
-        let lbl = entry.webview_label.clone();
+        .ok_or_else(|| "Account does not exist".to_string())?;
+      if st.warm_pool.contains_key(account_id) {
+        let now = now_ms();
+        let (lbl, was_foreground, background_ms, idle_ms) = {
+          let entry = st.warm_pool.get_mut(account_id).unwrap();
+          let background_ms = entry
+            .background_since_ms
+            .map(|since| now - since)
+            .unwrap_or(0);
+          let idle_ms = now - entry.last_used_ms;
+          let was_foreground = entry.is_foreground;
+          entry.last_used_ms = now;
+          (
+            entry.webview_label.clone(),
+            was_foreground,
+            background_ms,
+            idle_ms,
+          )
+        };
+        // Opportunistically refresh the remembered URL (a home URL never
+        // overwrites a deeper chat URL; see remember_account_url_locked).
+        if let Some(wv) = app.get_webview(&lbl) {
+          if let Ok(url) = wv.url() {
+            Self::remember_account_url_locked(&mut st, account_id, url.as_str());
+          }
+        }
+        let is_shown_account = st.active_account_id.as_deref() == Some(account_id)
+          || st.split_secondary_account_id.as_deref() == Some(account_id);
         if foreground {
           Self::apply_layout_locked(app, &mut st);
+          // Switching back to a view that was away for a long time: wake
+          // and health-check it, reloading the remembered chat only if it
+          // is genuinely stale.
+          if is_shown_account && !was_foreground {
+            if background_ms >= RESTORE_IDLE_THRESHOLD_MS
+              || idle_ms >= RESTORE_IDLE_THRESHOLD_MS
+            {
+              self.spawn_restore_check(app, account_id, false, false);
+            } else {
+              // Switch-back after any shorter absence: still recover the
+              // exact error-boundary page if that is what is showing.
+              self.spawn_error_boundary_check(app, account_id);
+            }
+          }
         }
         return Ok(lbl);
       }
@@ -964,30 +1686,42 @@ impl AppManager {
               && st.active_account_id.as_deref() != Some(k.as_str())
               && st.split_secondary_account_id.as_deref() != Some(k.as_str())
               && !st.busy_members.contains(&format!("muse:{k}"))
+              && !st.restore_in_progress.contains(k.as_str())
           })
           .min_by_key(|(_, e)| e.last_used_ms)
           .map(|(k, _)| k.clone());
         let Some(vid) = victim else { break };
-        if let Some(rem) = st.warm_pool.remove(&vid) {
-          if let Some(wv) = app.get_webview(&rem.webview_label) {
-            let _ = wv.close();
-          }
-        }
+        Self::close_warm_entry_locked(app, &mut st, &vid);
       }
       let prof = safe_profile_dir(&st.user_data_dir, &acc.id)?;
       let _ = fs::create_dir_all(&prof);
-      (None::<String>, acc, prof, st.sidebar_collapsed, st.mini_mode, st.measured_layout)
+      let remembered_url = st.last_account_urls.get(account_id).cloned();
+      (
+        None::<String>,
+        acc,
+        prof,
+        st.sidebar_collapsed,
+        st.mini_mode,
+        st.measured_layout,
+        remembered_url,
+      )
     };
     let _ = existing_label;
 
     let label = format!("acc-{}", acc.id);
     let main_win = app
       .get_window("main")
-      .ok_or_else(|| "主窗口不存在".to_string())?;
+      .ok_or_else(|| "Main window does not exist".to_string())?;
     let (left_w, top_inset, stage_w, stage_h) =
       Self::stage_bounds_for_window(app, sidebar_collapsed, mini_mode, measured_layout);
 
-    let url = Url::parse("https://muse.ai/").unwrap();
+    // Cold recreate (after idle eviction, warm-cap eviction, or a settings
+    // recreate) returns to the chat the user was in, not home.
+    let url = remembered_url
+      .as_deref()
+      .and_then(Self::validated_muse_url)
+      .and_then(|u| Url::parse(&u).ok())
+      .unwrap_or_else(|| Url::parse("https://muse.ai/").unwrap());
     let mut builder = tauri::webview::WebviewBuilder::new(
       label.clone(),
       tauri::WebviewUrl::External(url),
@@ -1068,8 +1802,9 @@ impl AppManager {
     let mgr_load = Arc::clone(self);
     let app_load = app.clone();
     let acc_id_load = acc.id.clone();
-    builder = builder.on_page_load(move |_wv, payload| {
+    builder = builder.on_page_load(move |wv, payload| {
       if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+        let loaded_url = wv.url().ok().map(|u| u.to_string());
         let mgr_c = Arc::clone(&mgr_load);
         let app_c = app_load.clone();
         let aid = acc_id_load.clone();
@@ -1078,6 +1813,9 @@ impl AppManager {
             let mut st = mgr_c.inner.lock().await;
             if let Some(e) = st.warm_pool.get_mut(&aid) {
               e.ready = true;
+            }
+            if let Some(url) = loaded_url.as_deref() {
+              Self::remember_account_url_locked(&mut st, &aid, url);
             }
           }
           mgr_c.sync_plugins_to_account(&app_c, &aid).await;
@@ -1092,14 +1830,15 @@ impl AppManager {
         LogicalPosition::new(left_w, top_inset),
         LogicalSize::new(stage_w, stage_h),
       )
-      .map_err(|e| format!("创建账号视图失败：{e}"))?;
+      .map_err(|e| format!("Failed to create the account view: {e}"))?;
 
     if !foreground {
       let _ = wv.hide();
     }
 
-    {
+    let cold_is_shown = {
       let mut st = self.inner.lock().await;
+      let created_ms = now_ms();
       st.warm_pool.insert(
         acc.id.clone(),
         WarmEntry {
@@ -1107,10 +1846,19 @@ impl AppManager {
           webview_label: label.clone(),
           ready: false,
           is_foreground: foreground,
-          last_used_ms: now_ms(),
+          last_used_ms: created_ms,
+          background_since_ms: if foreground { None } else { Some(created_ms) },
         },
       );
       Self::apply_layout_locked(app, &mut st);
+      foreground
+        && (st.active_account_id.as_deref() == Some(acc.id.as_str())
+          || st.split_secondary_account_id.as_deref() == Some(acc.id.as_str()))
+    };
+    if cold_is_shown {
+      // A cold load can land on a network error page with no retry of its
+      // own; health-check it and reload the remembered chat if needed.
+      self.spawn_restore_check(app, &acc.id, true, false);
     }
     self.emit_snapshot(app).await;
     Ok(label)
@@ -1189,7 +1937,7 @@ impl AppManager {
                     final_path.to_string_lossy().to_string(),
                     sz,
                     0,
-                    Some("下载未完成".to_string()),
+                    Some("Download did not complete".to_string()),
                   )
                 }
               } else {
@@ -1249,7 +1997,7 @@ impl AppManager {
                     item.error = None;
                   } else if item.status != "canceled" {
                     item.status = "error".into();
-                    item.error = Some("下载未完成".into());
+                    item.error = Some("Download did not complete".into());
                   }
                   item.updated_at_ms = now_ms();
                   changed = true;
@@ -1354,7 +2102,7 @@ impl AppManager {
                 item.error = None;
               } else if item.status != "canceled" && item.status != "done" {
                 item.status = "error".into();
-                item.error = Some("下载未完成".into());
+                item.error = Some("Download did not complete".into());
               }
               item.updated_at_ms = now_ms();
               true
@@ -1483,7 +2231,24 @@ impl AppManager {
       if let Some(typed) = obj.get("typed").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         st.typed_email_hints.insert(account_id.into(), typed.into());
       }
-      if let Some(pe) = obj.get("pageError").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+      // The page's own href is the truth for SPA navigation (the native
+      // WebView2 URL can stay on the root); remember it so an eviction
+      // later reopens this exact chat.
+      if let Some(href) = obj.get("href").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        Self::remember_account_url_locked(&mut st, account_id, href);
+      }
+      if st.restore_in_progress.contains(account_id)
+        || st
+          .error_boundary_exhausted_until_ms
+          .get(account_id)
+          .map(|until| *until > now_ms())
+          .unwrap_or(false)
+      {
+        // The restore check owns this account's error state until it
+        // finishes, and an exhausted error-boundary sequence's error stays
+        // surfaced through its cooldown (the identity probe cannot see
+        // that page: it has no retry button to corroborate an error).
+      } else if let Some(pe) = obj.get("pageError").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         if st.account_errors.get(account_id).map(String::as_str) != Some(pe) {
           st.account_errors.insert(account_id.into(), pe.into());
           changed = true;
@@ -1546,8 +2311,8 @@ impl AppManager {
         if can_update && st.store.accounts[idx].email.as_deref() != Some(email.as_str()) {
           st.store.accounts[idx].email = Some(email.clone());
           if st.store.accounts[idx].auto_alias
-            || st.store.accounts[idx].alias.starts_with("待登录账号")
-            || st.store.accounts[idx].alias.starts_with("Muse 账号")
+            || st.store.accounts[idx].alias.starts_with("Pending sign-in account")
+            || st.store.accounts[idx].alias.starts_with("Muse account")
           {
             st.store.accounts[idx].alias = email;
             st.store.accounts[idx].auto_alias = true;
@@ -1618,31 +2383,37 @@ impl AppManager {
     let Some(val) = Self::eval_json(&wv, muse_scripts::LIGHT_BOT_STATUS_PROBE_JS).await else {
       return;
     };
-    let (status_owned, cnt_opt): (String, Option<u32>) = if let Some(s) = val.as_str() {
-      let trimmed = s.trim();
-      if trimmed.starts_with('{') {
-        if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
-          (
-            obj.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            obj.get("autoApproveCount").and_then(|v| v.as_u64()).map(|n| n as u32),
-          )
+    let (status_owned, cnt_opt, href_opt): (String, Option<u32>, Option<String>) =
+      if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.starts_with('{') {
+          if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+            (
+              obj.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+              obj.get("autoApproveCount").and_then(|v| v.as_u64()).map(|n| n as u32),
+              obj.get("href").and_then(|v| v.as_str()).map(String::from),
+            )
+          } else {
+            (String::new(), None, None)
+          }
         } else {
-          (String::new(), None)
+          (trimmed.to_string(), None, None)
         }
+      } else if let Some(obj) = val.as_object() {
+        (
+          obj.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+          obj.get("autoApproveCount").and_then(|v| v.as_u64()).map(|n| n as u32),
+          obj.get("href").and_then(|v| v.as_str()).map(String::from),
+        )
       } else {
-        (trimmed.to_string(), None)
-      }
-    } else if let Some(obj) = val.as_object() {
-      (
-        obj.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        obj.get("autoApproveCount").and_then(|v| v.as_u64()).map(|n| n as u32),
-      )
-    } else {
-      return;
-    };
+        return;
+      };
     let valid_status = matches!(status_owned.as_str(), "idle" | "working" | "needs_auth");
     let (changed, pending_toast) = {
       let mut st = self.inner.lock().await;
+      if let Some(href) = href_opt.as_deref().filter(|s| !s.is_empty()) {
+        Self::remember_account_url_locked(&mut st, account_id, href);
+      }
       let mut c = false;
       let mut toast: Option<(String, String)> = None;
       if valid_status {
@@ -1719,13 +2490,13 @@ impl AppManager {
     st.last_notified_at_ms.insert(throttle_key, now);
     let (title, body) = if is_auth {
       (
-        "Muse 等待授权确认".to_string(),
-        format!("{alias} 需要你前往页面点击确认"),
+        "Muse is waiting for approval".to_string(),
+        format!("{alias} needs you to go to the page and click to confirm"),
       )
     } else {
       (
-        "Muse 任务已完成".to_string(),
-        format!("{alias} 已完成当前回复"),
+        "Muse task completed".to_string(),
+        format!("{alias} has finished the current reply"),
       )
     };
     Some((title, body))
@@ -1848,8 +2619,27 @@ impl AppManager {
         } else {
           idle_ticks = 0;
         }
-        if let Some(id) = fg {
+        if let Some(id) = fg.clone() {
           mgr_probe.probe_account_view(&app_probe, &id).await;
+          // Foreground watchdog: an error-boundary page that appears while
+          // the account is already shown (not only on switch-back) is
+          // recovered after a short grace period of repeated sightings.
+          if !window_hidden {
+            mgr_probe
+              .check_foreground_error_boundary(&app_probe, &id, false)
+              .await;
+            let secondary = {
+              let st = mgr_probe.inner.lock().await;
+              st.split_secondary_account_id
+                .clone()
+                .filter(|sid| fg.as_deref() != Some(sid.as_str()))
+            };
+            if let Some(sid) = secondary {
+              mgr_probe
+                .check_foreground_error_boundary(&app_probe, &sid, false)
+                .await;
+            }
+          }
         }
         for bg in bg_ids {
           mgr_probe.probe_background_bot_status(&app_probe, &bg).await;
@@ -1860,6 +2650,23 @@ impl AppManager {
         };
         if freed > 0 {
           let _ = mgr_probe.emit_snapshot(&app_probe).await;
+        }
+        // Views that returned to the foreground after a long background
+        // stay outside ensure_account_view (modal close, layout recompute)
+        // get their wake + health check here.
+        let pending_restores: Vec<String> = {
+          let mut st = mgr_probe.inner.lock().await;
+          st.pending_restore_checks.drain().collect()
+        };
+        for restore_id in pending_restores {
+          mgr_probe.spawn_restore_check(&app_probe, &restore_id, false, false);
+        }
+        let pending_error_pages: Vec<String> = {
+          let mut st = mgr_probe.inner.lock().await;
+          st.pending_error_page_checks.drain().collect()
+        };
+        for error_id in pending_error_pages {
+          mgr_probe.spawn_error_boundary_check(&app_probe, &error_id);
         }
       }
     });
@@ -1908,7 +2715,7 @@ impl AppManager {
         return self.make_snapshot_locked(&st);
       }
       st.update_state.status = "checking".into();
-      st.update_state.message = Some("正在检查 GitHub 最新版本…".into());
+      st.update_state.message = Some("Checking GitHub for the latest version…".into());
       st.update_state.current_version.clone()
     };
     self.emit_snapshot(app).await;
@@ -1919,7 +2726,7 @@ impl AppManager {
       if !silent {
         if res.has_update {
           st.notice = Some(format!(
-            "发现新版本 v{}，点击右上角「更新」即可自动安装",
+            "New version v{} found. Click "Update" in the top-right to install automatically",
             res.latest_version.as_deref().unwrap_or("")
           ));
         } else if let Some(msg) = &res.message {
@@ -2129,12 +2936,12 @@ impl AppManager {
         match app
           .notification()
           .builder()
-          .title("Muse Switcher 测试通知")
-          .body("Windows 系统桌面通知已正常工作，后台任务完成或等待授权时会在这里提醒你。")
+          .title("Muse Manager test notification")
+          .body("Windows desktop notifications are working. You will be notified here when a background task finishes or waits for approval.")
           .show()
         {
           Ok(_) => Ok(json!({ "ok": true })),
-          Err(e) => Ok(json!({ "ok": false, "error": format!("系统通知发送失败：{e}") })),
+          Err(e) => Ok(json!({ "ok": false, "error": format!("Failed to send the system notification: {e}") })),
         }
       }
 
@@ -2240,9 +3047,9 @@ impl AppManager {
           } else if let Some(em) = &email_hint {
             em.clone()
           } else if cookies.is_empty() {
-            format!("待登录账号 {count}")
+            format!("Pending sign-in account {count}")
           } else {
-            format!("Muse 账号 {count}")
+            format!("Muse account {count}")
           };
           st.store.accounts.push(MuseAccountRecord {
             id: id.clone(),
@@ -2270,7 +3077,7 @@ impl AppManager {
           st.store.last_active_account_id = Some(id.clone());
           st.notice = None;
           st.active_section = "accounts".into();
-          st.notice = Some("已创建独立隔离 Muse 账号容器".into());
+          st.notice = Some("Created an isolated Muse account container".into());
           id
         };
         let _ = self.ensure_account_view(app, &new_id, true).await;
@@ -2281,11 +3088,36 @@ impl AppManager {
       }
 
       "selectAccount" => {
-        let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
+        let id = arg0.as_str().ok_or("Missing account ID")?.to_string();
+        // Capture the outgoing account's exact chat URL before switching,
+        // in case it is evicted before the next probe (the native URL can
+        // be stale on the root). Short timeout so switching stays snappy;
+        // the probe-captured URL remains as the fallback.
+        let outgoing = {
+          let st = self.inner.lock().await;
+          st.active_account_id
+            .clone()
+            .filter(|prev| prev != &id)
+            .and_then(|prev| {
+              st.warm_pool
+                .get(&prev)
+                .map(|entry| (prev, entry.webview_label.clone()))
+            })
+        };
+        if let Some((prev_id, prev_label)) = outgoing {
+          if let Some(wv) = app.get_webview(&prev_label) {
+            if let Some(obj) = Self::eval_json_timeout(&wv, CURRENT_HREF_JS, 400).await {
+              if let Some(href) = obj.get("href").and_then(|v| v.as_str()) {
+                let mut st = self.inner.lock().await;
+                Self::remember_account_url_locked(&mut st, &prev_id, href);
+              }
+            }
+          }
+        }
         {
           let mut st = self.inner.lock().await;
           if !st.store.accounts.iter().any(|a| a.id == id) {
-            return Err("账号不存在".into());
+            return Err("Account does not exist".into());
           }
           let prev_active = st.active_account_id.clone();
           if st.split_secondary_account_id.as_deref() == Some(id.as_str()) {
@@ -2302,15 +3134,15 @@ impl AppManager {
       }
 
       "updateAccount" => {
-        let id = arg0.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?.to_string();
+        let id = arg0.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?.to_string();
         let mut needs_recreate = false;
         let mut imported_cookies: Vec<CookieSpec> = vec![];
         {
           let mut st = self.inner.lock().await;
-          let idx = st.store.accounts.iter().position(|a| a.id == id).ok_or("账号不存在")?;
+          let idx = st.store.accounts.iter().position(|a| a.id == id).ok_or("Account does not exist")?;
           if let Some(a) = arg0.get("alias").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
             let next: String = a.chars().take(48).collect();
-            if next != st.store.accounts[idx].alias && !next.starts_with("待登录账号") {
+            if next != st.store.accounts[idx].alias && !next.starts_with("Pending sign-in account") {
               st.store.accounts[idx].alias = next;
               st.store.accounts[idx].auto_alias = false;
             }
@@ -2378,13 +3210,11 @@ impl AppManager {
             imported_cookies = parsed;
           }
           if needs_recreate {
-            if let Some(rem) = st.warm_pool.remove(&id) {
-              if let Some(wv) = app.get_webview(&rem.webview_label) {
-                let _ = wv.close();
-              }
-            }
+            // Capture the current chat URL so the recreated view reopens
+            // where the user was, not at home.
+            Self::close_warm_entry_locked(app, &mut st, &id);
           }
-          st.notice = Some("已保存账号配置".into());
+          st.notice = Some("Account settings saved".into());
         }
         if needs_recreate || !imported_cookies.is_empty() {
           let is_fg = self.inner.lock().await.active_account_id.as_deref() == Some(id.as_str());
@@ -2397,7 +3227,7 @@ impl AppManager {
       }
 
       "togglePinAccount" => {
-        let id = arg0.as_str().ok_or("缺少账号 ID")?;
+        let id = arg0.as_str().ok_or("Missing account ID")?;
         {
           let mut st = self.inner.lock().await;
           if let Some(a) = st.store.accounts.iter_mut().find(|a| a.id == id) {
@@ -2408,15 +3238,15 @@ impl AppManager {
       }
 
       "deleteAccount" => {
-        let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
+        let id = arg0.as_str().ok_or("Missing account ID")?.to_string();
         if !is_safe_account_id(&id) {
-          return Err("无效的账号 ID".into());
+          return Err("Invalid account ID".into());
         }
         let prof_dir = {
           let mut st = self.inner.lock().await;
           let existed = st.store.accounts.iter().any(|a| a.id == id);
           if !existed {
-            return Err("账号不存在".into());
+            return Err("Account does not exist".into());
           }
           if let Some(rem) = st.warm_pool.remove(&id) {
             if let Some(wv) = app.get_webview(&rem.webview_label) {
@@ -2451,10 +3281,16 @@ impl AppManager {
           }
           st.account_errors.remove(&id);
           st.account_bot_states.remove(&id);
+          st.last_account_urls.remove(&id);
+          st.pending_restore_checks.remove(&id);
+          st.pending_error_page_checks.remove(&id);
+          st.restore_cooldown_until_ms.remove(&id);
+          st.error_boundary_first_seen_ms.remove(&id);
+          st.error_boundary_exhausted_until_ms.remove(&id);
           if let Some(relay) = st.proxy_relays.remove(&id) {
             relay.stop();
           }
-          st.notice = Some("已删除账号及其隔离数据目录".into());
+          st.notice = Some("Deleted the account and its isolated data directory".into());
           safe_profile_dir(&st.user_data_dir, &id)?
         };
         if prof_dir.exists() {
@@ -2490,14 +3326,14 @@ impl AppManager {
       }
 
       "clearAccountSession" => {
-        let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
+        let id = arg0.as_str().ok_or("Missing account ID")?.to_string();
         if !is_safe_account_id(&id) {
-          return Err("无效的账号 ID".into());
+          return Err("Invalid account ID".into());
         }
         let prof_dir = {
           let mut st = self.inner.lock().await;
           if !st.store.accounts.iter().any(|a| a.id == id) {
-            return Err("账号不存在".into());
+            return Err("Account does not exist".into());
           }
           if let Some(rem) = st.warm_pool.remove(&id) {
             if let Some(wv) = app.get_webview(&rem.webview_label) {
@@ -2516,7 +3352,15 @@ impl AppManager {
             a.cookie_session_only = false;
           }
           st.account_auto_approve_counts.remove(&id);
-          st.notice = Some("已清理该账号会话，请重新登录".into());
+          // Fresh sign-in starts at home, not at the previous session's chat.
+          st.last_account_urls.remove(&id);
+          st.pending_restore_checks.remove(&id);
+          st.pending_error_page_checks.remove(&id);
+          st.restore_cooldown_until_ms.remove(&id);
+          st.error_boundary_first_seen_ms.remove(&id);
+          st.error_boundary_exhausted_until_ms.remove(&id);
+          st.account_errors.remove(&id);
+          st.notice = Some("Cleared this account's session; please sign in again".into());
           safe_profile_dir(&st.user_data_dir, &id)?
         };
         if prof_dir.exists() {
@@ -2550,7 +3394,7 @@ impl AppManager {
       }
 
       "copyAccountCookies" => {
-        let id = arg0.as_str().ok_or("缺少账号 ID")?;
+        let id = arg0.as_str().ok_or("Missing account ID")?;
         let fmt = arg1.as_str().unwrap_or("netscape");
         let _ = self.ensure_account_view(app, id, false).await?;
         let specs = self.export_cookies_native(app, id).await;
@@ -2560,7 +3404,7 @@ impl AppManager {
         }
         {
           let mut st = self.inner.lock().await;
-          st.notice = Some(format!("已复制 {} 条 Cookie（{fmt}）", specs.len()));
+          st.notice = Some(format!("Copied {} cookies ({fmt})", specs.len()));
         }
         self.emit_snapshot(app).await;
         Ok(json!({ "count": specs.len(), "format": fmt }))
@@ -2605,7 +3449,7 @@ impl AppManager {
           }
           {
             let mut st = self.inner.lock().await;
-            st.notice = Some("已复制当前 Muse 页面链接".into());
+            st.notice = Some("Copied the current Muse page link".into());
           }
           self.emit_snapshot(app).await;
         }
@@ -2618,14 +3462,14 @@ impl AppManager {
           self.pick_best_quota_locked(&st, st.active_account_id.as_deref())
         };
         let Some(target) = best_id else {
-          return Err("暂无其他可用账号".into());
+          return Err("No other account is available".into());
         };
         {
           let mut st = self.inner.lock().await;
           st.active_account_id = Some(target.clone());
           st.store.last_active_account_id = Some(target.clone());
           st.active_section = "accounts".into();
-          st.notice = Some("已自动切换到额度最充裕的账号".into());
+          st.notice = Some("Switched automatically to the account with the most quota remaining".into());
         }
         let _ = self.ensure_account_view(app, &target, true).await;
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
@@ -2652,7 +3496,7 @@ impl AppManager {
             .filter_map(|m| {
               let role_raw = m.get("role").and_then(|r| r.as_str()).unwrap_or("message");
               let role = match role_raw {
-                "user" => "用户",
+                "user" => "User",
                 "assistant" => "Muse",
                 other => other,
               };
@@ -2665,22 +3509,22 @@ impl AppManager {
               if txt.is_empty() {
                 None
               } else {
-                Some(format!("【{role}】{}", txt.chars().take(900).collect::<String>()))
+                Some(format!("[{role}] {}", txt.chars().take(900).collect::<String>()))
               }
             })
             .collect();
           excerpt = recent.join("\n\n").chars().take(3600).collect();
         }
         if excerpt.trim().is_empty() {
-          return Err("当前页面未提取到对话记录，请先在对话页使用续聊".into());
+          return Err("No conversation history could be extracted from the current page. Use continue-chat from a conversation page first".into());
         }
         let best_id = {
           let st = self.inner.lock().await;
           self.pick_best_quota_locked(&st, st.active_account_id.as_deref())
         }
-        .ok_or("暂无其他可用账号可接力续聊")?;
+        .ok_or("No other account is available to hand off the conversation to")?;
         let handoff = format!(
-          "请承接以下上文继续帮我处理（这是刚从另一个 Muse 账号交接过来的对话上下文）：\n\n{excerpt}\n\n请简要确认已理解上下文，然后等待我的下一步指令。"
+          "Please pick up the conversation below and continue helping me (this context was just handed off from another Muse account):\n\n{excerpt}\n\nBriefly confirm that you understand the context, then wait for my next instruction."
         );
         if let Ok(mut cb) = arboard::Clipboard::new() {
           let _ = cb.set_text(handoff.clone());
@@ -2690,7 +3534,7 @@ impl AppManager {
           st.active_account_id = Some(best_id.clone());
           st.store.last_active_account_id = Some(best_id.clone());
           st.active_section = "accounts".into();
-          st.notice = Some("已切换至最充裕账号并填入交接上下文（同时已备份到剪贴板）".into());
+          st.notice = Some("Switched to the account with the most quota and filled in the handoff context (also backed up to the clipboard)".into());
         }
         let lbl = self.ensure_account_view(app, &best_id, true).await?;
         for _ in 0..24 {
@@ -2718,12 +3562,17 @@ impl AppManager {
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
 
+      "transferChatToAccount" => {
+        let target_id = arg0.as_str().ok_or("Missing account ID")?.to_string();
+        self.transfer_chat_to_account(app, &target_id, false).await
+      }
+
       "upsertQuickPrompt" => {
         let id = arg0.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
         let label = arg0.get("label").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let content = arg0.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if label.is_empty() || content.is_empty() {
-          return Err("标题和内容不能为空".into());
+          return Err("Title and content must not be empty".into());
         }
         {
           let mut st = self.inner.lock().await;
@@ -2739,23 +3588,23 @@ impl AppManager {
               content,
             });
           }
-          st.notice = Some("已保存常用指令".into());
+          st.notice = Some("Saved the quick prompt".into());
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
 
       "deleteQuickPrompt" => {
-        let id = arg0.as_str().ok_or("缺少指令 ID")?;
+        let id = arg0.as_str().ok_or("Missing prompt ID")?;
         {
           let mut st = self.inner.lock().await;
           st.store.quick_prompts.retain(|p| p.id != id);
-          st.notice = Some("已删除常用指令".into());
+          st.notice = Some("Deleted the quick prompt".into());
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
 
       "openMetaAccountCenter" => {
-        let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
+        let id = arg0.as_str().ok_or("Missing account ID")?.to_string();
         {
           let mut st = self.inner.lock().await;
           if let Some(a) = st.store.accounts.iter_mut().find(|a| a.id == id) {
@@ -2763,7 +3612,7 @@ impl AppManager {
           }
           st.active_account_id = Some(id.clone());
           st.active_section = "accounts".into();
-          st.notice = Some("已打开 Meta 账户中心（将自动同步真实登录邮箱）".into());
+          st.notice = Some("Opened the Meta Accounts Center (the real sign-in email will sync automatically)".into());
         }
         let lbl = self.ensure_account_view(app, &id, true).await?;
         if let Some(wv) = app.get_webview(&lbl) {
@@ -2773,7 +3622,7 @@ impl AppManager {
       }
 
       "openMuseSpaces" => {
-        let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
+        let id = arg0.as_str().ok_or("Missing account ID")?.to_string();
         {
           let mut st = self.inner.lock().await;
           st.active_account_id = Some(id.clone());
@@ -2787,13 +3636,13 @@ impl AppManager {
       }
 
       "openAccountUrl" => {
-        let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
+        let id = arg0.as_str().ok_or("Missing account ID")?.to_string();
         let raw_url = arg1.as_str().unwrap_or("").trim().to_string();
         let parsed = url::Url::parse(&raw_url)
-          .map_err(|_| "链接格式无效".to_string())?;
+          .map_err(|_| "Invalid link format".to_string())?;
         let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
         if parsed.scheme() != "https" || (host != "muse.ai" && !host.ends_with(".muse.ai")) {
-          return Err("仅支持在账号容器内打开 https://muse.ai 域名的 Shared Space 或页面链接".into());
+          return Err("Only Shared Space or page links on the https://muse.ai domain can be opened inside an account container".into());
         }
         {
           let mut st = self.inner.lock().await;
@@ -2919,9 +3768,9 @@ impl AppManager {
             };
           }
           st.notice = Some(if st.store.settings.relay.enabled {
-            "已开启手机互联（Muse Relay）".into()
+            "Phone link enabled (Muse Relay)".into()
           } else {
-            "已关闭手机互联".into()
+            "Phone link disabled".into()
           });
           st.store.settings.relay.clone()
         };
@@ -2952,7 +3801,7 @@ impl AppManager {
           st.store.settings.relay.token = generate_random_hex(16);
           st.store.settings.relay.room_id = generate_random_hex(12);
           st.store.settings.relay.e2ee_key = generate_relay_e2ee_key();
-          st.notice = Some("已重置配对密钥，旧设备需重新扫码配对".into());
+          st.notice = Some("Pairing key reset; old devices must scan the code to pair again".into());
           st.store.settings.relay.clone()
         };
         crate::relay::apply_relay_config(Arc::clone(self), app.clone(), cfg);
@@ -2961,7 +3810,7 @@ impl AppManager {
 
       "saveRelayVaultConfig" => {
         let mut cfg: RelayVaultConfig =
-          serde_json::from_value(arg0.clone()).map_err(|e| format!("共享接力库配置无效：{e}"))?;
+          serde_json::from_value(arg0.clone()).map_err(|e| format!("Invalid shared handoff vault configuration: {e}"))?;
         cfg.normalize();
         {
           let mut st = self.inner.lock().await;
@@ -2992,9 +3841,9 @@ impl AppManager {
           let enabled = cfg.enabled;
           st.store.settings.relay_vault = cfg;
           st.notice = Some(if enabled {
-            "已保存共享记忆库与自动接力配置".into()
+            "Saved the shared memory vault and automatic handoff settings".into()
           } else {
-            "已保存共享记忆库配置（当前未启用自动任务）".into()
+            "Saved the shared memory vault settings (automatic tasks are not enabled)".into()
           });
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
@@ -3003,12 +3852,12 @@ impl AppManager {
       "pickRelayVaultFolder" => {
         let picked = tokio::task::spawn_blocking(|| {
           rfd::FileDialog::new()
-            .set_title("选择共享记忆库同步目录")
+            .set_title("Select the shared memory vault sync directory")
             .pick_folder()
             .map(|p| p.to_string_lossy().to_string())
         })
         .await
-        .map_err(|e| format!("打开文件夹选择器失败：{e}"))?;
+        .map_err(|e| format!("Failed to open the folder picker: {e}"))?;
         if let Some(ref dir) = picked {
           let _ = relay_vault::resolve_safe_local_vault_root(dir, false)?;
         }
@@ -3020,7 +3869,7 @@ impl AppManager {
           .relay_vault_sem
           .clone()
           .try_acquire_owned()
-          .map_err(|_| "共享接力库正忙，请稍后再试".to_string())?;
+          .map_err(|_| "The shared handoff vault is busy; please retry later".to_string())?;
         let only_id = arg0.as_str().map(str::trim).filter(|s| !s.is_empty());
         let (count, target_label, msg) = self.run_relay_vault_backup(app, only_id).await?;
         let snap = self.persist_and_emit(app).await;
@@ -3045,21 +3894,21 @@ impl AppManager {
             .iter()
             .find(|r| r.id == rule_id)
             .cloned()
-            .ok_or_else(|| "未找到对应的账号互读规则".to_string())?;
+            .ok_or_else(|| "No matching account cross-read rule found".to_string())?;
           let reader = st
             .store
             .accounts
             .iter()
             .find(|a| a.id == rule.reader_account_id)
             .cloned()
-            .ok_or_else(|| "互读规则中的接收账号已不存在".to_string())?;
+            .ok_or_else(|| "The receiving account in the cross-read rule no longer exists".to_string())?;
           let source = st
             .store
             .accounts
             .iter()
             .find(|a| a.id == rule.source_account_id)
             .cloned()
-            .ok_or_else(|| "互读规则中的来源账号已不存在".to_string())?;
+            .ok_or_else(|| "The source account in the cross-read rule no longer exists".to_string())?;
           (
             st.store.settings.relay_vault.clone(),
             st.store.settings.webdav.clone(),
@@ -3073,7 +3922,7 @@ impl AppManager {
           relay_vault::read_account_documents(&slug, &cfg, &webdav).await?;
         if soul.is_none() && skills.is_none() && agents.is_none() && tasks.is_none() {
           return Err(format!(
-            "共享库中尚未找到「{}」的备份档案，请先执行一次立即备份",
+            "No backup profile for "{}" was found in the shared vault yet. Run an immediate backup first",
             source.alias
           ));
         }
@@ -3098,13 +3947,13 @@ impl AppManager {
           .await;
         let msg = if ok {
           format!(
-            "已将「{}」共享记忆注入「{}」{}",
+            "Injected the shared memory of "{}" into "{}"{}",
             source.alias,
             reader.alias,
-            if auto_sub { "并自动发送" } else { "输入框" }
+            if auto_sub { " and sent it automatically" } else { " (in the composer)" }
           )
         } else {
-          format!("已切换到「{}」，但等待页面就绪超时，请确认已登录后重试", reader.alias)
+          format!("Switched to "{}", but timed out waiting for the page to be ready. Make sure you are signed in, then retry", reader.alias)
         };
         {
           let mut st = self.inner.lock().await;
@@ -3124,14 +3973,14 @@ impl AppManager {
           .relay_vault_sem
           .clone()
           .try_acquire_owned()
-          .map_err(|_| "共享接力库正忙，请稍后再试".to_string())?;
+          .map_err(|_| "The shared handoff vault is busy; please retry later".to_string())?;
         let source_id = arg0.as_str().unwrap_or("").trim().to_string();
         let explicit_target = arg1.as_str().map(str::trim).filter(|s| !s.is_empty());
         let reason = arg2
           .as_str()
           .map(str::trim)
           .filter(|s| !s.is_empty())
-          .unwrap_or("手动触发任务接力");
+          .unwrap_or("Manually triggered task handoff");
         let (dispatched, target_alias, file_name, msg) = self
           .run_emergency_handoff(app, &source_id, explicit_target, reason)
           .await?;
@@ -3150,7 +3999,7 @@ impl AppManager {
           .relay_vault_sem
           .clone()
           .try_acquire_owned()
-          .map_err(|_| "共享接力库正忙，请稍后再试".to_string())?;
+          .map_err(|_| "The shared handoff vault is busy; please retry later".to_string())?;
         let auto_dispatch = arg0.as_bool().unwrap_or(true);
         let (pending_count, dispatched_count, msg) = self.run_emergency_scan(app, auto_dispatch).await?;
         let status = self.inner.lock().await.relay_vault_status.clone();
@@ -3169,12 +4018,12 @@ impl AppManager {
         let auto_sub = arg1.as_bool().unwrap_or(false);
         let pinned_aid = { self.inner.lock().await.active_account_id.clone() };
         let Some(wv) = self.active_muse_webview(app).await else {
-          return Ok(json!({ "ok": false, "error": "当前未选中 Muse 账号" }));
+          return Ok(json!({ "ok": false, "error": "No Muse account is currently selected" }));
         };
         let js = muse_scripts::build_inject_composer_js(text, false);
         let mut res = Self::eval_json(&wv, &js)
           .await
-          .unwrap_or_else(|| json!({ "ok": false, "error": "注入失败" }));
+          .unwrap_or_else(|| json!({ "ok": false, "error": "Injection failed" }));
         let mut ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         if ok && auto_sub {
           let injected_url = res
@@ -3188,7 +4037,7 @@ impl AppManager {
           let sub_js = muse_scripts::build_submit_composer_js(&injected_url);
           res = Self::eval_json(&wv, &sub_js)
             .await
-            .unwrap_or_else(|| json!({ "ok": false, "error": "提交失败" }));
+            .unwrap_or_else(|| json!({ "ok": false, "error": "Submission failed" }));
           ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         }
         if ok && auto_sub && !text.trim().is_empty() {
@@ -3213,7 +4062,7 @@ impl AppManager {
           .trim()
           .to_string();
         if target_id.is_empty() {
-          return Ok(json!({ "ok": false, "error": "缺少目标账号 ID" }));
+          return Ok(json!({ "ok": false, "error": "Missing target account ID" }));
         }
         let is_fg = {
           let st = self.inner.lock().await;
@@ -3226,13 +4075,13 @@ impl AppManager {
           st.warm_pool.get(&target_id).map(|e| e.webview_label.clone())
         };
         let Some(label) = label_opt else {
-          return Ok(json!({ "ok": false, "error": "账号容器未就绪" }));
+          return Ok(json!({ "ok": false, "error": "Account container is not ready" }));
         };
         if let Some(wv) = app.get_webview(&label) {
           let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
         }
         let Some(wv) = app.get_webview(&label) else {
-          return Ok(json!({ "ok": false, "error": "账号视图不可用" }));
+          return Ok(json!({ "ok": false, "error": "Account view is unavailable" }));
         };
         let current_url = wv
           .url()
@@ -3273,14 +4122,14 @@ impl AppManager {
         let js = muse_scripts::build_inject_composer_js_with_url(text, false, &expected_url);
         let mut res = Self::eval_json(&wv, &js)
           .await
-          .unwrap_or_else(|| json!({ "ok": false, "error": "注入失败" }));
+          .unwrap_or_else(|| json!({ "ok": false, "error": "Injection failed" }));
         let mut inject_ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         if inject_ok && auto_sub {
           tokio::time::sleep(std::time::Duration::from_millis(120)).await;
           let sub_js = muse_scripts::build_submit_composer_js(&expected_url);
           res = Self::eval_json(&wv, &sub_js)
             .await
-            .unwrap_or_else(|| json!({ "ok": false, "error": "提交失败" }));
+            .unwrap_or_else(|| json!({ "ok": false, "error": "Submission failed" }));
           inject_ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
           if inject_ok {
             let is_generic = |raw: &str| -> bool {
@@ -3331,7 +4180,7 @@ impl AppManager {
       "readActiveMuseLatestReply" => {
         let active_id = { self.inner.lock().await.active_account_id.clone() };
         let Some(wv) = self.active_muse_webview(app).await else {
-          return Ok(json!({ "ok": false, "text": "", "error": "当前未选中 Muse 账号" }));
+          return Ok(json!({ "ok": false, "text": "", "error": "No Muse account is currently selected" }));
         };
         let val = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
           .await
@@ -3355,17 +4204,17 @@ impl AppManager {
         let match_prompt = arg1.as_str().unwrap_or("").trim().to_string();
         let req_turn_idx = arg2.as_i64().unwrap_or(-1);
         if target_id.is_empty() {
-          return Ok(json!({ "ok": false, "error": "缺少目标账号 ID" }));
+          return Ok(json!({ "ok": false, "error": "Missing target account ID" }));
         }
         let label_opt = {
           let st = self.inner.lock().await;
           st.warm_pool.get(&target_id).map(|e| e.webview_label.clone())
         };
         let Some(label) = label_opt else {
-          return Ok(json!({ "ok": false, "error": "账号容器尚未启动" }));
+          return Ok(json!({ "ok": false, "error": "Account container has not started yet" }));
         };
         let Some(wv) = app.get_webview(&label) else {
-          return Ok(json!({ "ok": false, "error": "账号视图不可用" }));
+          return Ok(json!({ "ok": false, "error": "Account view is unavailable" }));
         };
         let val = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
           .await
@@ -3509,21 +4358,21 @@ impl AppManager {
         let suggested_name = arg2.as_str().unwrap_or("muse-output").trim();
         let safe_name = if suggested_name.is_empty() { "muse-output" } else { suggested_name };
         if target_id.is_empty() {
-          return Ok(json!({ "ok": false, "error": "缺少目标账号 ID" }));
+          return Ok(json!({ "ok": false, "error": "Missing target account ID" }));
         }
         let lower = media_url.to_ascii_lowercase();
         if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("data:image/")) {
-          return Ok(json!({ "ok": false, "error": "不支持的媒体链接协议" }));
+          return Ok(json!({ "ok": false, "error": "Unsupported media link protocol" }));
         }
         let label_opt = {
           let st = self.inner.lock().await;
           st.warm_pool.get(&target_id).map(|e| e.webview_label.clone())
         };
         let Some(label) = label_opt else {
-          return Ok(json!({ "ok": false, "error": "账号容器尚未启动" }));
+          return Ok(json!({ "ok": false, "error": "Account container has not started yet" }));
         };
         let Some(wv) = app.get_webview(&label) else {
-          return Ok(json!({ "ok": false, "error": "账号视图不可用" }));
+          return Ok(json!({ "ok": false, "error": "Account view is unavailable" }));
         };
         let url_json = serde_json::to_string(&media_url).unwrap_or_else(|_| "\"\"".into());
         let name_json = serde_json::to_string(safe_name).unwrap_or_else(|_| "\"muse-output\"".into());
@@ -3549,7 +4398,7 @@ impl AppManager {
         );
         let res = Self::eval_json(&wv, &js)
           .await
-          .unwrap_or_else(|| json!({ "ok": false, "error": "触发下载失败" }));
+          .unwrap_or_else(|| json!({ "ok": false, "error": "Failed to trigger the download" }));
         Ok(res)
       }
 
@@ -3616,7 +4465,7 @@ impl AppManager {
       "pickLocalBridgeDir" => {
         let picked = tokio::task::spawn_blocking(|| {
           rfd::FileDialog::new()
-            .set_title("选择允许 Muse 本机电脑桥接访问的白名单目录")
+            .set_title("Select an allowlist directory that the Muse Local Computer Bridge may access")
             .pick_folder()
             .map(|p| p.to_string_lossy().to_string())
         })
@@ -3634,7 +4483,7 @@ impl AppManager {
 
       "exportActiveConversation" => {
         let Some(wv) = self.active_muse_webview(app).await else {
-          return Err("请先打开一个 Muse 账号会话".into());
+          return Err("Open a Muse account session first".into());
         };
         let mut val = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
           .await
@@ -3661,19 +4510,19 @@ impl AppManager {
           })
           .collect();
         if clean_msgs.is_empty() {
-          return Err("当前页面未检测到可导出的对话消息".into());
+          return Err("No exportable conversation messages were detected on the current page".into());
         }
         let title = val
           .get("title")
           .and_then(|v| v.as_str())
           .filter(|s| !s.trim().is_empty())
-          .unwrap_or("Muse 对话导出");
+          .unwrap_or("Muse conversation export");
         let url = val
           .get("url")
           .and_then(|v| v.as_str())
           .filter(|s| !s.trim().is_empty())
           .unwrap_or("https://muse.ai/");
-        let mut md = format!("# {title}\n\n- 页面：{url}\n\n---\n\n");
+        let mut md = format!("# {title}\n\n- Page: {url}\n\n---\n\n");
         for (role, txt) in &clean_msgs {
           md.push_str(&format!("### {role}\n\n{txt}\n\n"));
         }
@@ -3682,10 +4531,10 @@ impl AppManager {
           .add_filter("Markdown", &["md"])
           .save_file()
         {
-          fs::write(&save_path, md).map_err(|e| format!("保存失败：{e}"))?;
+          fs::write(&save_path, md).map_err(|e| format!("Save failed: {e}"))?;
           {
             let mut st = self.inner.lock().await;
-            st.notice = Some(format!("已导出 {} 条对话", clean_msgs.len()));
+            st.notice = Some(format!("Exported {} messages", clean_msgs.len()));
           }
           self.emit_snapshot(app).await;
           return Ok(json!({ "savedPath": save_path.to_string_lossy(), "messageCount": clean_msgs.len() }));
@@ -3709,7 +4558,7 @@ impl AppManager {
         let name = arg0.as_str().unwrap_or("").trim().to_string();
         let members: Vec<MemberKey> = serde_json::from_value(arg1).unwrap_or_default();
         if name.is_empty() || members.is_empty() {
-          return Err("群聊名称和成员不能为空".into());
+          return Err("Group chat name and members must not be empty".into());
         }
         {
           let mut st = self.inner.lock().await;
@@ -3738,12 +4587,12 @@ impl AppManager {
       }
 
       "updateGroupChat" => {
-        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
+        let gid = arg0.as_str().ok_or("Missing group chat ID")?;
         let name = arg1.as_str().unwrap_or("").trim().to_string();
         let members: Vec<MemberKey> = serde_json::from_value(arg2).unwrap_or_default();
         {
           let mut st = self.inner.lock().await;
-          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("Group chat does not exist")?;
           if !name.is_empty() { g.name = name; }
           if !members.is_empty() { g.members = members; }
         }
@@ -3751,7 +4600,7 @@ impl AppManager {
       }
 
       "deleteGroupChat" => {
-        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
+        let gid = arg0.as_str().ok_or("Missing group chat ID")?;
         let stop_targets = {
           let mut st = self.inner.lock().await;
           let targets = Self::cancel_group_tasks_locked(&mut st, gid);
@@ -3772,13 +4621,13 @@ impl AppManager {
       }
 
       "updateGroupKnowledge" => {
-        let gid = arg0.get("groupId").and_then(|v| v.as_str()).ok_or("缺少 groupId")?;
+        let gid = arg0.get("groupId").and_then(|v| v.as_str()).ok_or("Missing groupId")?;
         let ctx = arg0.get("sharedContext").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let skills: Vec<GroupSharedSkill> = serde_json::from_value(arg0.get("sharedSkills").cloned().unwrap_or(json!([]))).unwrap_or_default();
         let roles: Vec<GroupMemberRole> = serde_json::from_value(arg0.get("memberRoles").cloned().unwrap_or(json!([]))).unwrap_or_default();
         {
           let mut st = self.inner.lock().await;
-          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("Group chat does not exist")?;
           g.shared_context = ctx;
           g.shared_skills = skills;
           g.member_roles = roles;
@@ -3787,7 +4636,7 @@ impl AppManager {
       }
 
       "appendGroupSharedContext" => {
-        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
+        let gid = arg0.as_str().ok_or("Missing group chat ID")?;
         let snippet = arg1.as_str().unwrap_or("").trim();
         if !snippet.is_empty() {
           let mut st = self.inner.lock().await;
@@ -3802,22 +4651,22 @@ impl AppManager {
       }
 
       "pinLatestRoundConclusion" => {
-        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
+        let gid = arg0.as_str().ok_or("Missing group chat ID")?;
         {
           let mut st = self.inner.lock().await;
-          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
-          let summary = summarize_latest_round(g).ok_or("当前没有可沉淀的完整回复")?;
+          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("Group chat does not exist")?;
+          let summary = summarize_latest_round(g).ok_or("There is no complete reply to distill right now")?;
           if !g.shared_context.trim().is_empty() {
             g.shared_context.push_str("\n\n");
           }
           g.shared_context.push_str(&summary);
-          st.notice = Some("已将本轮结论沉淀至群聊共享上下文".into());
+          st.notice = Some("Distilled this round's conclusions into the group chat shared context".into());
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
 
       "updateGroupWorkflow" => {
-        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
+        let gid = arg0.as_str().ok_or("Missing group chat ID")?;
         let raw_mode = arg1.as_str().unwrap_or("parallel");
         let mode = match raw_mode {
           "parallel" | "review" | "a2a_relay" | "commander" => raw_mode.to_string(),
@@ -3826,7 +4675,7 @@ impl AppManager {
         let hops = arg2.as_i64().unwrap_or(2).clamp(1, 5) as i32;
         {
           let mut st = self.inner.lock().await;
-          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("Group chat does not exist")?;
           g.workflow_mode = mode;
           g.max_relay_hops = hops;
         }
@@ -3834,12 +4683,12 @@ impl AppManager {
       }
 
       "startGroupNewTopic" => {
-        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
+        let gid = arg0.as_str().ok_or("Missing group chat ID")?;
         let keep_ctx = arg1.as_bool().unwrap_or(true);
         let stop_targets = {
           let mut st = self.inner.lock().await;
           let targets = Self::cancel_group_tasks_locked(&mut st, gid);
-          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("Group chat does not exist")?;
           let cleared_ids: Vec<String> = g.messages.iter().map(|m| m.id.clone()).collect();
           g.messages.clear();
           g.thread_bindings.clear();
@@ -3857,7 +4706,7 @@ impl AppManager {
       }
 
       "sendGroupMessage" => {
-        let gid = arg0.get("groupId").and_then(|v| v.as_str()).ok_or("缺少 groupId")?.to_string();
+        let gid = arg0.get("groupId").and_then(|v| v.as_str()).ok_or("Missing groupId")?.to_string();
         let content = arg0.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let targets: Option<Vec<MemberKey>> = arg0.get("targetMembers").and_then(|v| serde_json::from_value(v.clone()).ok());
         let auto_ch: Option<Vec<String>> = arg0.get("autoChannels").and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -3891,43 +4740,84 @@ impl AppManager {
       }
 
       "stopGroupGeneration" => {
-        let gid = arg0.as_str().ok_or("缺少 groupId")?.to_string();
+        let gid = arg0.as_str().ok_or("Missing groupId")?.to_string();
         let snap = self.stop_group_generation(app, &gid).await;
         Ok(serde_json::to_value(snap).unwrap())
       }
 
       "saveGroupShareImage" => {
-        let data_url = arg0.as_str().ok_or("缺少图片数据")?;
+        let data_url = arg0.as_str().ok_or("Missing image data")?;
         let suggested = arg1.as_str().unwrap_or("muse-group-share.png");
         self.save_group_share_image(app, data_url, suggested).await
       }
 
       "saveGroupMarkdown" => {
-        let md_content = arg0.as_str().ok_or("缺少 Markdown 内容")?;
+        let md_content = arg0.as_str().ok_or("Missing Markdown content")?;
         let suggested = arg1.as_str().unwrap_or("muse-group-chat.md");
         self.save_group_markdown(app, md_content, suggested).await
       }
 
       "retryGroupMessage" => {
-        let gid = arg0.as_str().ok_or("缺少 groupId")?.to_string();
-        let mid = arg1.as_str().ok_or("缺少 messageId")?.to_string();
+        let gid = arg0.as_str().ok_or("Missing groupId")?.to_string();
+        let mid = arg1.as_str().ok_or("Missing messageId")?.to_string();
         let snap = self.retry_group_message(app, gid, mid).await?;
         Ok(serde_json::to_value(snap).unwrap())
       }
 
       "skipGroupMessage" => {
-        let gid = arg0.as_str().ok_or("缺少 groupId")?.to_string();
-        let mid = arg1.as_str().ok_or("缺少 messageId")?.to_string();
+        let gid = arg0.as_str().ok_or("Missing groupId")?.to_string();
+        let mid = arg1.as_str().ok_or("Missing messageId")?.to_string();
         let snap = self.skip_group_message(app, gid, mid).await?;
         Ok(serde_json::to_value(snap).unwrap())
       }
 
       "rerouteGroupMessage" => {
-        let gid = arg0.as_str().ok_or("缺少 groupId")?.to_string();
-        let mid = arg1.as_str().ok_or("缺少 messageId")?.to_string();
-        let target_acc_id = arg2.as_str().ok_or("缺少 targetAccountId")?.to_string();
+        let gid = arg0.as_str().ok_or("Missing groupId")?.to_string();
+        let mid = arg1.as_str().ok_or("Missing messageId")?.to_string();
+        let target_acc_id = arg2.as_str().ok_or("Missing targetAccountId")?.to_string();
         let snap = self.reroute_group_message(app, gid, mid, target_acc_id).await?;
         Ok(serde_json::to_value(snap).unwrap())
+      }
+
+      // ---- Muse Network ----
+      "saveNetworkProject" => {
+        let project: NetworkProject = serde_json::from_value(arg0.clone())
+          .map_err(|e| format!("Invalid project payload: {e}"))?;
+        self.save_network_project(app, project).await?;
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+      }
+
+      "deleteNetworkProject" => {
+        let pid = arg0.as_str().ok_or("Missing projectId")?.to_string();
+        self.delete_network_project(app, &pid).await?;
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+      }
+
+      "runNetworkProject" => {
+        let pid = arg0.as_str().ok_or("Missing projectId")?.to_string();
+        self.start_network_run(app, &pid).await?;
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+      }
+
+      "planNetworkProject" => {
+        let pid = arg0.as_str().ok_or("Missing projectId")?.to_string();
+        self.start_network_plan(app, &pid).await?;
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+      }
+
+      "controlNetworkProject" => {
+        let pid = arg0.as_str().ok_or("Missing projectId")?.to_string();
+        let action = arg1.as_str().ok_or("Missing action")?.to_string();
+        let task_id = arg2.as_str().unwrap_or("").to_string();
+        let account_id = args
+          .get(3)
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .to_string();
+        self
+          .control_network_project(app, &pid, &action, &task_id, &account_id)
+          .await?;
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
       }
 
       // ---- External Agents ----
@@ -3935,7 +4825,7 @@ impl AppManager {
         let id = arg0.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
         let kind = arg0.get("kind").and_then(|v| v.as_str()).unwrap_or("openai_api").to_string();
         let name = arg0.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        if name.is_empty() { return Err("名称不能为空".into()); }
+        if name.is_empty() { return Err("Name must not be empty".into()); }
         let rec = ExternalAgentRecord {
           id: id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
           kind,
@@ -3960,7 +4850,7 @@ impl AppManager {
       }
 
       "deleteExternalAgent" => {
-        let id = arg0.as_str().ok_or("缺少外部成员 ID")?;
+        let id = arg0.as_str().ok_or("Missing external member ID")?;
         {
           let mut st = self.inner.lock().await;
           st.store.external_agents.retain(|e| e.id != id);
@@ -3993,10 +4883,10 @@ impl AppManager {
           arg0.get("baseUrl").and_then(|v| v.as_str()).unwrap_or(""),
         );
         if name.is_empty() {
-          return Err("供应商名称不能为空".into());
+          return Err("Provider name must not be empty".into());
         }
         if base_url.is_empty() {
-          return Err("Base URL 不能为空".into());
+          return Err("Base URL must not be empty".into());
         }
         let id = arg0
           .get("id")
@@ -4084,13 +4974,13 @@ impl AppManager {
       }
 
       "deleteMuseCodeProvider" => {
-        let id = arg0.as_str().ok_or("缺少供应商 ID")?;
+        let id = arg0.as_str().ok_or("Missing provider ID")?;
         {
           let mut st = self.inner.lock().await;
           let before = st.store.muse_code_providers.len();
           st.store.muse_code_providers.retain(|p| p.id != id);
           if st.store.muse_code_providers.len() == before {
-            return Err("供应商不存在".into());
+            return Err("Provider does not exist".into());
           }
           if st.store.active_muse_code_provider_id.as_deref() == Some(id) {
             st.store.active_muse_code_provider_id = Some("official".to_string());
@@ -4109,7 +4999,7 @@ impl AppManager {
             muse_code::apply_provider(None, None)?;
             st.store.active_muse_code_provider_id = Some("official".to_string());
             self.muse_code_proxy.set_active_provider(None);
-            st.notice = Some("已切回 Muse Code 官方默认模式".to_string());
+            st.notice = Some("Switched back to the official Muse Code default mode".to_string());
             false
           } else {
             let rec = st
@@ -4118,15 +5008,15 @@ impl AppManager {
               .iter()
               .find(|p| p.id == id)
               .cloned()
-              .ok_or("供应商不存在")?;
+              .ok_or("Provider does not exist")?;
             self.muse_code_proxy.set_active_provider(Some(rec.clone()));
             if st.store.muse_code_proxy_enabled {
               let p_url = self.muse_code_proxy.status().base_url;
               muse_code::apply_provider(Some(&rec), Some(&p_url))?;
-              st.notice = Some(format!("Muse Code 已通过本机回环热切到 {}（Key 不落盘 + 精确用量统计）", rec.name));
+              st.notice = Some(format!("Muse Code hot-switched via local loopback to {} (key not stored on disk + precise usage tracking)", rec.name));
             } else {
               muse_code::apply_provider(Some(&rec), None)?;
-              st.notice = Some(format!("Muse Code 已直连切换到 {}", rec.name));
+              st.notice = Some(format!("Muse Code switched directly to {}", rec.name));
             }
             st.store.active_muse_code_provider_id = Some(rec.id.clone());
             st.store.muse_code_proxy_enabled
@@ -4164,9 +5054,9 @@ impl AppManager {
             }
           }
           st.notice = Some(if enabled_now {
-            format!("已开启 Muse Code 本机回环转发（127.0.0.1:{}）", port_now)
+            format!("Enabled Muse Code local loopback forwarding (127.0.0.1:{})", port_now)
           } else {
-            "已关闭本机回环转发，切回直连配置模式".to_string()
+            "Disabled local loopback forwarding; switched back to direct configuration mode".to_string()
           });
         }
         self.configure_muse_code_proxy(app).await;
@@ -4179,9 +5069,9 @@ impl AppManager {
         {
           let mut st = self.inner.lock().await;
           st.notice = Some(match scope {
-            "muse" => "已清空 Muse 账号统计".to_string(),
-            "byok" => "已清空站外 BYOK 统计".to_string(),
-            _ => "已清空全部用量统计".to_string(),
+            "muse" => "Cleared Muse account statistics".to_string(),
+            "byok" => "Cleared external BYOK statistics".to_string(),
+            _ => "Cleared all usage statistics".to_string(),
           });
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
@@ -4235,7 +5125,7 @@ impl AppManager {
         {
           let mut st = self.inner.lock().await;
           st.store.active_muse_code_provider_id = None;
-          st.notice = Some("已从自动备份恢复 Muse Code 原始 settings.json".to_string());
+          st.notice = Some("Restored the original Muse Code settings.json from the automatic backup".to_string());
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
@@ -4249,7 +5139,7 @@ impl AppManager {
       "upsertSkill" => {
         let id = arg0.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
         let name = arg0.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        if name.is_empty() { return Err("Skill 名称不能为空".into()); }
+        if name.is_empty() { return Err("Skill name must not be empty".into()); }
         let raw_slug = arg0.get("slug").and_then(|v| v.as_str()).unwrap_or("").trim();
         let slug = if raw_slug.is_empty() { slugify_skill_name(&name) } else { slugify_skill_name(raw_slug) };
         let rec = SkillRecord {
@@ -4257,7 +5147,7 @@ impl AppManager {
           name,
           slug,
           description: arg0.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-          category: arg0.get("category").and_then(|v| v.as_str()).unwrap_or("自定义").to_string(),
+          category: arg0.get("category").and_then(|v| v.as_str()).unwrap_or("Custom").to_string(),
           content: arg0.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string(),
           enabled: arg0.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
           scope: arg0.get("scope").and_then(|v| v.as_str()).unwrap_or("global").to_string(),
@@ -4278,7 +5168,7 @@ impl AppManager {
       }
 
       "toggleSkill" => {
-        let id = arg0.as_str().ok_or("缺少 Skill ID")?;
+        let id = arg0.as_str().ok_or("Missing Skill ID")?;
         let en = arg1.as_bool().unwrap_or(true);
         {
           let mut st = self.inner.lock().await;
@@ -4291,7 +5181,7 @@ impl AppManager {
       }
 
       "deleteSkill" => {
-        let id = arg0.as_str().ok_or("缺少 Skill ID")?;
+        let id = arg0.as_str().ok_or("Missing Skill ID")?;
         {
           let mut st = self.inner.lock().await;
           st.store.skills.retain(|s| s.id != id);
@@ -4319,7 +5209,7 @@ impl AppManager {
               imported += 1;
             }
           }
-          st.notice = Some(format!("已导入 {imported} 个 SKILL.md"));
+          st.notice = Some(format!("Imported {imported} SKILL.md files"));
         }
         self.sync_plugins_to_all(app).await;
         let snap = self.persist_and_emit(app).await;
@@ -4348,7 +5238,7 @@ impl AppManager {
             }
           }
           st.store.settings.skills_watch_dir = dir.to_string_lossy().to_string();
-          st.notice = Some(format!("已从目录扫描导入 {count} 个 Skill"));
+          st.notice = Some(format!("Scanned the directory and imported {count} Skills"));
         }
         self.sync_plugins_to_all(app).await;
         let snap = self.persist_and_emit(app).await;
@@ -4356,7 +5246,7 @@ impl AppManager {
       }
 
       "exportSkillMarkdown" => {
-        let id = arg0.as_str().ok_or("缺少 Skill ID")?;
+        let id = arg0.as_str().ok_or("Missing Skill ID")?;
         let sk = self
           .inner
           .lock()
@@ -4366,7 +5256,7 @@ impl AppManager {
           .iter()
           .find(|s| s.id == id)
           .cloned()
-          .ok_or("技能不存在")?;
+          .ok_or("Skill does not exist")?;
         if let Some(path) = rfd::FileDialog::new()
           .set_file_name(&format!("{}-SKILL.md", sk.slug))
           .save_file()
@@ -4378,12 +5268,12 @@ impl AppManager {
       }
 
       "attachSkillToGroup" => {
-        let sid = arg0.as_str().ok_or("缺少 skillId")?;
-        let gid = arg1.as_str().ok_or("缺少 groupId")?;
+        let sid = arg0.as_str().ok_or("Missing skillId")?;
+        let gid = arg1.as_str().ok_or("Missing groupId")?;
         {
           let mut st = self.inner.lock().await;
-          let sk = st.store.skills.iter().find(|s| s.id == sid).cloned().ok_or("技能不存在")?;
-          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          let sk = st.store.skills.iter().find(|s| s.id == sid).cloned().ok_or("Skill does not exist")?;
+          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("Group chat does not exist")?;
           if let Some(existing) = g.shared_skills.iter_mut().find(|x| x.name == sk.name) {
             existing.content = sk.content;
             existing.enabled = true;
@@ -4397,17 +5287,24 @@ impl AppManager {
               global_skill_id: Some(sk.id),
             });
           }
-          st.notice = Some(format!("已将「{}」挂载到群聊", sk.name));
+          st.notice = Some(format!("Attached "{}" to the group chat", sk.name));
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
 
+      // Attach selected library skills to the active chat: arg0 is an
+      // array of skill id strings. Returns
+      // { ok, method: "file" | "content", skillNames: [...] }.
+      // Importing new skill files stays with "importSkillMarkdownFiles"
+      // above, which persists them in the app-level store.skills library.
+      "attachSkillsToActiveChat" => self.attach_skills_to_active_chat(app, &arg0).await,
+
       "togglePlugin" => {
-        let pid = arg0.as_str().ok_or("缺少 pluginId")?;
+        let pid = arg0.as_str().ok_or("Missing pluginId")?;
         let en = arg1.as_bool().unwrap_or(true);
         {
           let mut st = self.inner.lock().await;
-          let pl = st.store.plugins.iter_mut().find(|p| p.id == pid).ok_or("插件不存在")?;
+          let pl = st.store.plugins.iter_mut().find(|p| p.id == pid).ok_or("Plugin does not exist")?;
           pl.enabled = en;
           if pid == "builtin-auto-approve" {
             st.store.settings.auto_approve = en;
@@ -4423,10 +5320,10 @@ impl AppManager {
       }
 
       "updatePluginConfig" => {
-        let pid = arg0.as_str().ok_or("缺少 pluginId")?;
+        let pid = arg0.as_str().ok_or("Missing pluginId")?;
         {
           let mut st = self.inner.lock().await;
-          let pl = st.store.plugins.iter_mut().find(|p| p.id == pid).ok_or("插件不存在")?;
+          let pl = st.store.plugins.iter_mut().find(|p| p.id == pid).ok_or("Plugin does not exist")?;
           if let Some(obj) = arg1.as_object() {
             for (k, v) in obj {
               pl.config.insert(k.clone(), v.clone());
@@ -4476,7 +5373,7 @@ impl AppManager {
               );
             }
           }
-          st.notice = Some(format!("已安装插件「{}」", pl.name));
+          st.notice = Some(format!("Installed plugin "{}"", pl.name));
         }
         self.sync_plugins_to_all(app).await;
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
@@ -4494,8 +5391,8 @@ impl AppManager {
       }
 
       "exportPluginJson" => {
-        let pid = arg0.as_str().ok_or("缺少 pluginId")?;
-        let pl = self.inner.lock().await.store.plugins.iter().find(|p| p.id == pid).cloned().ok_or("插件不存在")?;
+        let pid = arg0.as_str().ok_or("Missing pluginId")?;
+        let pl = self.inner.lock().await.store.plugins.iter().find(|p| p.id == pid).cloned().ok_or("Plugin does not exist")?;
         if let Some(path) = rfd::FileDialog::new().set_file_name(&format!("{}.muse-plugin.json", pl.id)).save_file() {
           fs::write(&path, serde_json::to_string_pretty(&pl).unwrap()).map_err(|e| e.to_string())?;
           return Ok(json!({ "savedPath": path.to_string_lossy() }));
@@ -4504,12 +5401,12 @@ impl AppManager {
       }
 
       "deletePlugin" => {
-        let pid = arg0.as_str().ok_or("缺少 pluginId")?;
+        let pid = arg0.as_str().ok_or("Missing pluginId")?;
         {
           let mut st = self.inner.lock().await;
-          let idx = st.store.plugins.iter().position(|p| p.id == pid).ok_or("插件不存在")?;
+          let idx = st.store.plugins.iter().position(|p| p.id == pid).ok_or("Plugin does not exist")?;
           if st.store.plugins[idx].builtin {
-            return Err("内置插件不支持删除".into());
+            return Err("Built-in plugins cannot be deleted".into());
           }
           st.store.plugins.remove(idx);
           st.store.skills.retain(|s| s.plugin_id.as_deref() != Some(pid));
@@ -4519,18 +5416,18 @@ impl AppManager {
       }
 
       "runPluginWebhook" => {
-        let pid = arg0.as_str().ok_or("缺少 pluginId")?;
-        let wid = arg1.as_str().ok_or("缺少 webhookId")?;
+        let pid = arg0.as_str().ok_or("Missing pluginId")?;
+        let wid = arg1.as_str().ok_or("Missing webhookId")?;
         let input = arg2.as_str().unwrap_or("");
         let (action, acc_name) = {
           let st = self.inner.lock().await;
-          let pl = st.store.plugins.iter().find(|p| p.id == pid && p.enabled).ok_or("插件未启用")?;
+          let pl = st.store.plugins.iter().find(|p| p.id == pid && p.enabled).ok_or("Plugin is not enabled")?;
           let act = pl
             .webhooks
             .as_ref()
             .and_then(|w| w.iter().find(|x| x.id == wid))
             .cloned()
-            .ok_or("Webhook 不存在")?;
+            .ok_or("Webhook does not exist")?;
           let acc = st
             .store
             .accounts
@@ -4555,12 +5452,12 @@ impl AppManager {
         let arr: Vec<SiteAdapterConfig> = if raw.is_empty() {
           vec![]
         } else {
-          serde_json::from_str(raw).map_err(|_| "站点适配 JSON 格式无效".to_string())?
+          serde_json::from_str(raw).map_err(|_| "Invalid site adapter JSON format".to_string())?
         };
         {
           let mut st = self.inner.lock().await;
           st.store.site_adapter_overrides = arr;
-          st.notice = Some("已更新站点适配规则".into());
+          st.notice = Some("Updated the site adapter rules".into());
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
@@ -4569,7 +5466,7 @@ impl AppManager {
         {
           let mut st = self.inner.lock().await;
           st.store.site_adapter_overrides.clear();
-          st.notice = Some("已恢复默认 Muse 站点适配规则".into());
+          st.notice = Some("Restored the default Muse site adapter rules".into());
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
@@ -4672,12 +5569,12 @@ impl AppManager {
             .download_url
             .clone()
             .filter(|u| !u.is_empty())
-            .ok_or("当前 Release 暂未包含 Windows 安装包，请点「前往 GitHub」手动下载")?;
+            .ok_or("The current release does not include a Windows installer yet. Click "Go to GitHub" to download manually")?;
           let sz = st.update_state.asset_size;
           let sha = st.update_state.asset_sha256.clone();
           st.update_state.status = "downloading".into();
           st.update_state.progress = 0.05;
-          st.update_state.message = Some("正在下载 Windows 安装包…".into());
+          st.update_state.message = Some("Downloading the Windows installer…".into());
           (url, sz, sha)
         };
         self.emit_snapshot(app).await;
@@ -4725,13 +5622,13 @@ impl AppManager {
         let payload = self.build_backup_payload(app).await;
         let env = encrypt_backup_payload(&payload, pass)?;
         if let Some(path) = rfd::FileDialog::new()
-          .set_file_name("muse-switcher-backup.musebackup")
+          .set_file_name("muse-manager-backup.musebackup")
           .save_file()
         {
           fs::write(&path, serde_json::to_string_pretty(&env).unwrap()).map_err(|e| e.to_string())?;
           {
             let mut st = self.inner.lock().await;
-            st.notice = Some(format!("已加密导出 {} 个账号", env.summary.account_count));
+            st.notice = Some(format!("Exported {} accounts with encryption", env.summary.account_count));
           }
           self.emit_snapshot(app).await;
           return Ok(json!({
@@ -4796,7 +5693,7 @@ impl AppManager {
             if st.active_account_id.is_none() {
               st.active_account_id = st.store.accounts.first().map(|a| a.id.clone());
             }
-            st.notice = Some(format!("已导入 {count} 个旧版账号"));
+            st.notice = Some(format!("Imported {count} legacy accounts"));
           }
           let active_id = self.inner.lock().await.active_account_id.clone();
           for (acc_id, cookies) in pending_cookies {
@@ -4813,7 +5710,7 @@ impl AppManager {
       }
 
       "testWebDav" => {
-        let cfg: WebDavConfig = serde_json::from_value(arg0).map_err(|_| "WebDAV 配置无效")?;
+        let cfg: WebDavConfig = serde_json::from_value(arg0).map_err(|_| "Invalid WebDAV configuration")?;
         {
           let mut st = self.inner.lock().await;
           st.store.settings.webdav = cfg.clone();
@@ -4823,7 +5720,7 @@ impl AppManager {
       }
 
       "pushWebDav" => {
-        let cfg: WebDavConfig = serde_json::from_value(arg0).map_err(|_| "WebDAV 配置无效")?;
+        let cfg: WebDavConfig = serde_json::from_value(arg0).map_err(|_| "Invalid WebDAV configuration")?;
         let pass = arg1.as_str().unwrap_or("");
         {
           let mut st = self.inner.lock().await;
@@ -4834,14 +5731,14 @@ impl AppManager {
         let res = push_encrypted_webdav(&cfg, &payload, pass).await?;
         {
           let mut st = self.inner.lock().await;
-          st.notice = Some(format!("已加密上传 {} 个账号至 WebDAV", res.account_count));
+          st.notice = Some(format!("Uploaded {} accounts to WebDAV with encryption", res.account_count));
         }
         self.emit_snapshot(app).await;
         Ok(serde_json::to_value(res).unwrap())
       }
 
       "pullWebDav" => {
-        let cfg: WebDavConfig = serde_json::from_value(arg0).map_err(|_| "WebDAV 配置无效")?;
+        let cfg: WebDavConfig = serde_json::from_value(arg0).map_err(|_| "Invalid WebDAV configuration")?;
         let pass = arg1.as_str().unwrap_or("");
         {
           let mut st = self.inner.lock().await;
@@ -4854,7 +5751,1268 @@ impl AppManager {
         Ok(json!({ "snapshot": snap, "summary": summary }))
       }
 
-      _ => Err(format!("未知方法: {method}")),
+      _ => Err(format!("Unknown method: {method}")),
+    }
+  }
+
+  /// Starts (or reuses) the Transfer job record reported to the mobile
+  /// relay. The relay start handler creates the job before spawning its
+  /// background task so relay.transferStatus is meaningful immediately;
+  /// transfer_chat_to_account then reuses that same running job instead of
+  /// minting a second id. A desktop-initiated transfer creates a fresh job.
+  fn begin_transfer_job_locked(
+    st: &mut InnerState,
+    source_id: Option<String>,
+    target_id: &str,
+    target_alias: Option<String>,
+  ) {
+    if let Some(job) = st.transfer_job.as_mut() {
+      if job.status == "running" && job.target_account_id.as_deref() == Some(target_id) {
+        if job.source_account_id.is_none() {
+          job.source_account_id = source_id;
+        }
+        if job.target_alias.is_none() {
+          job.target_alias = target_alias;
+        }
+        job.updated_at_ms = now_ms();
+        return;
+      }
+    }
+    st.transfer_job = Some(TransferJobState {
+      id: uuid::Uuid::new_v4().to_string(),
+      status: "running".into(),
+      message: "Transfer: starting…".into(),
+      source_account_id: source_id,
+      target_account_id: Some(target_id.to_string()),
+      target_alias,
+      export_path: None,
+      export_filename: None,
+      started_at_ms: now_ms(),
+      updated_at_ms: now_ms(),
+      finished_at_ms: None,
+    });
+  }
+
+  fn finish_transfer_job_locked(st: &mut InnerState, status: &str, message: &str) {
+    if let Some(job) = st.transfer_job.as_mut() {
+      if job.status == "running" {
+        job.status = status.to_string();
+        job.message = message.to_string();
+        job.updated_at_ms = now_ms();
+        job.finished_at_ms = Some(now_ms());
+      }
+    }
+  }
+
+  /// relay.transferStatus / relay.transferChat payload. Keys are always
+  /// present (null when unknown) so the phone sees a stable shape.
+  fn transfer_job_json(job: &Option<TransferJobState>) -> Value {
+    match job {
+      None => json!({
+        "transferId": "",
+        "status": "idle",
+        "message": "",
+        "sourceAccountId": Value::Null,
+        "targetAccountId": Value::Null,
+        "targetAlias": Value::Null,
+        "exportPath": Value::Null,
+        "exportFilename": Value::Null,
+        "startedAtMs": Value::Null,
+        "updatedAtMs": Value::Null,
+        "finishedAtMs": Value::Null,
+      }),
+      Some(job) => json!({
+        "transferId": job.id,
+        "status": job.status,
+        "message": job.message,
+        "sourceAccountId": job.source_account_id,
+        "targetAccountId": job.target_account_id,
+        "targetAlias": job.target_alias,
+        "exportPath": job.export_path,
+        "exportFilename": job.export_filename,
+        "startedAtMs": job.started_at_ms,
+        "updatedAtMs": job.updated_at_ms,
+        "finishedAtMs": job.finished_at_ms,
+      }),
+    }
+  }
+
+  /// Set the stage notice for a running Transfer and push a fresh snapshot
+  /// so the renderer can show progress. The inner lock is only held while
+  /// writing the notice, never across the snapshot emit. The same stage
+  /// text is recorded on the Transfer job for relay.transferStatus.
+  async fn set_transfer_notice(&self, app: &AppHandle, message: String) {
+    {
+      let mut st = self.inner.lock().await;
+      if let Some(job) = st.transfer_job.as_mut() {
+        if job.status == "running" {
+          job.message = message.clone();
+          job.updated_at_ms = now_ms();
+        }
+      }
+      st.notice = Some(message);
+    }
+    self.emit_snapshot(app).await;
+  }
+
+  /// Extract (isGenerating, hasPendingApproval, transfer-marker user
+  /// messages, total user messages) from a RELAY_READ_CHAT_JS result.
+  fn transfer_chat_state(val: &Value) -> (bool, bool, usize, usize) {
+    let is_generating = val
+      .get("isGenerating")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
+    let has_pending_approval = val
+      .get("hasPendingApproval")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
+    let messages = val
+      .get("messages")
+      .and_then(|v| v.as_array())
+      .cloned()
+      .unwrap_or_default();
+    let marker_count = messages
+      .iter()
+      .filter(|m| {
+        m.get("role").and_then(|r| r.as_str()) == Some("user")
+          && m.get("content")
+            .or_else(|| m.get("text"))
+            .and_then(|t| t.as_str())
+            .map(|t| t.contains("[Muse Manager Transfer]"))
+            .unwrap_or(false)
+      })
+      .count();
+    let total_user = val
+      .get("totalUserMessages")
+      .and_then(|v| v.as_u64())
+      .map(|n| n as usize)
+      .unwrap_or_else(|| {
+        messages
+          .iter()
+          .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+          .count()
+      });
+    (is_generating, has_pending_approval, marker_count, total_user)
+  }
+
+  fn is_transfer_export_filename(filename: &str) -> bool {
+    let lower = filename.trim().to_ascii_lowercase();
+    lower.starts_with("muse-chat-transfer-")
+      && (lower.ends_with(".zip") || lower.ends_with(".md"))
+  }
+
+  /// Pick the download record that belongs to the Transfer export out of the
+  /// records created since the baseline. Prefers a
+  /// `muse-chat-transfer-*.zip` / `.md` name, then the exact name that was
+  /// clicked in the chat (allowing the " (1)" style suffix the download
+  /// handler adds to avoid overwriting), then any new `.zip` / `.md`.
+  /// `fresh` is newest-first, matching how download records are stored.
+  fn pick_transfer_download(
+    fresh: &[DownloadItemRecord],
+    clicked_name: &str,
+  ) -> Option<DownloadItemRecord> {
+    if let Some(rec) = fresh
+      .iter()
+      .find(|d| Self::is_transfer_export_filename(&d.filename))
+    {
+      return Some(rec.clone());
+    }
+    let clicked = clicked_name.trim().to_ascii_lowercase();
+    if !clicked.is_empty() {
+      let clicked_stem = clicked
+        .rsplit_once('.')
+        .map(|(stem, _)| stem.to_string())
+        .unwrap_or_else(|| clicked.clone());
+      if let Some(rec) = fresh.iter().find(|d| {
+        let name = d.filename.trim().to_ascii_lowercase();
+        name == clicked
+          || name
+            .strip_prefix(&clicked_stem)
+            .map(|rest| rest.starts_with(" ("))
+            .unwrap_or(false)
+      }) {
+        return Some(rec.clone());
+      }
+    }
+    fresh
+      .iter()
+      .find(|d| {
+        let name = d.filename.trim().to_ascii_lowercase();
+        name.ends_with(".zip") || name.ends_with(".md")
+      })
+      .cloned()
+  }
+
+  /// Transfer entry point: validate, claim the single-transfer guard, run
+  /// the export/download/import flow, and always release the guard (success
+  /// or failure) before returning. Returns the snapshot JSON on success.
+  /// `preclaimed` is set by the mobile-relay start handler, which claims
+  /// transfer_in_progress synchronously (before spawning its background
+  /// task) so a desktop Transfer/Skills action cannot slip in during relay
+  /// preparation; this function still releases the guard on every exit
+  /// once validation has passed, and the relay wrapper releases it if
+  /// validation itself fails.
+  async fn transfer_chat_to_account(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    target_id: &str,
+    preclaimed: bool,
+  ) -> Result<Value, String> {
+    let (source_label, target_alias, baseline_download_ids) = {
+      let mut st = self.inner.lock().await;
+      if !preclaimed && st.transfer_in_progress {
+        return Err(
+          "A chat transfer is already in progress. Wait for it to finish before starting another transfer."
+            .into(),
+        );
+      }
+      if st.attach_skills_in_progress {
+        return Err(
+          "Skills are being attached to the current chat. Wait for that to finish before starting a transfer."
+            .into(),
+        );
+      }
+      if let Some(source_id) = st.active_account_id.as_deref() {
+        if st.network_active_accounts.contains(source_id) {
+          return Err(
+            "A Muse Network task is running in the current account's project chat. Wait for it to finish before starting a transfer."
+              .into(),
+          );
+        }
+      }
+      if st.network_active_accounts.contains(target_id) {
+        return Err(
+          "A Muse Network task is running in the target account's project chat. Wait for it to finish before starting a transfer."
+            .into(),
+        );
+      }
+      let source_id = st.active_account_id.clone().ok_or_else(|| {
+        "No Muse account is currently selected. Open the chat you want to transfer first."
+          .to_string()
+      })?;
+      if target_id == source_id {
+        return Err(
+          "Choose a different target account: the transfer target cannot be the current account."
+            .into(),
+        );
+      }
+      let target = st
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.id == target_id)
+        .cloned()
+        .ok_or_else(|| "The target account does not exist.".to_string())?;
+      if target.auth_state == "logged_out" {
+        return Err(format!(
+          "The target account \"{}\" is signed out. Sign in to it first, then retry the transfer.",
+          target.alias
+        ));
+      }
+      let source_label = st
+        .warm_pool
+        .get(&source_id)
+        .map(|e| e.webview_label.clone())
+        .ok_or_else(|| {
+          "The current account view is not open. Open the chat you want to transfer first."
+            .to_string()
+        })?;
+      let baseline_download_ids: HashSet<String> =
+        st.downloads.iter().map(|d| d.id.clone()).collect();
+      st.transfer_in_progress = true;
+      Self::begin_transfer_job_locked(
+        &mut st,
+        Some(source_id.clone()),
+        target_id,
+        Some(target.alias.clone()),
+      );
+      (source_label, target.alias.clone(), baseline_download_ids)
+    };
+
+    let result = self
+      .transfer_chat_to_account_inner(
+        app,
+        &source_label,
+        target_id,
+        &target_alias,
+        &baseline_download_ids,
+      )
+      .await;
+
+    match result {
+      Ok(value) => {
+        let mut st = self.inner.lock().await;
+        st.transfer_in_progress = false;
+        let done_message = st
+          .notice
+          .clone()
+          .unwrap_or_else(|| "Transfer complete.".to_string());
+        Self::finish_transfer_job_locked(&mut st, "succeeded", &done_message);
+        Ok(value)
+      }
+      Err(message) => {
+        {
+          let mut st = self.inner.lock().await;
+          st.transfer_in_progress = false;
+          Self::finish_transfer_job_locked(&mut st, "failed", &message);
+          st.notice = Some(message.clone());
+        }
+        self.emit_snapshot(app).await;
+        Err(message)
+      }
+    }
+  }
+
+  /// The Transfer flow itself. The account switch happens only after the
+  /// export file has been downloaded and verified, so every failure before
+  /// that point leaves the user in the source chat. Failures after the
+  /// switch name the saved export file so it can be attached manually.
+  async fn transfer_chat_to_account_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    source_label: &str,
+    target_id: &str,
+    target_alias: &str,
+    baseline_download_ids: &HashSet<String>,
+  ) -> Result<Value, String> {
+    let source_wv = app.get_webview(source_label).ok_or_else(|| {
+      "The current account view is unavailable. Open the chat you want to transfer first."
+        .to_string()
+    })?;
+
+    // Baseline before sending anything: downloadable attachments already in
+    // the page and the current user-message counts, so the new export file
+    // and the submitted export prompt can be told apart from older content.
+    let baseline_scan = Self::eval_json(
+      &source_wv,
+      &muse_scripts::build_transfer_attachment_js(&[], false),
+    )
+    .await
+    .filter(|v| v.get("ok").and_then(|ok| ok.as_bool()) == Some(true))
+    .ok_or_else(|| {
+      "Transfer failed: could not scan the current chat for existing downloadable files, so the export request was not sent."
+        .to_string()
+    })?;
+    let baseline_keys: Vec<String> = baseline_scan
+      .get("candidates")
+      .and_then(|v| v.as_array())
+      .map(|arr| {
+        arr.iter()
+          .filter_map(|c| c.get("key").and_then(|k| k.as_str()).map(String::from))
+          .collect()
+      })
+      .unwrap_or_default();
+    let baseline_chat = Self::eval_json(&source_wv, muse_scripts::RELAY_READ_CHAT_JS)
+      .await
+      .unwrap_or(Value::Null);
+    let baseline_chat_ok =
+      baseline_chat.get("ok").and_then(|v| v.as_bool()) == Some(true);
+    let (baseline_is_generating, _, baseline_marker_count, baseline_total_user) =
+      Self::transfer_chat_state(&baseline_chat);
+    // Generation only counts as submission evidence when the chat was not
+    // already generating a previous reply before the export prompt was sent.
+    let prompt_submitted = |is_generating: bool, marker_count: usize, total_user: usize| {
+      (is_generating && !baseline_is_generating)
+        || marker_count > baseline_marker_count
+        || (baseline_chat_ok && total_user > baseline_total_user)
+    };
+
+    // Ask Muse in the current chat to create the complete export file.
+    self
+      .set_transfer_notice(
+        app,
+        "Transfer: asking Muse to create the complete export file for this chat…".into(),
+      )
+      .await;
+    let inject_js =
+      muse_scripts::build_inject_composer_js(TRANSFER_EXPORT_PROMPT, true);
+    let mut injected = false;
+    let mut last_inject_error = String::new();
+    for attempt in 0..5 {
+      if attempt > 0 {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        // A previous attempt may have submitted even though its result was
+        // lost; check for evidence before injecting again so the export
+        // prompt is not sent twice.
+        if let Some(val) =
+          Self::eval_json(&source_wv, muse_scripts::RELAY_READ_CHAT_JS).await
+        {
+          let (is_generating, _, marker_count, total_user) =
+            Self::transfer_chat_state(&val);
+          if prompt_submitted(is_generating, marker_count, total_user) {
+            injected = true;
+            break;
+          }
+        }
+      }
+      match Self::eval_json(&source_wv, &inject_js).await {
+        Some(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+          injected = true;
+          break;
+        }
+        Some(res) => {
+          last_inject_error = res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        }
+        None => {
+          last_inject_error = "the current chat page did not respond".into();
+        }
+      }
+    }
+    if !injected {
+      let detail = if last_inject_error.is_empty() {
+        String::new()
+      } else {
+        format!(" ({last_inject_error})")
+      };
+      return Err(format!(
+        "Transfer failed: could not send the export request in the current chat{detail}. No account switch was made."
+      ));
+    }
+
+    // Wait for Muse to finish creating the export file. Require evidence
+    // the prompt was submitted, then two consecutive non-generating polls.
+    // A pending approval keeps the transfer waiting with a notice instead of
+    // failing, so the user can approve it in the current chat.
+    self
+      .set_transfer_notice(
+        app,
+        "Transfer: waiting for Muse to finish creating the export file…".into(),
+      )
+      .await;
+    let generation_started = std::time::Instant::now();
+    let generation_deadline = generation_started + Duration::from_secs(600);
+    let mut evidence_seen = false;
+    let mut idle_streak: u32 = 0;
+    let mut approval_notice_shown = false;
+    let mut submit_nudge_count: u32 = 0;
+    let mut last_submit_nudge = generation_started;
+    loop {
+      if std::time::Instant::now() >= generation_deadline {
+        return Err(if evidence_seen {
+          "Transfer timed out after 10 minutes waiting for Muse to finish creating the export file. No account switch was made; check the current chat and retry if needed."
+            .into()
+        } else {
+          "Transfer failed: the export request does not appear to have been submitted in the current chat (no new message or generation was detected within 10 minutes). No account switch was made."
+            .into()
+        });
+      }
+      tokio::time::sleep(Duration::from_secs(2)).await;
+      let Some(val) = Self::eval_json(&source_wv, muse_scripts::RELAY_READ_CHAT_JS).await
+      else {
+        continue;
+      };
+      if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        continue;
+      }
+      let (is_generating, has_pending_approval, marker_count, total_user) =
+        Self::transfer_chat_state(&val);
+      if prompt_submitted(is_generating, marker_count, total_user) {
+        evidence_seen = true;
+      }
+      if has_pending_approval {
+        idle_streak = 0;
+        if !approval_notice_shown {
+          approval_notice_shown = true;
+          self
+            .set_transfer_notice(
+              app,
+              "Transfer: Muse is waiting for your approval in the current chat. Approve it there to continue the transfer…"
+                .into(),
+            )
+            .await;
+        }
+        continue;
+      }
+      if approval_notice_shown {
+        approval_notice_shown = false;
+        self
+          .set_transfer_notice(
+            app,
+            "Transfer: waiting for Muse to finish creating the export file…".into(),
+          )
+          .await;
+      }
+      if !evidence_seen
+        && !is_generating
+        && submit_nudge_count < 3
+        && generation_started.elapsed() >= Duration::from_secs(20)
+        && last_submit_nudge.elapsed() >= Duration::from_secs(20)
+      {
+        // The prompt may be sitting in the composer because the send button
+        // was not ready when the injection auto-submit fired (or a previous
+        // reply was still generating); nudge the send button a few times.
+        submit_nudge_count += 1;
+        last_submit_nudge = std::time::Instant::now();
+        let _ = Self::eval_json(
+          &source_wv,
+          &muse_scripts::build_submit_composer_js(""),
+        )
+        .await;
+        continue;
+      }
+      if evidence_seen && !is_generating {
+        idle_streak += 1;
+        if idle_streak >= 2 {
+          break;
+        }
+      } else {
+        idle_streak = 0;
+      }
+    }
+
+    // Find and click the new export attachment in Muse's reply.
+    self
+      .set_transfer_notice(
+        app,
+        "Transfer: looking for the export file in Muse's reply…".into(),
+      )
+      .await;
+    let attachment_deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut clicked_name = String::new();
+    loop {
+      let download_already_started = {
+        let st = self.inner.lock().await;
+        st.downloads.iter().any(|d| {
+          !baseline_download_ids.contains(&d.id)
+            && Self::is_transfer_export_filename(&d.filename)
+        })
+      };
+      if download_already_started {
+        break;
+      }
+      let scan_js = muse_scripts::build_transfer_attachment_js(&baseline_keys, true);
+      if let Some(res) = Self::eval_json(&source_wv, &scan_js).await {
+        if res.get("clicked").and_then(|v| v.as_bool()) == Some(true) {
+          clicked_name = res
+            .get("clickedName")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+          break;
+        }
+      }
+      if std::time::Instant::now() >= attachment_deadline {
+        return Err(
+          "Transfer failed: Muse finished replying, but no new downloadable export file (muse-chat-transfer-*.zip or .md) was found in the reply within 60 seconds. No account switch was made. Check the current chat: if Muse attached the file, download it manually and attach it in the target account."
+            .into(),
+        );
+      }
+      tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+
+    // Capture the download through the existing download records.
+    self
+      .set_transfer_notice(app, "Transfer: downloading the export file…".into())
+      .await;
+    let download_deadline = std::time::Instant::now() + Duration::from_secs(180);
+    let mut last_rescan = std::time::Instant::now();
+    let mut rescan_count: u32 = 0;
+    let export_record = loop {
+      let chosen = {
+        let st = self.inner.lock().await;
+        let fresh: Vec<DownloadItemRecord> = st
+          .downloads
+          .iter()
+          .filter(|d| !baseline_download_ids.contains(&d.id))
+          .cloned()
+          .collect();
+        Self::pick_transfer_download(&fresh, &clicked_name)
+      };
+      if let Some(record) = chosen {
+        match record.status.as_str() {
+          "done" => break record,
+          "error" | "canceled" => {
+            let detail = record
+              .error
+              .as_deref()
+              .filter(|e| !e.is_empty())
+              .map(|e| format!(" ({e})"))
+              .unwrap_or_default();
+            return Err(format!(
+              "Transfer failed: downloading the export file \"{}\" did not complete{detail}. No account switch was made.",
+              record.filename
+            ));
+          }
+          _ => {}
+        }
+      } else if rescan_count < 6
+        && last_rescan.elapsed() >= Duration::from_secs(10)
+      {
+        // The first click may have opened a file preview instead of
+        // downloading; scan again for the preview's download control.
+        rescan_count += 1;
+        last_rescan = std::time::Instant::now();
+        let scan_js = muse_scripts::build_transfer_attachment_js(&baseline_keys, true);
+        if let Some(res) = Self::eval_json(&source_wv, &scan_js).await {
+          if res.get("clicked").and_then(|v| v.as_bool()) == Some(true) {
+            let name = res
+              .get("clickedName")
+              .and_then(|v| v.as_str())
+              .unwrap_or_default();
+            if !name.is_empty() {
+              clicked_name = name.to_string();
+            }
+          }
+        }
+      }
+      if std::time::Instant::now() >= download_deadline {
+        return Err(
+          "Transfer timed out after 3 minutes waiting for the export file download to finish. No account switch was made; check Downloads and the current chat, then retry."
+            .into(),
+        );
+      }
+      tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+
+    let export_path = PathBuf::from(&export_record.path);
+    // Record the saved export on the job now, so even a later failure
+    // reports its exact path to the phone via relay.transferStatus.
+    {
+      let mut st = self.inner.lock().await;
+      if let Some(job) = st.transfer_job.as_mut() {
+        if job.status == "running" {
+          job.export_path = Some(export_record.path.clone());
+          job.export_filename = Some(export_record.filename.clone());
+          job.updated_at_ms = now_ms();
+        }
+      }
+    }
+    let export_meta = fs::metadata(&export_path).map_err(|e| {
+      format!(
+        "Transfer failed: the downloaded export file could not be found at {} ({e}). No account switch was made.",
+        export_path.display()
+      )
+    })?;
+    if !export_meta.is_file() || export_meta.len() == 0 {
+      return Err(format!(
+        "Transfer failed: the downloaded export file at {} is empty. No account switch was made.",
+        export_path.display()
+      ));
+    }
+    if export_meta.len() > MAX_UPLOAD_BYTES as u64 {
+      return Err(format!(
+        "Transfer stopped: the export file is larger than the 20 MB upload limit, so it was not imported and no account switch was made. The file was saved at {}.",
+        export_path.display()
+      ));
+    }
+    let export_file_name = export_path
+      .file_name()
+      .and_then(|n| n.to_str())
+      .unwrap_or(&export_record.filename)
+      .to_string();
+
+    // Only now switch to the target account and open a new chat there.
+    self
+      .set_transfer_notice(
+        app,
+        format!(
+          "Transfer: switching to \"{target_alias}\" and importing the export file into a new chat…"
+        ),
+      )
+      .await;
+    {
+      let mut st = self.inner.lock().await;
+      st.active_account_id = Some(target_id.to_string());
+      st.store.last_active_account_id = Some(target_id.to_string());
+      st.active_section = "accounts".into();
+    }
+    let target_label = self
+      .ensure_account_view(app, target_id, true)
+      .await
+      .map_err(|e| {
+        format!(
+          "Transfer failed after downloading the export file: could not open the target account view ({e}). The export file was saved at {}; attach it manually in a new chat in \"{target_alias}\".",
+          export_path.display()
+        )
+      })?;
+    self.schedule_layout_watchdog(app);
+    let _ = self.persist_and_emit(app).await;
+    let target_wv = app.get_webview(&target_label).ok_or_else(|| {
+      format!(
+        "Transfer failed after downloading the export file: the target account view is unavailable. The export file was saved at {}; attach it manually in a new chat in \"{target_alias}\".",
+        export_path.display()
+      )
+    })?;
+
+    let pre_nav_url = target_wv
+      .url()
+      .ok()
+      .map(|u| u.to_string())
+      .unwrap_or_default();
+    let pre_nav_is_home = Url::parse(&pre_nav_url)
+      .map(|u| u.path().is_empty() || u.path() == "/")
+      .unwrap_or(false);
+    let mut navigated = false;
+    for _ in 0..20 {
+      if target_wv.eval("location.href = 'https://muse.ai/';").is_ok() {
+        navigated = true;
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if !navigated {
+      return Err(format!(
+        "Transfer failed: switched to \"{target_alias}\", but a new chat could not be opened there. The export file was saved at {}; attach it manually in a new chat in \"{target_alias}\".",
+        export_path.display()
+      ));
+    }
+
+    // Wait for the new chat page to be ready. The warm-pool ready flag stays
+    // set across navigations, so poll the page itself: composer present, not
+    // still loading, and (when the target was in an existing chat) the URL
+    // actually changed away from that chat.
+    let nav_started = std::time::Instant::now();
+    let ready_deadline = nav_started + Duration::from_secs(30);
+    let mut last_href = String::new();
+    loop {
+      tokio::time::sleep(Duration::from_millis(500)).await;
+      if let Some(val) = Self::eval_json(&target_wv, TRANSFER_PAGE_READY_JS).await {
+        last_href = val
+          .get("href")
+          .and_then(|v| v.as_str())
+          .unwrap_or_default()
+          .to_string();
+        let ready_state = val
+          .get("readyState")
+          .and_then(|v| v.as_str())
+          .unwrap_or_default();
+        let has_composer = val
+          .get("hasComposer")
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false);
+        let url_changed = pre_nav_is_home || last_href != pre_nav_url;
+        if has_composer
+          && ready_state != "loading"
+          && url_changed
+          && last_href.starts_with("https://muse.ai/")
+          && nav_started.elapsed() >= Duration::from_millis(1500)
+        {
+          break;
+        }
+      }
+      if std::time::Instant::now() >= ready_deadline {
+        if !pre_nav_is_home && last_href == pre_nav_url {
+          return Err(format!(
+            "Transfer failed: switched to \"{target_alias}\", but its page did not move to a new chat, so the export file was not attached to the existing chat. The export file was saved at {}; attach it manually in a new chat in \"{target_alias}\".",
+            export_path.display()
+          ));
+        }
+        break;
+      }
+    }
+
+    // Read the export file (respecting the upload cap) and attach it with
+    // the import prompt, auto-submitted, in the target new chat.
+    let read_path = export_path.clone();
+    let read_res: Result<String, String> = tokio::task::spawn_blocking(move || {
+      use base64::Engine;
+      use std::io::Read;
+      let meta = std::fs::metadata(&read_path)
+        .map_err(|e| format!("failed to read file information: {e}"))?;
+      if !meta.is_file() {
+        return Err("the export path is not a regular file".into());
+      }
+      if meta.len() == 0 {
+        return Err("the export file is empty".into());
+      }
+      if meta.len() > MAX_UPLOAD_BYTES as u64 {
+        return Err("the export file exceeds the 20 MB upload limit".into());
+      }
+      let file = std::fs::File::open(&read_path)
+        .map_err(|e| format!("failed to open the export file: {e}"))?;
+      let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_UPLOAD_BYTES));
+      file
+        .take((MAX_UPLOAD_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read the export file: {e}"))?;
+      if buf.is_empty() {
+        return Err("the export file is empty".into());
+      }
+      if buf.len() > MAX_UPLOAD_BYTES {
+        return Err("the export file exceeds the 20 MB upload limit".into());
+      }
+      Ok(base64::engine::general_purpose::STANDARD.encode(&buf))
+    })
+    .await
+    .unwrap_or_else(|_| Err("the background file-read task failed".into()));
+    let export_b64 = read_res.map_err(|e| {
+      format!(
+        "Transfer failed: switched to \"{target_alias}\", but the export file could not be read ({e}). The export file was saved at {}; attach it manually in the new chat and ask Muse to import it and continue.",
+        export_path.display()
+      )
+    })?;
+
+    let export_ext = export_path
+      .extension()
+      .and_then(|s| s.to_str())
+      .unwrap_or_default();
+    let export_mime = Self::guess_mime_type(export_ext);
+    let upload_js = muse_scripts::build_upload_local_file_js(
+      &export_file_name,
+      export_mime,
+      &export_b64,
+      TRANSFER_IMPORT_PROMPT,
+      true,
+    );
+    let mut attached = false;
+    let mut last_attach_error = String::new();
+    for attempt in 0..6 {
+      if attempt > 0 {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        // A previous attempt may have attached and submitted even though
+        // its result was lost; check for the import message or generation
+        // before attaching again so the file is not sent twice.
+        if let Some(val) =
+          Self::eval_json(&target_wv, muse_scripts::RELAY_READ_CHAT_JS).await
+        {
+          let (is_generating, _, marker_count, _) = Self::transfer_chat_state(&val);
+          if is_generating || marker_count > 0 {
+            attached = true;
+            break;
+          }
+        }
+      }
+      match Self::eval_json(&target_wv, &upload_js).await {
+        Some(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+          attached = true;
+          break;
+        }
+        Some(res) => {
+          last_attach_error = res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+          if res
+            .get("attachmentRejected")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+          {
+            break;
+          }
+        }
+        None => {
+          last_attach_error = "the target chat page did not respond".into();
+        }
+      }
+    }
+    if !attached {
+      let detail = if last_attach_error.is_empty() {
+        String::new()
+      } else {
+        format!(" ({last_attach_error})")
+      };
+      return Err(format!(
+        "Transfer failed: switched to \"{target_alias}\", but the export file could not be attached automatically{detail}. The export file was saved at {}; attach it manually in the new chat and ask Muse to import it and continue.",
+        export_path.display()
+      ));
+    }
+
+    {
+      let mut st = self.inner.lock().await;
+      st.notice = Some(format!(
+        "Transfer complete: imported \"{export_file_name}\" into a new chat in \"{target_alias}\" and asked Muse to continue from where the previous chat left off."
+      ));
+    }
+    Ok(
+      serde_json::to_value(self.persist_and_emit(app).await)
+        .unwrap_or(Value::Null),
+    )
+  }
+
+  /// Attach selected library skills to the active chat
+  /// ("attachSkillsToActiveChat", arg = array of skill id strings).
+  ///
+  /// The skills are read (cloned) from the app-level `store.skills`
+  /// library, which "importSkillMarkdownFiles" persists; this command
+  /// never mutates or re-persists the store, so import/edit/delete/export
+  /// behaviour is unchanged. Returns
+  /// `{ ok, method: "file" | "content", skillNames: [...] }`.
+  async fn attach_skills_to_active_chat(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    arg: &Value,
+  ) -> Result<Value, String> {
+    let raw_ids = arg.as_array().ok_or(
+      "Select at least one skill to attach: expected an array of skill IDs.",
+    )?;
+    // Dedupe order-preserving, so the prompt lists skills as selected.
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for value in raw_ids {
+      let id = value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("Skill IDs must be non-empty strings.")?;
+      if seen.insert(id.to_string()) {
+        ids.push(id.to_string());
+      }
+    }
+    if ids.is_empty() {
+      return Err("Select at least one skill to attach.".into());
+    }
+    if ids.len() > MAX_SKILLS_PER_ATTACH {
+      return Err(format!(
+        "Attach at most {MAX_SKILLS_PER_ATTACH} skills at a time ({} selected).",
+        ids.len()
+      ));
+    }
+
+    // Validate everything and claim the guard in one lock hold; the lock
+    // is released before any page work. The guard is set last, so every
+    // validation return above/below leaves it unclaimed.
+    let (label, skills) = {
+      let mut st = self.inner.lock().await;
+      if st.attach_skills_in_progress {
+        return Err(
+          "Skills are already being attached to the current chat. Wait for that to finish first."
+            .into(),
+        );
+      }
+      if st.transfer_in_progress {
+        return Err(
+          "A chat transfer is in progress. Wait for it to finish before attaching skills."
+            .into(),
+        );
+      }
+      if let Some(active_id) = st.active_account_id.as_deref() {
+        if st.network_active_accounts.contains(active_id) {
+          return Err(
+            "A Muse Network task is running in this account's project chat. Wait for it to finish before attaching skills."
+              .into(),
+          );
+        }
+      }
+      let active_id = st.active_account_id.clone().ok_or_else(|| {
+        "No Muse account is currently selected. Open the chat you want to attach skills to first."
+          .to_string()
+      })?;
+      if !st.store.accounts.iter().any(|a| a.id == active_id) {
+        return Err(
+          "The selected account no longer exists. Open a chat and try again.".into(),
+        );
+      }
+      let label = st
+        .warm_pool
+        .get(&active_id)
+        .map(|e| e.webview_label.clone())
+        .ok_or_else(|| {
+          "The current account view is not open. Open the chat you want to attach skills to first."
+            .to_string()
+        })?;
+      let mut skills: Vec<SkillRecord> = Vec::new();
+      for id in &ids {
+        match st.store.skills.iter().find(|s| &s.id == id) {
+          Some(sk) => skills.push(sk.clone()),
+          None => {
+            return Err(format!(
+              "Skill not found: {id}. Refresh Skills & Plugins and try again."
+            ));
+          }
+        }
+      }
+      let disabled_names: Vec<String> = skills
+        .iter()
+        .filter(|sk| !sk.enabled)
+        .map(|sk| sk.name.clone())
+        .collect();
+      if !disabled_names.is_empty() {
+        return Err(format!(
+          "Skill(s) {} are disabled in the library. Enable them in Skills & Plugins first, then attach again.",
+          disabled_names.join(", ")
+        ));
+      }
+      st.attach_skills_in_progress = true;
+      (label, skills)
+    };
+
+    let result = self.attach_skills_inner(app, &label, &skills).await;
+
+    match result {
+      Ok(value) => {
+        let mut st = self.inner.lock().await;
+        st.attach_skills_in_progress = false;
+        Ok(value)
+      }
+      Err(message) => {
+        {
+          let mut st = self.inner.lock().await;
+          st.attach_skills_in_progress = false;
+          st.notice = Some(message.clone());
+        }
+        self.emit_snapshot(app).await;
+        Err(message)
+      }
+    }
+  }
+
+  /// Owns the temp directory for the skill files and always removes it,
+  /// whether the attach succeeds, falls back, or fails.
+  async fn attach_skills_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    label: &str,
+    skills: &[SkillRecord],
+  ) -> Result<Value, String> {
+    let wv = app.get_webview(label).ok_or_else(|| {
+      "The current account view is unavailable. Open the chat you want to attach skills to first."
+        .to_string()
+    })?;
+    let temp_dir = std::env::temp_dir().join(format!(
+      "muse-manager-skills-{}",
+      uuid::Uuid::new_v4()
+    ));
+    let result = self
+      .attach_skills_flow(app, &wv, &temp_dir, skills)
+      .await;
+    let _ = fs::remove_dir_all(&temp_dir);
+    result
+  }
+
+  /// Count user messages already carrying the skills marker, so an
+  /// ambiguous (lost-result) final attach can be told apart from an
+  /// earlier skills attach in the same chat.
+  async fn skills_marker_count(wv: &tauri::Webview) -> usize {
+    let Some(val) = Self::eval_json(wv, muse_scripts::RELAY_READ_CHAT_JS).await else {
+      return 0;
+    };
+    val
+      .get("messages")
+      .and_then(|m| m.as_array())
+      .map(|messages| {
+        messages
+          .iter()
+          .filter(|m| {
+            m.get("role").and_then(|r| r.as_str()) == Some("user")
+              && m.get("content")
+                .or_else(|| m.get("text"))
+                .and_then(|t| t.as_str())
+                .map(|t| t.contains("[Muse Manager Skills]"))
+                .unwrap_or(false)
+          })
+          .count()
+      })
+      .unwrap_or(0)
+  }
+
+  async fn attach_skills_flow(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    wv: &tauri::Webview,
+    temp_dir: &PathBuf,
+    skills: &[SkillRecord],
+  ) -> Result<Value, String> {
+    use base64::Engine;
+    let names: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
+    let joined_names = names
+      .iter()
+      .map(|n| format!("\"{}\"", n.replace('"', "'")))
+      .collect::<Vec<_>>()
+      .join(", ");
+    let training_prompt = format!(
+      "[Muse Manager Skills] I have attached the following skill file(s): {joined_names}. Read and learn each attached skill, then follow its instructions for my upcoming task and keep applying them until I tell you otherwise. Briefly confirm which skill(s) you understood and how you will apply them, then wait for my task (or continue the current task applying them)."
+    );
+
+    // Baseline before sending anything (see skills_marker_count).
+    let baseline_markers = Self::skills_marker_count(wv).await;
+
+    // Write one "<slug>-SKILL.md" temp file per skill, using the same
+    // serializer as "exportSkillMarkdown", and read it back as base64
+    // for the upload injection. Any failure here is a file-attach
+    // failure and falls through to the content fallback below.
+    let prepared: Result<Vec<(String, String)>, String> = (|| {
+      fs::create_dir_all(temp_dir)
+        .map_err(|e| format!("could not create a temporary folder ({e})"))?;
+      let mut used_names: HashSet<String> = HashSet::new();
+      let mut files: Vec<(String, String)> = Vec::new();
+      for sk in skills {
+        let raw_slug = if sk.slug.trim().is_empty() {
+          sk.name.as_str()
+        } else {
+          sk.slug.as_str()
+        };
+        // Re-slugify so a hand-edited store can never smuggle a path
+        // separator into the temp file name; cap the length for Windows.
+        let slug: String = slugify_skill_name(raw_slug)
+          .chars()
+          .take(80)
+          .collect::<String>()
+          .trim_matches('-')
+          .to_string();
+        let slug = if slug.is_empty() { "skill".to_string() } else { slug };
+        let mut file_name = format!("{slug}-SKILL.md");
+        let mut suffix = 2usize;
+        while !used_names.insert(file_name.clone()) {
+          file_name = format!("{slug}-{suffix}-SKILL.md");
+          suffix += 1;
+        }
+        let markdown = serialize_skill_markdown(sk);
+        if markdown.len() > MAX_UPLOAD_BYTES {
+          return Err(format!(
+            "skill \"{}\" is larger than the 20 MB upload limit",
+            sk.name
+          ));
+        }
+        let path = temp_dir.join(&file_name);
+        fs::write(&path, &markdown)
+          .map_err(|e| format!("could not write {file_name} ({e})"))?;
+        let bytes = fs::read(&path)
+          .map_err(|e| format!("could not read {file_name} back ({e})"))?;
+        files.push((
+          file_name,
+          base64::engine::general_purpose::STANDARD.encode(&bytes),
+        ));
+      }
+      Ok(files)
+    })();
+
+    // Attach sequentially: earlier files with an empty prompt and no
+    // auto-submit, the last file with the training prompt auto-submitted,
+    // so all skills land in one message.
+    let mut file_error: Option<String> = None;
+    let mut ambiguous_submit = false;
+    match prepared {
+      Err(e) => file_error = Some(e),
+      Ok(files) => {
+        let last_idx = files.len().saturating_sub(1);
+        for (idx, (file_name, b64)) in files.iter().enumerate() {
+          let is_last = idx == last_idx;
+          let js = muse_scripts::build_upload_local_file_js(
+            file_name,
+            "text/markdown",
+            b64,
+            if is_last { training_prompt.as_str() } else { "" },
+            is_last,
+          );
+          match Self::eval_json(wv, &js).await {
+            Some(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+              if is_last
+                && (res.get("promptInjected").and_then(|v| v.as_bool()) != Some(true)
+                  || res.get("submitScheduled").and_then(|v| v.as_bool()) != Some(true))
+              {
+                file_error = Some(
+                  "the training prompt could not be placed in the composer".into(),
+                );
+                break;
+              }
+            }
+            Some(res) => {
+              let detail = res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error")
+                .to_string();
+              // An explicit rejection (or any explicit failure) stops the
+              // file path at once; retrying would not change the outcome.
+              file_error = Some(if res
+                .get("attachmentRejected")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+              {
+                format!("{file_name} was rejected by Muse ({detail})")
+              } else {
+                format!("attaching {file_name} failed ({detail})")
+              });
+              break;
+            }
+            None => {
+              // No answer from the page. Only the last file can have
+              // submitted, so only that case is ambiguous.
+              ambiguous_submit = is_last;
+              file_error = Some(format!(
+                "the chat page did not respond while attaching {file_name}"
+              ));
+              break;
+            }
+          }
+          if !is_last {
+            // Let the page register the attachment before the next file.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+          }
+        }
+      }
+    }
+
+    if file_error.is_none() {
+      // The upload script schedules the send ~700 ms out; wait for it so
+      // success means the message was actually submitted.
+      tokio::time::sleep(Duration::from_millis(900)).await;
+      {
+        let mut st = self.inner.lock().await;
+        st.notice = Some(format!(
+          "Attached skill(s) {joined_names} to the current chat as file(s) and asked Muse to learn them."
+        ));
+      }
+      self.emit_snapshot(app).await;
+      return Ok(json!({ "ok": true, "method": "file", "skillNames": names }));
+    }
+    let file_error = file_error.unwrap_or_else(|| "unknown error".into());
+
+    if ambiguous_submit {
+      // The final attach may have submitted even though its result was
+      // lost. If the training message is now in the chat, treat it as a
+      // file success instead of sending the content fallback as well.
+      tokio::time::sleep(Duration::from_millis(900)).await;
+      if Self::skills_marker_count(wv).await > baseline_markers {
+        {
+          let mut st = self.inner.lock().await;
+          st.notice = Some(format!(
+            "Attached skill(s) {joined_names} to the current chat as file(s) and asked Muse to learn them."
+          ));
+        }
+        self.emit_snapshot(app).await;
+        return Ok(json!({ "ok": true, "method": "file", "skillNames": names }));
+      }
+    }
+
+    // Content fallback: send the full skill text in the message itself.
+    // Partial-attach duplication note: files attached before the failure
+    // are still sitting unsubmitted in the composer (only the last file
+    // auto-submits), and the composer injection appends to any text
+    // already there, so those files ride along with this content message
+    // and the skill text may arrive twice (file + inline). That is
+    // harmless duplication, never loss; there is no reliable way to
+    // remove a composer attachment from here.
+    let mut content_prompt = format!(
+      "[Muse Manager Skills] Learn the following skill(s): {joined_names}. The full skill content is included below because file attachment was not available. Read and learn each attached skill, then follow its instructions for my upcoming task and keep applying them until I tell you otherwise. Briefly confirm which skill(s) you understood and how you will apply them, then wait for my task (or continue the current task applying them)."
+    );
+    for sk in skills {
+      content_prompt.push_str(&format!(
+        "\n\n---\n\n## Skill: {}\n\n{}",
+        sk.name,
+        serialize_skill_markdown(sk).trim_end()
+      ));
+    }
+    content_prompt.push('\n');
+    let inject_js = muse_scripts::build_inject_composer_js(&content_prompt, true);
+    match Self::eval_json(wv, &inject_js).await {
+      Some(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+        {
+          let mut st = self.inner.lock().await;
+          st.notice = Some(format!(
+            "Sent skill(s) {joined_names} to the current chat as message content because file attachment was not available ({file_error})."
+          ));
+        }
+        self.emit_snapshot(app).await;
+        Ok(json!({ "ok": true, "method": "content", "skillNames": names }))
+      }
+      Some(res) => {
+        let detail = res
+          .get("error")
+          .and_then(|v| v.as_str())
+          .unwrap_or("unknown error");
+        Err(format!(
+          "Could not attach skill(s) {joined_names}: file attachment failed ({file_error}) and sending the skill content also failed ({detail}). Open the chat, check the composer, and try again."
+        ))
+      }
+      None => Err(format!(
+        "Could not attach skill(s) {joined_names}: file attachment failed ({file_error}) and the chat page did not respond to the content fallback, so it is unclear whether the skills were sent. Check the current chat before retrying to avoid sending them twice."
+      )),
     }
   }
 
@@ -5217,7 +7375,7 @@ impl AppManager {
       ));
     }
     if usable.is_empty() {
-      return Err(format!("渠道「{channel}」下暂无可用成员"));
+      return Err(format!("No available members in channel "{channel}""));
     }
     let sticky_k = format!("{}:{channel}", group.id);
     if let Some(sk) = st.sticky_channel_account.get(&sticky_k) {
@@ -5268,7 +7426,7 @@ impl AppManager {
   ) -> String {
     let base = content.trim();
     let text = if base.is_empty() && has_attachments {
-      "请查看并分析附图内容。"
+      "Please view and analyze the attached image."
     } else {
       base
     };
@@ -5276,8 +7434,8 @@ impl AppManager {
       let snip: String = q.snippet.trim().chars().take(320).collect();
       if !snip.is_empty() {
         let who = q.sender_name.trim();
-        let label = if who.is_empty() { "历史消息" } else { who };
-        return format!("[引用「{label}」的发言]\n{snip}\n\n{text}");
+        let label = if who.is_empty() { "History message" } else { who };
+        return format!("[Quoting "{label}"]\n{snip}\n\n{text}");
       }
     }
     text.to_string()
@@ -5411,7 +7569,7 @@ impl AppManager {
           }
         }
       }
-      st.notice = Some("已停止本轮群聊生成".into());
+      st.notice = Some("Stopped this round of group chat generation".into());
       targets
     };
     Self::dispatch_stop_to_webviews(app, stop_targets);
@@ -5428,17 +7586,17 @@ impl AppManager {
     let trimmed = data_url.trim();
     let lower_prefix = trimmed.get(..22).unwrap_or("").to_ascii_lowercase();
     if lower_prefix != "data:image/png;base64," {
-      return Err("仅支持保存 PNG 图片".into());
+      return Err("Only PNG images can be saved".into());
     }
     let b64 = &trimmed[22..];
     if b64.len() > 34_000_000 {
-      return Err("图片数据超出大小限制".into());
+      return Err("Image data exceeds the size limit".into());
     }
     let png_bytes = base64::engine::general_purpose::STANDARD
       .decode(b64)
-      .map_err(|_| "图片 Base64 数据无效".to_string())?;
+      .map_err(|_| "Invalid image Base64 data".to_string())?;
     if png_bytes.len() < 8 || !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-      return Err("图片数据无效或不是有效的 PNG 文件".into());
+      return Err("Image data is invalid or not a valid PNG file".into());
     }
     let clean_raw: String = suggested_name
       .chars()
@@ -5482,14 +7640,14 @@ impl AppManager {
         .set_file_name(&file_name)
         .save_file();
       if let Some(p) = path {
-        fs::write(&p, &png_bytes).map_err(|e| format!("保存图片失败：{e}"))?;
+        fs::write(&p, &png_bytes).map_err(|e| format!("Failed to save the image: {e}"))?;
         Ok(Some(p))
       } else {
         Ok(None)
       }
     })
     .await
-    .map_err(|e| format!("打开保存对话框失败：{e}"))??;
+    .map_err(|e| format!("Failed to open the save dialog: {e}"))??;
     if let Some(path) = saved {
       let fname = path
         .file_name()
@@ -5497,7 +7655,7 @@ impl AppManager {
         .unwrap_or("muse-group-share.png")
         .to_string();
       {
-        self.inner.lock().await.notice = Some(format!("长图已保存至 {fname}"));
+        self.inner.lock().await.notice = Some(format!("Long image saved to {fname}"));
       }
       self.emit_snapshot(app).await;
       Ok(json!({ "savedPath": path.to_string_lossy().to_string() }))
@@ -5555,14 +7713,14 @@ impl AppManager {
         .set_file_name(&file_name)
         .save_file();
       if let Some(p) = path {
-        fs::write(&p, &md_bytes).map_err(|e| format!("保存 Markdown 失败：{e}"))?;
+        fs::write(&p, &md_bytes).map_err(|e| format!("Failed to save the Markdown: {e}"))?;
         Ok(Some(p))
       } else {
         Ok(None)
       }
     })
     .await
-    .map_err(|e| format!("打开保存对话框失败：{e}"))??;
+    .map_err(|e| format!("Failed to open the save dialog: {e}"))??;
     if let Some(path) = saved {
       let fname = path
         .file_name()
@@ -5570,7 +7728,7 @@ impl AppManager {
         .unwrap_or("muse-group-chat.md")
         .to_string();
       {
-        self.inner.lock().await.notice = Some(format!("Markdown 已保存至 {fname}"));
+        self.inner.lock().await.notice = Some(format!("Markdown saved to {fname}"));
       }
       self.emit_snapshot(app).await;
       Ok(json!({ "savedPath": path.to_string_lossy().to_string() }))
@@ -5593,7 +7751,7 @@ impl AppManager {
   ) -> Result<ManagerSnapshot, String> {
     let attachments = Self::validate_group_attachments(raw_attachments);
     if content.is_empty() && attachments.is_empty() {
-      return Err("发送内容不能为空".into());
+      return Err("Message content must not be empty".into());
     }
     let total_rounds = discussion_rounds.clamp(1, 5);
     let clean_quote = raw_quote.and_then(|q| {
@@ -5612,7 +7770,7 @@ impl AppManager {
 
     let (workflow_mode, jobs, run_gen, cancel_flag, cancel_notify, total_rounds, reserved_muse_keys) = {
       let mut st = self.inner.lock().await;
-      let g_idx = st.store.group_chats.iter().position(|g| g.id == group_id).ok_or("未找到群聊")?;
+      let g_idx = st.store.group_chats.iter().position(|g| g.id == group_id).ok_or("Group chat not found")?;
       let g_clone = st.store.group_chats[g_idx].clone();
       let eff_rounds = if g_clone.workflow_mode == "a2a_relay" {
         1
@@ -5621,7 +7779,7 @@ impl AppManager {
       };
       let eligible = Self::eligible_members_locked(&st, &g_clone);
       if eligible.is_empty() {
-        return Err("当前群聊没有可用的在线成员".into());
+        return Err("The current group chat has no available online members".into());
       }
       let parsed = parse_at_mentions(&content, &eligible);
       let mut dispatch_list: Vec<(EligibleMember, Option<String>)> = Vec::new();
@@ -5659,13 +7817,13 @@ impl AppManager {
         id: uuid::Uuid::new_v4().to_string(),
         role: "user".into(),
         sender: None,
-        sender_name: "我".into(),
+        sender_name: "Me".into(),
         content: content.clone(),
         created_at_ms: ts,
         status: "done".into(),
         targets,
         error: None,
-        stage_label: if eff_rounds >= 2 { Some(format!("托管讨论 {eff_rounds} 轮")) } else { None },
+        stage_label: if eff_rounds >= 2 { Some(format!("Moderated discussion, {eff_rounds} rounds")) } else { None },
         hop_depth: 0,
         auto_routed_channel: None,
         attachments: attachments.clone(),
@@ -5676,13 +7834,13 @@ impl AppManager {
       let mut jobs: Vec<(EligibleMember, String, Option<String>)> = Vec::new();
       for (idx, (m, auto_ch)) in dispatch_list.into_iter().enumerate() {
         let stage = if g_clone.workflow_mode == "commander" && total >= 2 {
-          if idx == 0 { Some("指挥官派活".into()) } else { Some("专家执行".into()) }
+          if idx == 0 { Some("Commander assignment".into()) } else { Some("Expert execution".into()) }
         } else if g_clone.workflow_mode == "review" && total >= 2 {
-          if idx == 0 { Some("方案初稿".into()) }
-          else if idx == total - 1 && total >= 3 { Some("综合定稿".into()) }
-          else { Some("交叉评审".into()) }
+          if idx == 0 { Some("Draft proposal".into()) }
+          else if idx == total - 1 && total >= 3 { Some("Final synthesis".into()) }
+          else { Some("Cross-review".into()) }
         } else if eff_rounds >= 2 {
-          Some(format!("托管讨论 1/{eff_rounds}"))
+          Some(format!("Moderated discussion 1/{eff_rounds}"))
         } else {
           None
         };
@@ -5836,13 +7994,13 @@ impl AppManager {
   ) -> Result<ManagerSnapshot, String> {
     let (member, raw_content, auto_ch, attachments, run_gen, next_msg_gen, cancel_flag, cancel_notify) = {
       let mut st = self.inner.lock().await;
-      let g_idx = st.store.group_chats.iter().position(|g| g.id == group_id).ok_or("未找到群聊")?;
+      let g_idx = st.store.group_chats.iter().position(|g| g.id == group_id).ok_or("Group chat not found")?;
       let m_idx = st.store.group_chats[g_idx]
         .messages
         .iter()
         .position(|m| m.id == message_id && m.role == "assistant")
-        .ok_or("未找到可重试消息")?;
-      let sender = st.store.group_chats[g_idx].messages[m_idx].sender.clone().ok_or("缺少发送者")?;
+        .ok_or("No retryable message found")?;
+      let sender = st.store.group_chats[g_idx].messages[m_idx].sender.clone().ok_or("Missing sender")?;
       let alias = st.store.group_chats[g_idx].messages[m_idx].sender_name.clone();
       let auto_ch = st.store.group_chats[g_idx].messages[m_idx].auto_routed_channel.clone();
       let orig_user = st.store.group_chats[g_idx].messages[..m_idx]
@@ -5854,7 +8012,7 @@ impl AppManager {
       let user_atts = orig_user.as_ref().map(|m| m.attachments.clone()).unwrap_or_default();
       let user_quote = orig_user.as_ref().and_then(|m| m.quote.clone());
       if user_content.is_empty() && user_atts.is_empty() {
-        return Err("缺少原始提问".into());
+        return Err("Missing the original question".into());
       }
       let prompt_text = Self::effective_group_prompt(&user_content, user_quote.as_ref(), !user_atts.is_empty());
       let next_msg_gen = st.message_turn_gen.get(&message_id).copied().unwrap_or(0).saturating_add(1);
@@ -5884,12 +8042,12 @@ impl AppManager {
   ) -> Result<ManagerSnapshot, String> {
     let stop_targets = {
       let mut st = self.inner.lock().await;
-      let g_idx = st.store.group_chats.iter().position(|g| g.id == group_id).ok_or("未找到群聊")?;
+      let g_idx = st.store.group_chats.iter().position(|g| g.id == group_id).ok_or("Group chat not found")?;
       let m_idx = st.store.group_chats[g_idx]
         .messages
         .iter()
         .position(|m| m.id == message_id && m.role == "assistant")
-        .ok_or("未找到该消息")?;
+        .ok_or("Message not found")?;
       let next_msg_gen = st.message_turn_gen.get(&message_id).copied().unwrap_or(0).saturating_add(1);
       st.message_turn_gen.insert(message_id.clone(), next_msg_gen);
       let mut targets = Vec::new();
@@ -5901,7 +8059,7 @@ impl AppManager {
         }
       }
       st.store.group_chats[g_idx].messages[m_idx].status = "stopped".into();
-      st.store.group_chats[g_idx].messages[m_idx].error = Some("已跳过该成员".into());
+      st.store.group_chats[g_idx].messages[m_idx].error = Some("Skipped this member".into());
       targets
     };
     Self::dispatch_stop_to_webviews(app, stop_targets);
@@ -5917,19 +8075,19 @@ impl AppManager {
   ) -> Result<ManagerSnapshot, String> {
     let (member, raw_content, attachments, run_gen, next_msg_gen, cancel_flag, cancel_notify, stop_targets) = {
       let mut st = self.inner.lock().await;
-      let g_idx = st.store.group_chats.iter().position(|g| g.id == group_id).ok_or("未找到群聊")?;
+      let g_idx = st.store.group_chats.iter().position(|g| g.id == group_id).ok_or("Group chat not found")?;
       let m_idx = st.store.group_chats[g_idx]
         .messages
         .iter()
         .position(|m| m.id == message_id && m.role == "assistant")
-        .ok_or("未找到可换号补发的消息")?;
+        .ok_or("No message found that can be resent from another account")?;
       let target_alias = st
         .store
         .accounts
         .iter()
         .find(|a| a.id == target_account_id)
         .map(|a| a.alias.clone())
-        .ok_or("目标 Muse 账号不存在")?;
+        .ok_or("Target Muse account does not exist")?;
       let orig_user = st.store.group_chats[g_idx].messages[..m_idx]
         .iter()
         .rev()
@@ -5939,7 +8097,7 @@ impl AppManager {
       let user_atts = orig_user.as_ref().map(|m| m.attachments.clone()).unwrap_or_default();
       let user_quote = orig_user.as_ref().and_then(|m| m.quote.clone());
       if user_content.is_empty() && user_atts.is_empty() {
-        return Err("缺少原始提问".into());
+        return Err("Missing the original question".into());
       }
       let prompt_text = Self::effective_group_prompt(&user_content, user_quote.as_ref(), !user_atts.is_empty());
       let next_msg_gen = st.message_turn_gen.get(&message_id).copied().unwrap_or(0).saturating_add(1);
@@ -6080,7 +8238,7 @@ impl AppManager {
     else {
       if !self.is_group_run_cancelled(group_id, run_gen, cancel).await {
         for rest in worker_jobs {
-          self.update_msg(app, group_id, &rest.1, Some("error"), None, Some(Some("指挥官派活失败，专家任务已跳过".into())), true).await;
+          self.update_msg(app, group_id, &rest.1, Some("error"), None, Some(Some("Commander assignment failed; expert tasks were skipped".into())), true).await;
         }
       }
       return vec![];
@@ -6198,7 +8356,7 @@ impl AppManager {
           status: "queued".into(),
           targets: vec![],
           error: None,
-          stage_label: Some("指挥官拍板".into()),
+          stage_label: Some("Commander decision".into()),
           hop_depth: 0,
           auto_routed_channel: commander_job.2.clone(),
           attachments: vec![],
@@ -6276,7 +8434,7 @@ impl AppManager {
             status: "queued".into(),
             targets: vec![],
             error: None,
-            stage_label: Some(format!("托管讨论 {round_idx}/{total_rounds}")),
+            stage_label: Some(format!("Moderated discussion {round_idx}/{total_rounds}")),
             hop_depth: 0,
             auto_routed_channel: ch.clone(),
             attachments: vec![],
@@ -6357,7 +8515,7 @@ impl AppManager {
     else {
       if !self.is_group_run_cancelled(group_id, run_gen, cancel).await {
         for rest in jobs.iter().skip(1) {
-          self.update_msg(app, group_id, &rest.1, Some("error"), None, Some(Some("初稿失败，评审已跳过".into())), true).await;
+          self.update_msg(app, group_id, &rest.1, Some("error"), None, Some(Some("Draft failed; review was skipped".into())), true).await;
         }
       }
       return vec![];
@@ -6552,9 +8710,9 @@ impl AppManager {
               targets: vec![],
               error: None,
               stage_label: Some(if relayed_media.is_empty() {
-                format!("A2A 接力 #{}", hop_depth + 1)
+                format!("A2A handoff #{}", hop_depth + 1)
               } else {
-                format!("A2A 媒体接力 #{}", hop_depth + 1)
+                format!("A2A media handoff #{}", hop_depth + 1)
               }),
               hop_depth: hop_depth + 1,
               auto_routed_channel: None,
@@ -6573,10 +8731,10 @@ impl AppManager {
         let media_note = if relayed_media.is_empty() {
           String::new()
         } else {
-          format!("\n[已自动附带前序成员生成的 {} 张图片]", relayed_media.len())
+          format!("\n[Automatically attached {} images generated by previous members]", relayed_media.len())
         };
         let handoff = format!(
-          "前序成员「{}」向你接力：{}\n---\n{}\n---\n原始问题：{}",
+          "Previous member "{}" is handing off to you: {}\n---\n{}\n---\nOriginal question: {}",
           res_m.alias,
           media_note,
           res_reply.chars().take(3200).collect::<String>(),
@@ -6814,7 +8972,7 @@ impl AppManager {
 
     if member.key.kind == "api" || member.key.kind == "cli" {
       let Some(ext) = ext_agent else {
-        self.update_msg_checked(app, group_id, msg_id, expected_msg_gen, Some("error"), None, Some(Some("外部成员已被删除".into())), true).await;
+        self.update_msg_checked(app, group_id, msg_id, expected_msg_gen, Some("error"), None, Some(Some("The external member has been deleted".into())), true).await;
         return None;
       };
       let (tx_partial, mut rx_partial) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -7017,7 +9175,7 @@ impl AppManager {
         if arrived {
           side_chat_confirmed = true;
         } else {
-          side_chat_fail_reason = "未能切回已绑定的专属副聊天室，已阻止发送以免污染主聊天".into();
+          side_chat_fail_reason = "Could not switch back to the bound dedicated side chat; sending was blocked to avoid polluting the main chat".into();
         }
       }
     } else if is_muse_target {
@@ -7029,7 +9187,7 @@ impl AppManager {
         }
         probe = Self::eval_json(&wv, &probe_js).await.unwrap_or(Value::Null);
         if probe.get("loggedOut").and_then(|b| b.as_bool()) == Some(true) {
-          side_chat_fail_reason = "该账号登录态已失效，请前往工作台重新登录".into();
+          side_chat_fail_reason = "This account's sign-in session has expired. Go to the workspace and sign in again".into();
           break;
         }
         if probe.get("hasComposer").and_then(|b| b.as_bool()) == Some(true) {
@@ -7105,7 +9263,7 @@ impl AppManager {
             tokio::time::sleep(Duration::from_millis(700)).await;
           }
           if !side_chat_confirmed {
-            side_chat_fail_reason = "专属副聊天室创建未确认（可能因并发冷启动页面未加载完成），已阻止发送以免污染主聊天，请先预热或点击重试".into();
+            side_chat_fail_reason = "Dedicated side chat creation was not confirmed (the page may not have finished loading during a concurrent cold start); sending was blocked to avoid polluting the main chat. Warm up first or click retry".into();
           }
         }
       }
@@ -7116,11 +9274,11 @@ impl AppManager {
     }
     if is_muse_target && !side_chat_confirmed {
       let err_text = if side_chat_fail_reason.is_empty() {
-        "专属副聊天室隔离校验未通过，已阻止发送以免污染主聊天".to_string()
+        "Dedicated side chat isolation check failed; sending was blocked to avoid polluting the main chat".to_string()
       } else {
         side_chat_fail_reason
       };
-      let fail_status = if err_text.contains("登录态已失效") { "needs_auth" } else { "error" };
+      let fail_status = if err_text.contains("sign-in session has expired") { "needs_auth" } else { "error" };
       self.update_msg_checked(app, group_id, msg_id, expected_msg_gen, Some(fail_status), None, Some(Some(err_text)), true).await;
       return None;
     }
@@ -7150,7 +9308,7 @@ impl AppManager {
     if send_obj.get("ok").and_then(|b| b.as_bool()) != Some(true) {
       let st = send_obj.get("status").and_then(|s| s.as_str()).unwrap_or("error");
       let final_st = if st == "needs_auth" || st == "logged_out" { "needs_auth" } else { "error" };
-      let err = send_obj.get("error").and_then(|s| s.as_str()).unwrap_or("发送失败").to_string();
+      let err = send_obj.get("error").and_then(|s| s.as_str()).unwrap_or("Send failed").to_string();
       self.update_msg_checked(app, group_id, msg_id, expected_msg_gen, Some(final_st), None, Some(Some(err)), true).await;
       return None;
     }
@@ -7338,7 +9496,7 @@ impl AppManager {
               expected_msg_gen,
               Some("error"),
               Some(last_real),
-              Some(Some("成员页面已切离专属聊天室，请切回原聊天室后重试".into())),
+              Some(Some("The member page has navigated away from the dedicated side chat. Switch back to the original chat and retry".into())),
               true,
             )
             .await;
@@ -7373,7 +9531,7 @@ impl AppManager {
         );
         if stall_act == "reconcile_reload" {
           sending_stall_reconcile_done = true;
-          self.update_msg_checked(app, group_id, msg_id, expected_msg_gen, Some("streaming"), Some("疑似卡在传送中，正在重载确认…".into()), None, false).await;
+          self.update_msg_checked(app, group_id, msg_id, expected_msg_gen, Some("streaming"), Some("Possibly stuck sending; reloading to confirm…".into()), None, false).await;
           let target_url = bound_thread_url.clone().or_else(|| Some(wv_url.clone()));
           if let Some(u) = target_url.and_then(|s| Url::parse(&s).ok()) {
             if let Some(entry) = self.inner.lock().await.warm_pool.get_mut(&member.key.id) {
@@ -7412,7 +9570,7 @@ impl AppManager {
             expected_msg_gen,
             Some("error"),
             Some(last_real),
-            Some(Some("消息持续卡在「仍在传送中」（sending_stall_confirmed），请前往该账号页面检查网络后重试".into())),
+            Some(Some("The message remains stuck in "still sending" (sending_stall_confirmed). Go to that account's page, check the network, and retry".into())),
             true,
           )
           .await;
@@ -7447,7 +9605,7 @@ impl AppManager {
             expected_msg_gen,
             Some("error"),
             Some(last_real),
-            Some(Some("消息未能自动触发发送，请前往该账号页面检查输入框或网络后重试".into())),
+            Some(Some("The message could not be sent automatically. Go to that account's page and check the composer or network, then retry".into())),
             true,
           )
           .await;
@@ -7480,7 +9638,7 @@ impl AppManager {
         return Some(final_txt);
       } else {
         let final_st = if state == "needs_auth" { "needs_auth" } else { "error" };
-        let err = p.get("error").and_then(|s| s.as_str()).unwrap_or("回复异常").to_string();
+        let err = p.get("error").and_then(|s| s.as_str()).unwrap_or("Reply error").to_string();
         self.update_msg_checked(app, group_id, msg_id, expected_msg_gen, Some(final_st), Some(last_real), Some(Some(err)), true).await;
         return None;
       }
@@ -7492,7 +9650,7 @@ impl AppManager {
       self.update_msg_checked(app, group_id, msg_id, expected_msg_gen, Some("done"), Some(last_real.clone()), Some(None), true).await;
       return Some(last_real);
     }
-    self.update_msg_checked(app, group_id, msg_id, expected_msg_gen, Some("error"), Some(String::new()), Some(Some("等待回复超时".into())), true).await;
+    self.update_msg_checked(app, group_id, msg_id, expected_msg_gen, Some("error"), Some(String::new()), Some(Some("Timed out waiting for a reply".into())), true).await;
     None
   }
 
@@ -7513,6 +9671,376 @@ impl AppManager {
       f(&mut st.relay_state);
     }
     self.emit_snapshot(app).await;
+  }
+
+  // ---- Mobile Relay Transfer & Skills ----
+
+  /// Validates and starts a mobile-initiated chat Transfer as a background
+  /// job, returning immediately with the job payload. The phone polls
+  /// relay.transferStatus for stage/final updates, because the desktop
+  /// flow (export generation, download, import) runs far longer than one
+  /// RPC timeout. The shared transfer_in_progress guard is claimed here,
+  /// synchronously, so desktop Transfer/Skills cannot interleave.
+  async fn start_relay_transfer(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    params: &Value,
+  ) -> Result<Value, String> {
+    let source_id = params
+      .get("sourceAccountId")
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .trim()
+      .to_string();
+    let target_id = params
+      .get("targetAccountId")
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .trim()
+      .to_string();
+    let payload = {
+      let mut st = self.inner.lock().await;
+      let source = st
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.id == source_id)
+        .cloned()
+        .ok_or_else(|| {
+          "Transfer failed: the source account was not found on your computer. Nothing was switched."
+            .to_string()
+        })?;
+      let target = st
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.id == target_id)
+        .cloned()
+        .ok_or_else(|| {
+          "Transfer failed: the target account was not found on your computer. Nothing was switched."
+            .to_string()
+        })?;
+      if target.id == source.id {
+        return Err(
+          "Transfer failed: choose a different account to transfer this chat to. Nothing was switched."
+            .into(),
+        );
+      }
+      if source.auth_state == "logged_out" {
+        return Err(format!(
+          "Transfer failed: account \"{}\" is signed out on your computer. Sign in to it first; nothing was switched.",
+          source.alias
+        ));
+      }
+      if target.auth_state == "logged_out" {
+        return Err(format!(
+          "Transfer failed: target account \"{}\" is signed out on your computer. Sign in to it first; nothing was switched.",
+          target.alias
+        ));
+      }
+      if st.transfer_in_progress {
+        return Err(
+          "A chat transfer is already in progress on your computer; wait for it to finish before starting another."
+            .into(),
+        );
+      }
+      if st.attach_skills_in_progress {
+        return Err(
+          "Skills are being attached to a chat on your computer; wait for that to finish before starting a transfer."
+            .into(),
+        );
+      }
+      st.transfer_in_progress = true;
+      Self::begin_transfer_job_locked(
+        &mut st,
+        Some(source.id.clone()),
+        &target.id,
+        Some(target.alias.clone()),
+      );
+      Self::transfer_job_json(&st.transfer_job)
+    };
+    let mgr = Arc::clone(self);
+    let app_c = app.clone();
+    tauri::async_runtime::spawn(async move {
+      mgr.run_relay_transfer(app_c, source_id, target_id).await;
+    });
+    Ok(payload)
+  }
+
+  /// Background body of a relay Transfer: bring the source account to the
+  /// desktop foreground first (the desktop flow operates on the active
+  /// account's current chat, which is the chat the phone is showing), then
+  /// run the exact desktop transfer flow with the guard already claimed.
+  async fn run_relay_transfer(
+    self: Arc<Self>,
+    app: AppHandle,
+    source_id: String,
+    target_id: String,
+  ) {
+    let result: Result<Value, String> = async {
+      let (source_alias, needs_select) = {
+        let st = self.inner.lock().await;
+        let alias = st
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.id == source_id)
+          .map(|a| a.alias.clone())
+          .unwrap_or_else(|| "the source account".to_string());
+        let needs = st.active_account_id.as_deref() != Some(source_id.as_str())
+          || !st.warm_pool.contains_key(&source_id);
+        (alias, needs)
+      };
+      if needs_select {
+        Box::pin(self.dispatch(&app, "selectAccount", vec![json!(source_id.clone())])).await?;
+      }
+      self
+        .set_transfer_notice(
+          &app,
+          format!("Transfer: preparing \"{source_alias}\" on your computer…"),
+        )
+        .await;
+      // Give a cold/woken view a bounded chance to finish loading before
+      // the export prompt is injected; the desktop flow's own retries and
+      // errors take over after that.
+      for _ in 0..40 {
+        let ready = self
+          .inner
+          .lock()
+          .await
+          .warm_pool
+          .get(&source_id)
+          .map(|e| e.ready)
+          .unwrap_or(false);
+        if ready {
+          break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+      }
+      let source_open = {
+        let st = self.inner.lock().await;
+        st.active_account_id.as_deref() == Some(source_id.as_str())
+          && st.warm_pool.contains_key(&source_id)
+      };
+      if !source_open {
+        Err(
+          "Transfer failed: the source account view could not be opened on your computer. Nothing was switched."
+            .to_string(),
+        )
+      } else {
+        self
+          .transfer_chat_to_account(&app, &target_id, true)
+          .await
+      }
+    }
+    .await;
+    if let Err(message) = result {
+      // transfer_chat_to_account releases the guard and records failures
+      // once validation has passed; preparation/validation failures land
+      // here with the guard still claimed and the job still running.
+      let mut st = self.inner.lock().await;
+      if st
+        .transfer_job
+        .as_ref()
+        .map(|job| job.status == "running")
+        .unwrap_or(false)
+      {
+        Self::finish_transfer_job_locked(&mut st, "failed", &message);
+        st.notice = Some(message);
+      }
+      st.transfer_in_progress = false;
+      drop(st);
+      self.emit_snapshot(&app).await;
+    }
+  }
+
+  /// Skill Library summary for the phone picker. Content is deliberately
+  /// not sent: attaching happens on the desktop, which already has it.
+  fn relay_skill_summary(sk: &SkillRecord) -> Value {
+    json!({
+      "id": sk.id,
+      "name": sk.name,
+      "slug": sk.slug,
+      "description": sk.description,
+      "category": sk.category,
+      "enabled": sk.enabled,
+      "scope": sk.scope,
+    })
+  }
+
+  async fn relay_skills_payload(&self) -> Value {
+    let st = self.inner.lock().await;
+    json!({
+      "skills": st.store.skills.iter().map(Self::relay_skill_summary).collect::<Vec<_>>(),
+    })
+  }
+
+  /// Imports one skill file picked on the phone into the desktop Skill
+  /// Library, using the same parser and slug-upsert as the desktop
+  /// "Import SKILL.md" action, then returns the refreshed library.
+  async fn import_relay_skill(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    params: &Value,
+  ) -> Result<Value, String> {
+    let filename = params
+      .get("filename")
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .trim()
+      .to_string();
+    let content = params
+      .get("content")
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .to_string();
+    let lower = filename.to_ascii_lowercase();
+    if !(lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".txt")) {
+      return Err("Choose a SKILL.md (or .md / .markdown / .txt) skill file to import.".into());
+    }
+    if content.trim().is_empty() {
+      return Err("That skill file is empty.".into());
+    }
+    if content.chars().count() > 256 * 1024 {
+      return Err("That skill file is larger than 256 KB; trim it before importing.".into());
+    }
+    let base = filename
+      .rsplit(['/', '\\'])
+      .next()
+      .unwrap_or("")
+      .to_string();
+    let stem = base
+      .rsplit_once('.')
+      .map(|(stem, _)| stem.to_string())
+      .unwrap_or_else(|| base.clone());
+    let fallback_name = if stem.is_empty() || stem.eq_ignore_ascii_case("skill") {
+      "Imported skill".to_string()
+    } else {
+      stem
+    };
+    let rec = parse_skill_markdown(&content, &fallback_name, None);
+    if rec.content.trim().is_empty() {
+      return Err(format!(
+        "Skill \"{}\" is missing its instruction body.",
+        rec.name
+      ));
+    }
+    let skill_json = Self::relay_skill_summary(&rec);
+    let rec_name = rec.name.clone();
+    {
+      let mut st = self.inner.lock().await;
+      if let Some(idx) = st.store.skills.iter().position(|s| s.slug == rec.slug) {
+        st.store.skills[idx] = rec;
+      } else {
+        st.store.skills.insert(0, rec);
+      }
+      st.notice = Some(format!(
+        "Imported SKILL.md file from mobile: \"{rec_name}\""
+      ));
+    }
+    self.sync_plugins_to_all(app).await;
+    let _ = self.persist_and_emit(app).await;
+    let mut payload = self.relay_skills_payload().await;
+    if let Some(obj) = payload.as_object_mut() {
+      obj.insert("ok".into(), json!(true));
+      obj.insert("imported".into(), json!(1));
+      obj.insert("skill".into(), skill_json);
+    }
+    Ok(payload)
+  }
+
+  /// Attaches library skills to the chat the phone is showing. The desktop
+  /// attach flow operates on the active account, so the requested account
+  /// is brought to the desktop foreground first when needed.
+  async fn attach_relay_skills(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    params: &Value,
+  ) -> Result<Value, String> {
+    let account_id = params
+      .get("accountId")
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .trim()
+      .to_string();
+    let raw_ids = params
+      .get("skillIds")
+      .and_then(|v| v.as_array())
+      .cloned()
+      .unwrap_or_default();
+    let mut ids: Vec<String> = Vec::new();
+    for raw in &raw_ids {
+      let id = raw
+        .as_str()
+        .ok_or_else(|| "Skill IDs must be strings.".to_string())?
+        .trim()
+        .to_string();
+      if !id.is_empty() && !ids.contains(&id) {
+        ids.push(id);
+      }
+    }
+    if ids.is_empty() {
+      return Err("Select at least one skill to attach.".into());
+    }
+    if ids.len() > MAX_SKILLS_PER_ATTACH {
+      return Err(format!(
+        "Attach at most {MAX_SKILLS_PER_ATTACH} skills at a time (you selected {}).",
+        ids.len()
+      ));
+    }
+    let needs_select = {
+      let st = self.inner.lock().await;
+      let account = st
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| "Account not found on your computer. Refresh and try again.".to_string())?;
+      if account.auth_state == "logged_out" {
+        return Err(format!(
+          "Account \"{}\" is signed out on your computer. Sign in to it first, then attach skills.",
+          account.alias
+        ));
+      }
+      if st.transfer_in_progress {
+        return Err(
+          "A chat transfer is in progress on your computer; wait for it to finish before attaching skills."
+            .into(),
+        );
+      }
+      if st.attach_skills_in_progress {
+        return Err(
+          "Skills are already being attached on your computer; wait for that to finish first."
+            .into(),
+        );
+      }
+      st.active_account_id.as_deref() != Some(account_id.as_str())
+        || !st.warm_pool.contains_key(&account_id)
+    };
+    if needs_select {
+      Box::pin(self.dispatch(app, "selectAccount", vec![json!(account_id.clone())])).await?;
+    }
+    for _ in 0..40 {
+      let ready = self
+        .inner
+        .lock()
+        .await
+        .warm_pool
+        .get(&account_id)
+        .map(|e| e.ready)
+        .unwrap_or(false);
+      if ready {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let mut result = self
+      .attach_skills_to_active_chat(app, &json!(ids))
+      .await?;
+    if let Some(obj) = result.as_object_mut() {
+      obj.insert("accountId".into(), json!(account_id));
+    }
+    Ok(result)
   }
 
   pub async fn handle_relay_rpc(
@@ -7599,7 +10127,7 @@ impl AppManager {
       }
 
       "relay.getChat" => {
-        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?;
         let label = self.ensure_account_view(app, acc_id, false).await?;
         for _ in 0..24 {
           let ready = self.inner.lock().await.warm_pool.get(acc_id).map(|e| e.ready).unwrap_or(false);
@@ -7608,7 +10136,7 @@ impl AppManager {
           }
           tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        let wv = app.get_webview(&label).ok_or("账号视图不可用")?;
+        let wv = app.get_webview(&label).ok_or("Account view is unavailable")?;
         let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
         let mut obj = json!({});
         for attempt in 0..6 {
@@ -7646,9 +10174,9 @@ impl AppManager {
       }
 
       "relay.loadEarlierChat" => {
-        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?;
         let label = self.ensure_account_view(app, acc_id, false).await?;
-        let wv = app.get_webview(&label).ok_or("账号视图不可用")?;
+        let wv = app.get_webview(&label).ok_or("Account view is unavailable")?;
         let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
         let _ = Self::eval_json(&wv, muse_scripts::RELAY_SCROLL_EARLIER_JS).await;
         tokio::time::sleep(Duration::from_millis(700)).await;
@@ -7676,7 +10204,7 @@ impl AppManager {
       }
 
       "relay.sendChat" => {
-        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?;
         let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
         let raw_atts: Vec<GroupChatAttachment> = params
           .get("attachments")
@@ -7684,19 +10212,19 @@ impl AppManager {
           .unwrap_or_default();
         let attachments = Self::validate_group_attachments(raw_atts);
         if text.is_empty() && attachments.is_empty() {
-          return Err("消息内容不能为空".into());
+          return Err("Message content must not be empty".into());
         }
         let label = self.ensure_account_view(app, acc_id, false).await?;
-        let wv = app.get_webview(&label).ok_or("账号视图不可用")?;
+        let wv = app.get_webview(&label).ok_or("Account view is unavailable")?;
         let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
         let overrides = self.inner.lock().await.store.site_adapter_overrides.clone();
         let host = wv.url().ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "muse.ai".into());
         let adapter = resolve_adapter_for_host(&overrides, &host);
         let job_id = format!("relay_{}", &uuid::Uuid::new_v4().to_string()[..8]);
-        let prompt_to_send = if text.is_empty() { "请查看这张图片。" } else { text };
+        let prompt_to_send = if text.is_empty() { "Please view this image." } else { text };
         let send_js = muse_scripts::build_group_send_js(&adapter, &job_id, prompt_to_send, &attachments);
         let mut ok_sent = false;
-        let mut last_err = "发送失败，请确认账号已登录且页面加载完成".to_string();
+        let mut last_err = "Send failed. Make sure the account is signed in and the page has finished loading".to_string();
         for attempt in 0..8 {
           if let Some(v) = Self::eval_json(&wv, &send_js).await {
             if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
@@ -7726,7 +10254,7 @@ impl AppManager {
       }
 
       "relay.newChat" => {
-        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?;
         let label = self.ensure_account_view(app, acc_id, false).await?;
         if let Some(wv) = app.get_webview(&label) {
           let _ = wv.navigate(Url::parse("https://muse.ai/").unwrap());
@@ -7735,9 +10263,9 @@ impl AppManager {
       }
 
       "relay.listThreads" => {
-        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?;
         let label = self.ensure_account_view(app, acc_id, false).await?;
-        let wv = app.get_webview(&label).ok_or("账号视图不可用")?;
+        let wv = app.get_webview(&label).ok_or("Account view is unavailable")?;
         let mut obj = Self::eval_json(&wv, muse_scripts::RELAY_LIST_THREADS_JS)
           .await
           .unwrap_or_else(|| json!({}));
@@ -7777,9 +10305,9 @@ impl AppManager {
       }
 
       "relay.listSpaces" => {
-        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?;
         let wv_label = self.ensure_account_view(app, acc_id, false).await?;
-        let wv = app.get_webview(&wv_label).ok_or("账号视图不可用")?;
+        let wv = app.get_webview(&wv_label).ok_or("Account view is unavailable")?;
         let mut obj = Self::eval_json(&wv, muse_scripts::RELAY_LIST_THREADS_JS)
           .await
           .unwrap_or_else(|| json!({}));
@@ -7815,7 +10343,7 @@ impl AppManager {
         let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
         Ok(json!({
           "accountId": acc_id,
-          "title": obj.get("title").and_then(|v| v.as_str()).unwrap_or("空间"),
+          "title": obj.get("title").and_then(|v| v.as_str()).unwrap_or("Space"),
           "url": obj.get("url").and_then(|v| v.as_str()).unwrap_or(&url_str),
           "spaces": obj.get("spaces").cloned().unwrap_or_else(|| json!([])),
           "items": view_obj.get("items").cloned().unwrap_or_else(|| json!([])),
@@ -7828,11 +10356,11 @@ impl AppManager {
       }
 
       "relay.openSpace" => {
-        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?;
         let href = params.get("href").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
         let label_txt = params.get("label").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
         let wv_label = self.ensure_account_view(app, acc_id, false).await?;
-        let wv = app.get_webview(&wv_label).ok_or("账号视图不可用")?;
+        let wv = app.get_webview(&wv_label).ok_or("Account view is unavailable")?;
         if href.is_some() || label_txt.is_some() {
           let click_js = muse_scripts::build_relay_click_item_js(href, label_txt);
           let mut ok_click = Self::eval_json(&wv, &click_js)
@@ -7890,7 +10418,7 @@ impl AppManager {
         let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
         let title_str = label_txt
           .or_else(|| view_obj.get("title").and_then(|v| v.as_str()))
-          .unwrap_or("空间");
+          .unwrap_or("Space");
         let summary_str = html_obj
           .get("summaryText")
           .and_then(|v| v.as_str())
@@ -7927,10 +10455,10 @@ impl AppManager {
       }
 
       "relay.interactSpace" => {
-        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?;
         let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("refresh").to_lowercase();
         let wv_label = self.ensure_account_view(app, acc_id, false).await?;
-        let wv = app.get_webview(&wv_label).ok_or("账号视图不可用")?;
+        let wv = app.get_webview(&wv_label).ok_or("Account view is unavailable")?;
         let crop = params.get("cropRect");
         let cx = crop.and_then(|c| c.get("x")).and_then(|v| v.as_f64()).unwrap_or(0.0);
         let cy = crop.and_then(|c| c.get("y")).and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -7971,7 +10499,7 @@ impl AppManager {
           .and_then(|v| v.as_str())
           .filter(|s| !s.trim().is_empty())
           .or_else(|| view_obj.get("title").and_then(|v| v.as_str()))
-          .unwrap_or("空间");
+          .unwrap_or("Space");
         let summary_str = html_obj
           .get("summaryText")
           .and_then(|v| v.as_str())
@@ -8008,11 +10536,11 @@ impl AppManager {
       }
 
       "relay.selectThread" => {
-        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?;
         let href = params.get("href").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
         let label_txt = params.get("label").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
         let wv_label = self.ensure_account_view(app, acc_id, false).await?;
-        let wv = app.get_webview(&wv_label).ok_or("账号视图不可用")?;
+        let wv = app.get_webview(&wv_label).ok_or("Account view is unavailable")?;
         let prev_url = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
         let click_js = muse_scripts::build_relay_click_item_js(href, label_txt);
         let mut ok_click = Self::eval_json(&wv, &click_js)
@@ -8066,7 +10594,7 @@ impl AppManager {
       }
 
       "relay.navigateSection" => {
-        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?;
         let section = params.get("section").and_then(|v| v.as_str()).unwrap_or("spaces").to_lowercase();
         let custom_url = params.get("url").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
         let click_label = params.get("clickLabel").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
@@ -8084,7 +10612,7 @@ impl AppManager {
         }
 
         let wv_label = self.ensure_account_view(app, acc_id, false).await?;
-        let wv = app.get_webview(&wv_label).ok_or("账号视图不可用")?;
+        let wv = app.get_webview(&wv_label).ok_or("Account view is unavailable")?;
         let cur_url = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
         match section.as_str() {
           "reload" => {
@@ -8110,7 +10638,7 @@ impl AppManager {
             if let Some(op) = Self::eval_json(&wv, muse_scripts::RELAY_OPEN_MUSE_SETTINGS_JS).await {
               if op.get("needsSecondClick").and_then(|v| v.as_bool()) == Some(true) {
                 tokio::time::sleep(Duration::from_millis(420)).await;
-                let ok1 = Self::eval_json(&wv, &muse_scripts::build_relay_click_item_js(None, Some("设置")))
+                let ok1 = Self::eval_json(&wv, &muse_scripts::build_relay_click_item_js(None, Some("Settings")))
                   .await
                   .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
                   .unwrap_or(false);
@@ -8158,14 +10686,14 @@ impl AppManager {
       }
 
       "relay.approvePending" => {
-        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?;
         let decision = params
           .get("decision")
           .and_then(|v| v.as_str())
           .map(|s| if s.eq_ignore_ascii_case("deny") { "deny" } else { "allow" })
           .unwrap_or("allow");
         let label = self.ensure_account_view(app, acc_id, false).await?;
-        let wv = app.get_webview(&label).ok_or("账号视图不可用")?;
+        let wv = app.get_webview(&label).ok_or("Account view is unavailable")?;
         let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
         let js = muse_scripts::build_relay_approve_pending_js(decision);
         let obj = Self::eval_json(&wv, &js)
@@ -8182,7 +10710,7 @@ impl AppManager {
       }
 
       "relay.stopGeneration" => {
-        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?;
         let label = self
           .inner
           .lock()
@@ -8228,7 +10756,7 @@ impl AppManager {
           });
           cands.into_iter().next().or_else(|| st.store.accounts.first().cloned())
         }
-        .ok_or("暂无可用账号")?;
+        .ok_or("No account is available")?;
 
         if handoff {
           if let Some(src_id) = current_id {
@@ -8241,14 +10769,14 @@ impl AppManager {
                     let tail: Vec<String> = arr[start..]
                       .iter()
                       .map(|m| {
-                        let role = if m.get("role").and_then(|v| v.as_str()) == Some("user") { "用户" } else { "Muse" };
+                        let role = if m.get("role").and_then(|v| v.as_str()) == Some("user") { "User" } else { "Muse" };
                         let txt: String = m.get("content").and_then(|v| v.as_str()).unwrap_or("").chars().take(600).collect();
                         format!("[{role}] {txt}")
                       })
                       .collect();
                     if !tail.is_empty() {
                       let prompt = format!(
-                        "以下是我在上一个账号刚聊到一半的对话背景，请直接衔接继续：\n\n{}\n\n请先确认已理解上下文，准备继续下一步。",
+                        "Below is the conversation background I was in the middle of on the previous account. Please pick it up and continue directly:\n\n{}\n\nFirst confirm that you understand the context and are ready for the next step.",
                         tail.join("\n")
                       );
                       if let Ok(dest_lbl) = self.ensure_account_view(app, &best.id, false).await {
@@ -8270,9 +10798,9 @@ impl AppManager {
       }
 
       "relay.getGroup" => {
-        let gid = params.get("groupId").and_then(|v| v.as_str()).ok_or("缺少 groupId")?;
+        let gid = params.get("groupId").and_then(|v| v.as_str()).ok_or("Missing groupId")?;
         let st = self.inner.lock().await;
-        let g = st.store.group_chats.iter().find(|x| x.id == gid).ok_or("群聊不存在")?;
+        let g = st.store.group_chats.iter().find(|x| x.id == gid).ok_or("Group chat does not exist")?;
         let members: Vec<Value> = g
           .members
           .iter()
@@ -8312,10 +10840,10 @@ impl AppManager {
       }
 
       "relay.sendGroup" => {
-        let gid = params.get("groupId").and_then(|v| v.as_str()).ok_or("缺少 groupId")?;
+        let gid = params.get("groupId").and_then(|v| v.as_str()).ok_or("Missing groupId")?;
         let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
         if text.is_empty() {
-          return Err("消息内容不能为空".into());
+          return Err("Message content must not be empty".into());
         }
         let payload = json!({ "groupId": gid, "content": text });
         let _ = Box::pin(self.dispatch(app, "sendGroupMessage", vec![payload])).await?;
@@ -8330,8 +10858,2600 @@ impl AppManager {
         Ok(json!({ "ok": true }))
       }
 
-      _ => Err(format!("未知 Relay 指令：{method}")),
+      "relay.transferChat" => {
+        // Starts the transfer as a background job and returns at once;
+        // the phone polls relay.transferStatus (see start_relay_transfer).
+        self.start_relay_transfer(app, &params).await
+      }
+
+      "relay.transferStatus" => {
+        let st = self.inner.lock().await;
+        Ok(Self::transfer_job_json(&st.transfer_job))
+      }
+
+      "relay.listSkills" => Ok(self.relay_skills_payload().await),
+
+      "relay.importSkill" => self.import_relay_skill(app, &params).await,
+
+      "relay.attachSkills" => self.attach_relay_skills(app, &params).await,
+
+      "relay.networkList" => {
+        let st = self.inner.lock().await;
+        Ok(json!({
+          "projects": st
+            .store
+            .network_projects
+            .iter()
+            .map(Self::network_summary_json)
+            .collect::<Vec<_>>()
+        }))
+      }
+
+      "relay.networkGet" => {
+        let pid = params
+          .get("projectId")
+          .and_then(|v| v.as_str())
+          .ok_or("Missing projectId.")?;
+        let project = self
+          .network_project_clone(pid)
+          .await
+          .ok_or("Project not found on your computer. Refresh and try again.")?;
+        Ok(json!({ "project": serde_json::to_value(project).unwrap_or(Value::Null) }))
+      }
+
+      "relay.networkSave" => {
+        let raw = params.get("project").cloned().ok_or("Missing project payload.")?;
+        let project: NetworkProject = serde_json::from_value(raw)
+          .map_err(|e| format!("Invalid project payload: {e}"))?;
+        let saved = self.save_network_project(app, project).await?;
+        Ok(json!({ "project": serde_json::to_value(saved).unwrap_or(Value::Null) }))
+      }
+
+      "relay.networkDelete" => {
+        let pid = params
+          .get("projectId")
+          .and_then(|v| v.as_str())
+          .ok_or("Missing projectId.")?
+          .to_string();
+        self.delete_network_project(app, &pid).await?;
+        Ok(json!({ "ok": true }))
+      }
+
+      "relay.networkRun" => {
+        let pid = params
+          .get("projectId")
+          .and_then(|v| v.as_str())
+          .ok_or("Missing projectId.")?
+          .to_string();
+        let project = self.start_network_run(app, &pid).await?;
+        Ok(json!({ "project": serde_json::to_value(project).unwrap_or(Value::Null) }))
+      }
+
+      "relay.networkPlan" => {
+        let pid = params
+          .get("projectId")
+          .and_then(|v| v.as_str())
+          .ok_or("Missing projectId.")?
+          .to_string();
+        let project = self.start_network_plan(app, &pid).await?;
+        Ok(json!({ "project": serde_json::to_value(project).unwrap_or(Value::Null) }))
+      }
+
+      "relay.networkControl" => {
+        let pid = params
+          .get("projectId")
+          .and_then(|v| v.as_str())
+          .ok_or("Missing projectId.")?
+          .to_string();
+        let action = params
+          .get("action")
+          .and_then(|v| v.as_str())
+          .ok_or("Missing action.")?
+          .to_string();
+        let task_id = params
+          .get("taskId")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .to_string();
+        let account_id = params
+          .get("accountId")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .to_string();
+        let project = self
+          .control_network_project(app, &pid, &action, &task_id, &account_id)
+          .await?;
+        Ok(json!({ "project": serde_json::to_value(project).unwrap_or(Value::Null) }))
+      }
+
+      _ => Err(format!("Unknown Relay command: {method}")),
     }
+  }
+
+  // ---- Muse Network (multi-account project teams) ----
+  //
+  // One engine serves both the desktop renderer bridge and the mobile
+  // relay RPCs (relay.network*). It reuses the group-chat machinery:
+  // busy-member retention + per-account turn serialization
+  // (in_flight_group_counts / active_member_turns), the dedicated
+  // side-chat thread probe/new/return scripts and group_thread binding
+  // rules, quota evaluation, the skill-file upload injection with content
+  // fallback, and RELAY_READ_CHAT_JS working detection + reply capture.
+  // Prompt wording and validation mirror src/shared/network.ts and the
+  // macOS engine; keep in sync. Result capture is text only.
+
+  fn network_log_locked(st: &mut InnerState, project_id: &str, message: &str) {
+    if let Some(p) = st.store.network_projects.iter_mut().find(|p| p.id == project_id) {
+      p.activity_log.push(NetworkActivityEntry {
+        at_ms: now_ms(),
+        message: message.chars().take(1000).collect(),
+      });
+      if p.activity_log.len() > 200 {
+        let excess = p.activity_log.len() - 200;
+        p.activity_log.drain(0..excess);
+      }
+      p.updated_at_ms = now_ms();
+    }
+  }
+
+  async fn network_project_clone(&self, project_id: &str) -> Option<NetworkProject> {
+    let st = self.inner.lock().await;
+    st.store
+      .network_projects
+      .iter()
+      .find(|p| p.id == project_id)
+      .cloned()
+  }
+
+  /// Sanitizes a project payload the same way normalizeNetworkProject in
+  /// src/shared/network.ts does (caps, dedupe, dangling deps pruned).
+  fn normalize_network_project_locked(st: &InnerState, raw: NetworkProject) -> NetworkProject {
+    let mut p = raw;
+    p.id = p.id.trim().to_string();
+    if p.id.is_empty() {
+      p.id = uuid::Uuid::new_v4().to_string();
+    }
+    p.name = p.name.trim().chars().take(200).collect();
+    if p.name.is_empty() {
+      p.name = "Untitled project".into();
+    }
+    p.goal = p.goal.trim().chars().take(20000).collect();
+    if !["draft", "ready", "running", "paused", "done", "failed", "cancelled"]
+      .contains(&p.status.as_str())
+    {
+      p.status = "draft".into();
+    }
+    let mut seen_accounts: HashSet<String> = HashSet::new();
+    p.members.retain_mut(|m| {
+      m.account_id = m.account_id.trim().to_string();
+      if m.account_id.is_empty() || !seen_accounts.insert(m.account_id.clone()) {
+        return false;
+      }
+      m.alias = m.alias.trim().chars().take(120).collect();
+      if m.alias.is_empty() {
+        m.alias = st
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.id == m.account_id)
+          .map(|a| a.alias.clone())
+          .unwrap_or_else(|| m.account_id.clone());
+      }
+      m.responsibility = m.responsibility.trim().chars().take(2000).collect();
+      if !["worker", "integrator", "coordinator"].contains(&m.role.as_str()) {
+        m.role = "worker".into();
+      }
+      let mut seen: HashSet<String> = HashSet::new();
+      m.skill_ids.retain(|sid| !sid.is_empty() && seen.insert(sid.clone()));
+      m.skill_ids.truncate(8);
+      true
+    });
+    p.members.truncate(12);
+    let task_ids: HashSet<String> = p.tasks.iter().map(|t| t.id.clone()).collect();
+    let mut seen_tasks: HashSet<String> = HashSet::new();
+    p.tasks.retain_mut(|t| {
+      t.id = t.id.trim().to_string();
+      if t.id.is_empty() {
+        t.id = uuid::Uuid::new_v4().to_string();
+      }
+      if !seen_tasks.insert(t.id.clone()) {
+        return false;
+      }
+      t.title = t.title.trim().chars().take(300).collect();
+      t.instructions = t.instructions.trim().chars().take(20000).collect();
+      let own_id = t.id.clone();
+      t.depends_on
+        .retain(|dep| dep != &own_id && task_ids.contains(dep));
+      if !["pending", "running", "done", "failed", "blocked"].contains(&t.status.as_str()) {
+        t.status = "pending".into();
+      }
+      let mut seen: HashSet<String> = HashSet::new();
+      t.skill_ids.retain(|sid| !sid.is_empty() && seen.insert(sid.clone()));
+      t.skill_ids.truncate(8);
+      true
+    });
+    p.tasks.truncate(60);
+    if p.activity_log.len() > 200 {
+      let excess = p.activity_log.len() - 200;
+      p.activity_log.drain(0..excess);
+    }
+    p
+  }
+
+  fn network_dependency_cycle(tasks: &[NetworkTask]) -> Vec<String> {
+    fn visit(
+      id: &str,
+      by_id: &HashMap<String, &NetworkTask>,
+      state: &mut HashMap<String, &'static str>,
+      stack: &mut Vec<String>,
+    ) -> Vec<String> {
+      match state.get(id).copied() {
+        Some("done") => return Vec::new(),
+        Some("visiting") => {
+          if let Some(start) = stack.iter().position(|x| x == id) {
+            let mut cycle = stack[start..].to_vec();
+            cycle.push(id.to_string());
+            return cycle;
+          }
+          return vec![id.to_string()];
+        }
+        _ => {}
+      }
+      let Some(task) = by_id.get(id) else {
+        return Vec::new();
+      };
+      state.insert(id.to_string(), "visiting");
+      stack.push(id.to_string());
+      for dep in &task.depends_on {
+        let found = visit(dep, by_id, state, stack);
+        if !found.is_empty() {
+          return found;
+        }
+      }
+      stack.pop();
+      state.insert(id.to_string(), "done");
+      Vec::new()
+    }
+    let by_id: HashMap<String, &NetworkTask> =
+      tasks.iter().map(|t| (t.id.clone(), t)).collect();
+    let mut state: HashMap<String, &'static str> = HashMap::new();
+    let mut stack: Vec<String> = Vec::new();
+    for task in tasks {
+      let found = visit(&task.id, &by_id, &mut state, &mut stack);
+      if !found.is_empty() {
+        return found;
+      }
+    }
+    Vec::new()
+  }
+
+  /// Mirrors validateNetworkProject in src/shared/network.ts.
+  fn validate_network_project_locked(
+    st: &InnerState,
+    p: &NetworkProject,
+    for_run: bool,
+    for_plan: bool,
+  ) -> Vec<String> {
+    let mut errors: Vec<String> = Vec::new();
+    if p.name.trim().is_empty() {
+      errors.push("Give the project a name.".into());
+    }
+    if (for_run || for_plan) && p.goal.trim().is_empty() {
+      errors.push("Describe the project goal/brief first.".into());
+    }
+    if (for_run || for_plan) && p.members.is_empty() {
+      errors.push("Add at least one member account to the team.".into());
+    }
+    let integrators = p.members.iter().filter(|m| m.role == "integrator").count();
+    let coordinators = p.members.iter().filter(|m| m.role == "coordinator").count();
+    if integrators > 1 {
+      errors.push(
+        "Choose exactly one integrator; the others should be workers or the coordinator.".into(),
+      );
+    }
+    if coordinators > 1 {
+      errors.push("Choose at most one coordinator.".into());
+    }
+    if for_run && integrators != 1 {
+      errors.push(
+        "Choose one integrator member to combine everyone's work before running.".into(),
+      );
+    }
+    if for_plan && coordinators != 1 {
+      errors.push("Choose one coordinator member to propose the task breakdown first.".into());
+    }
+    for member in &p.members {
+      if !st.store.accounts.iter().any(|a| a.id == member.account_id) {
+        errors.push(format!(
+          "Member account {} no longer exists.",
+          if member.alias.is_empty() {
+            &member.account_id
+          } else {
+            &member.alias
+          }
+        ));
+      }
+    }
+    let member_ids: HashSet<&str> = p.members.iter().map(|m| m.account_id.as_str()).collect();
+    if for_run && p.tasks.is_empty() {
+      errors.push("Add at least one task (or use Auto-plan) before running.".into());
+    }
+    for task in &p.tasks {
+      let label = if task.title.is_empty() {
+        "Untitled task"
+      } else {
+        &task.title
+      };
+      if task.title.is_empty() {
+        errors.push("Every task needs a title.".into());
+      }
+      if for_run && task.instructions.is_empty() {
+        errors.push(format!("Task \"{label}\" needs instructions."));
+      }
+      if !member_ids.contains(task.assignee_account_id.as_str()) {
+        errors.push(format!("Task \"{label}\" is not assigned to a team member."));
+      }
+    }
+    let cycle = Self::network_dependency_cycle(&p.tasks);
+    if !cycle.is_empty() {
+      let titles: Vec<String> = cycle
+        .iter()
+        .map(|id| {
+          p.tasks
+            .iter()
+            .find(|t| &t.id == id)
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| id.clone())
+        })
+        .collect();
+      errors.push(format!(
+        "Task dependencies form a cycle: {}. Remove one dependency.",
+        titles.join(" -> ")
+      ));
+    }
+    errors
+  }
+
+  fn network_quota_warning_locked(
+    st: &InnerState,
+    member: &NetworkMember,
+  ) -> Option<(bool, String)> {
+    let Some(acc) = st.store.accounts.iter().find(|a| a.id == member.account_id) else {
+      return Some((true, format!("{}: account no longer exists.", member.alias)));
+    };
+    if acc.auth_state == "logged_out" {
+      return Some((
+        true,
+        format!(
+          "{} is signed out. Sign in to that account, then retry its tasks.",
+          member.alias
+        ),
+      ));
+    }
+    let quota = evaluate_account_quota(acc);
+    if quota.depleted {
+      return Some((
+        true,
+        format!(
+          "{} is out of quota. Reassign its tasks or wait for quota to reset, then retry.",
+          member.alias
+        ),
+      ));
+    }
+    if !quota.sticky_ok || quota.effective_used_percent >= 85 {
+      return Some((
+        false,
+        format!(
+          "{} is low on quota ({}% used); long tasks may not finish.",
+          member.alias, quota.effective_used_percent
+        ),
+      ));
+    }
+    None
+  }
+
+  /// Create/update a project. While a run is active (running/paused) the
+  /// engine owns status/finalResult/activity and each existing task's
+  /// status/result/error, so a stale editor save can never overwrite
+  /// captured results; structural edits still apply to pending work.
+  async fn save_network_project(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw: NetworkProject,
+  ) -> Result<NetworkProject, String> {
+    let saved = {
+      let mut st = self.inner.lock().await;
+      let mut p = Self::normalize_network_project_locked(&st, raw);
+      let errors = Self::validate_network_project_locked(&st, &p, false, false);
+      if !errors.is_empty() {
+        return Err(errors.join(" "));
+      }
+      if let Some(idx) = st.store.network_projects.iter().position(|x| x.id == p.id) {
+        let existing = st.store.network_projects[idx].clone();
+        p.created_at_ms = existing.created_at_ms;
+        if existing.status == "running" || existing.status == "paused" {
+          p.status = existing.status.clone();
+          p.final_result = existing.final_result.clone();
+          p.activity_log = existing.activity_log.clone();
+          for task in p.tasks.iter_mut() {
+            if let Some(old) = existing.tasks.iter().find(|t| t.id == task.id) {
+              task.status = old.status.clone();
+              task.result = old.result.clone();
+              task.error = old.error.clone();
+            } else {
+              task.status = "pending".into();
+              task.result = String::new();
+              task.error = String::new();
+            }
+          }
+        }
+        p.updated_at_ms = now_ms();
+        st.store.network_projects[idx] = p.clone();
+      } else {
+        if p.created_at_ms <= 0 {
+          p.created_at_ms = now_ms();
+        }
+        p.updated_at_ms = now_ms();
+        if p.activity_log.is_empty() {
+          p.activity_log.push(NetworkActivityEntry {
+            at_ms: now_ms(),
+            message: "Project created.".into(),
+          });
+        }
+        st.store.network_projects.push(p.clone());
+      }
+      p
+    };
+    self.persist_and_emit(app).await;
+    Ok(saved)
+  }
+
+  async fn delete_network_project(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    project_id: &str,
+  ) -> Result<(), String> {
+    {
+      let mut st = self.inner.lock().await;
+      let Some(idx) = st
+        .store
+        .network_projects
+        .iter()
+        .position(|p| p.id == project_id)
+      else {
+        return Err("Project not found.".into());
+      };
+      if st.network_running_projects.contains(project_id)
+        || st.store.network_projects[idx].status == "running"
+      {
+        return Err("Cancel the run before deleting this project.".into());
+      }
+      st.store.network_projects.remove(idx);
+      st.store.network_thread_bindings.remove(project_id);
+      st.store.network_integration_task_ids.remove(project_id);
+    }
+    self.persist_and_emit(app).await;
+    Ok(())
+  }
+
+  /// Ensures the synthetic integration task exists, is assigned to the
+  /// integrator, and depends on every other task. It is a real board task
+  /// so retry/reassign work on it; its result becomes finalResult.
+  fn ensure_network_integration_task_locked(st: &mut InnerState, project_id: &str) {
+    let Some(idx) = st
+      .store
+      .network_projects
+      .iter()
+      .position(|p| p.id == project_id)
+    else {
+      return;
+    };
+    let Some(integrator_id) = st.store.network_projects[idx]
+      .members
+      .iter()
+      .find(|m| m.role == "integrator")
+      .map(|m| m.account_id.clone())
+    else {
+      return;
+    };
+    let integration_id = st
+      .store
+      .network_integration_task_ids
+      .get(project_id)
+      .cloned();
+    let worker_ids: Vec<String> = st.store.network_projects[idx]
+      .tasks
+      .iter()
+      .filter(|t| Some(&t.id) != integration_id.as_ref())
+      .map(|t| t.id.clone())
+      .collect();
+    if let Some(existing_id) = integration_id {
+      let mut completed_result: Option<String> = None;
+      if let Some(task) = st.store.network_projects[idx]
+        .tasks
+        .iter_mut()
+        .find(|t| t.id == existing_id)
+      {
+        task.assignee_account_id = integrator_id;
+        task.depends_on = worker_ids;
+        if task.status == "done" {
+          completed_result = Some(task.result.clone());
+        }
+      }
+      if let Some(result) = completed_result {
+        if st.store.network_projects[idx].final_result.is_empty() {
+          st.store.network_projects[idx].final_result = result;
+        }
+        return;
+      }
+      if st.store.network_projects[idx]
+        .tasks
+        .iter()
+        .any(|t| t.id == existing_id)
+      {
+        return;
+      }
+    }
+    let task_id = uuid::Uuid::new_v4().to_string();
+    st.store.network_projects[idx].tasks.push(NetworkTask {
+      id: task_id.clone(),
+      title: "Integration: combine team outputs".into(),
+      instructions:
+        "Integrate all team outputs into one final, complete result that fulfills the project goal."
+          .into(),
+      assignee_account_id: integrator_id,
+      depends_on: worker_ids,
+      status: "pending".into(),
+      result: String::new(),
+      error: String::new(),
+      skill_ids: Vec::new(),
+    });
+    st.store
+      .network_integration_task_ids
+      .insert(project_id.to_string(), task_id);
+  }
+
+  async fn start_network_run(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    project_id: &str,
+  ) -> Result<NetworkProject, String> {
+    let (project, spawn_engine) = {
+      let mut st = self.inner.lock().await;
+      let Some(p) = st
+        .store
+        .network_projects
+        .iter()
+        .find(|p| p.id == project_id)
+        .cloned()
+      else {
+        return Err("Project not found.".into());
+      };
+      let errors = Self::validate_network_project_locked(&st, &p, true, false);
+      if !errors.is_empty() {
+        return Err(errors.join(" "));
+      }
+      if st.network_running_projects.contains(project_id) {
+        if p.status == "paused" {
+          if let Some(proj) = st
+            .store
+            .network_projects
+            .iter_mut()
+            .find(|x| x.id == project_id)
+          {
+            proj.status = "running".into();
+          }
+          Self::network_log_locked(&mut st, project_id, "Run resumed.");
+        }
+        let current = st
+          .store
+          .network_projects
+          .iter()
+          .find(|x| x.id == project_id)
+          .cloned()
+          .unwrap_or(p);
+        (current, false)
+      } else {
+        Self::ensure_network_integration_task_locked(&mut st, project_id);
+        let Some(idx) = st
+          .store
+          .network_projects
+          .iter()
+          .position(|x| x.id == project_id)
+        else {
+          return Err("Project not found.".into());
+        };
+        let p = st.store.network_projects[idx].clone();
+        if p.tasks.iter().all(|t| t.status == "done") && !p.final_result.is_empty() {
+          st.store.network_projects[idx].status = "done".into();
+          (st.store.network_projects[idx].clone(), false)
+        } else {
+          st.store.network_projects[idx].status = "running".into();
+          Self::network_log_locked(
+            &mut st,
+            project_id,
+            "Run started. Ready tasks dispatch in parallel to each member's dedicated project chat; results are captured as text.",
+          );
+          for member in &p.members {
+            if let Some((_, message)) = Self::network_quota_warning_locked(&st, member) {
+              Self::network_log_locked(
+                &mut st,
+                project_id,
+                &format!("Quota warning: {message}"),
+              );
+            }
+          }
+          st.network_running_projects.insert(project_id.to_string());
+          (st.store.network_projects[idx].clone(), true)
+        }
+      }
+    };
+    self.persist_and_emit(app).await;
+    if spawn_engine {
+      let mgr = Arc::clone(self);
+      let app2 = app.clone();
+      let pid = project_id.to_string();
+      tauri::async_runtime::spawn(async move {
+        mgr.run_network_engine(&app2, &pid).await;
+      });
+    }
+    Ok(project)
+  }
+
+  async fn run_network_engine(self: &Arc<Self>, app: &AppHandle, project_id: &str) {
+    let mut transfer_wait_logged = false;
+    loop {
+      let ready_ids: Vec<String> = {
+        let mut st = self.inner.lock().await;
+        let Some(idx) = st
+          .store
+          .network_projects
+          .iter()
+          .position(|p| p.id == project_id)
+        else {
+          break;
+        };
+        if st.store.network_projects[idx].status != "running" {
+          break;
+        }
+        // Mark pending tasks whose dependency failed/blocked as blocked
+        // (transitively), with the reason.
+        let mut changed = true;
+        while changed {
+          changed = false;
+          let snapshot: HashMap<String, (String, String)> = st.store.network_projects[idx]
+            .tasks
+            .iter()
+            .map(|t| (t.id.clone(), (t.status.clone(), t.title.clone())))
+            .collect();
+          for task in st.store.network_projects[idx].tasks.iter_mut() {
+            if task.status != "pending" {
+              continue;
+            }
+            for dep_id in task.depends_on.clone() {
+              if let Some((dep_status, dep_title)) = snapshot.get(&dep_id) {
+                if dep_status == "failed" || dep_status == "blocked" {
+                  task.status = "blocked".into();
+                  task.error = format!(
+                    "Waiting on \"{}\" which is {}. Retry or reassign that task, then retry this one.",
+                    if dep_title.is_empty() {
+                      "a dependency"
+                    } else {
+                      dep_title
+                    },
+                    dep_status
+                  );
+                  changed = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        let p = &st.store.network_projects[idx];
+        let by_id: HashMap<&str, &NetworkTask> =
+          p.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+        p.tasks
+          .iter()
+          .filter(|task| {
+            task.status == "pending"
+              && task
+                .depends_on
+                .iter()
+                .all(|dep| by_id.get(dep.as_str()).map(|d| d.status.as_str()) == Some("done"))
+          })
+          .map(|t| t.id.clone())
+          .collect()
+      };
+      if ready_ids.is_empty() {
+        self.settle_network_project(app, project_id).await;
+        break;
+      }
+      // Never dispatch into a webview a Transfer/Skills attach is driving.
+      let transfer_busy = {
+        let st = self.inner.lock().await;
+        st.transfer_in_progress || st.attach_skills_in_progress
+      };
+      if transfer_busy {
+        if !transfer_wait_logged {
+          transfer_wait_logged = true;
+          {
+            let mut st = self.inner.lock().await;
+            Self::network_log_locked(
+              &mut st,
+              project_id,
+              "Waiting: a chat Transfer or Skills attach is using an account chat; dispatch resumes when it finishes.",
+            );
+          }
+          self.persist_and_emit(app).await;
+        }
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        continue;
+      }
+      transfer_wait_logged = false;
+      {
+        let st = self.inner.lock().await;
+        let still_running = st
+          .store
+          .network_projects
+          .iter()
+          .find(|p| p.id == project_id)
+          .map(|p| p.status.as_str())
+          == Some("running");
+        if !still_running {
+          break;
+        }
+      }
+
+      // One wave: ready tasks in parallel (same-account tasks serialize
+      // inside dispatch_network_task on the group turn lock).
+      let mut handles = Vec::new();
+      for task_id in ready_ids {
+        let mgr = Arc::clone(self);
+        let app2 = app.clone();
+        let pid = project_id.to_string();
+        handles.push(tauri::async_runtime::spawn(async move {
+          mgr.dispatch_network_task(&app2, &pid, &task_id).await;
+        }));
+      }
+      for handle in handles {
+        let _ = handle.await;
+      }
+    }
+    {
+      let mut st = self.inner.lock().await;
+      st.network_running_projects.remove(project_id);
+    }
+    self.persist_and_emit(app).await;
+  }
+
+  async fn settle_network_project(self: &Arc<Self>, app: &AppHandle, project_id: &str) {
+    {
+      let mut st = self.inner.lock().await;
+      let Some(idx) = st
+        .store
+        .network_projects
+        .iter()
+        .position(|p| p.id == project_id)
+      else {
+        return;
+      };
+      let status = st.store.network_projects[idx].status.clone();
+      if status == "paused" || status == "cancelled" {
+        return;
+      }
+      if let Some(integration_id) = st
+        .store
+        .network_integration_task_ids
+        .get(project_id)
+        .cloned()
+      {
+        if let Some(integration) = st.store.network_projects[idx]
+          .tasks
+          .iter()
+          .find(|t| t.id == integration_id)
+          .cloned()
+        {
+          if integration.status == "done"
+            && st.store.network_projects[idx].final_result.is_empty()
+          {
+            st.store.network_projects[idx].final_result = integration.result.clone();
+          }
+        }
+      }
+      let p = st.store.network_projects[idx].clone();
+      if !p.tasks.is_empty() && p.tasks.iter().all(|t| t.status == "done") {
+        if p.final_result.trim().is_empty() {
+          st.store.network_projects[idx].status = "failed".into();
+          Self::network_log_locked(
+            &mut st,
+            project_id,
+            "All tasks finished but integration produced no final result. Retry the integration task.",
+          );
+        } else {
+          st.store.network_projects[idx].status = "done".into();
+          Self::network_log_locked(
+            &mut st,
+            project_id,
+            "Project done. The integrator's reply is saved as the final result.",
+          );
+        }
+      } else if p
+        .tasks
+        .iter()
+        .any(|t| t.status == "failed" || t.status == "blocked")
+      {
+        st.store.network_projects[idx].status = "failed".into();
+        Self::network_log_locked(
+          &mut st,
+          project_id,
+          "Run stopped: some tasks failed or are blocked. Retry or reassign them, then run again.",
+        );
+      } else {
+        st.store.network_projects[idx].status = if p.tasks.is_empty() {
+          "draft".into()
+        } else {
+          "ready".into()
+        };
+      }
+    }
+    self.persist_and_emit(app).await;
+  }
+
+  async fn network_task_outcome(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    project_id: &str,
+    task_id: &str,
+    status: &str,
+    result: &str,
+    error: &str,
+  ) {
+    {
+      let mut st = self.inner.lock().await;
+      let integration_id = st
+        .store
+        .network_integration_task_ids
+        .get(project_id)
+        .cloned();
+      let Some(idx) = st
+        .store
+        .network_projects
+        .iter()
+        .position(|p| p.id == project_id)
+      else {
+        return;
+      };
+      // A cancel already marked running tasks blocked; do not overwrite.
+      if st.store.network_projects[idx].status == "cancelled" && status != "blocked" {
+        return;
+      }
+      let is_integration = integration_id.as_deref() == Some(task_id);
+      {
+        let Some(task) = st.store.network_projects[idx]
+          .tasks
+          .iter_mut()
+          .find(|t| t.id == task_id)
+        else {
+          return;
+        };
+        task.status = status.to_string();
+        if status == "done" {
+          task.result = result.to_string();
+          task.error = String::new();
+        } else {
+          if !result.is_empty() {
+            task.result = result.to_string();
+          }
+          task.error = error.to_string();
+        }
+      }
+      if status == "done" && is_integration {
+        st.store.network_projects[idx].final_result = result.to_string();
+      }
+      st.store.network_projects[idx].updated_at_ms = now_ms();
+    }
+    self.persist_and_emit(app).await;
+  }
+
+  fn network_dep_outputs_locked(
+    st: &InnerState,
+    project: &NetworkProject,
+    task: &NetworkTask,
+  ) -> Vec<(String, String)> {
+    let is_integration = st
+      .store
+      .network_integration_task_ids
+      .get(&project.id)
+      .map(|id| id == &task.id)
+      .unwrap_or(false);
+    if is_integration {
+      project
+        .tasks
+        .iter()
+        .filter(|t| t.id != task.id && t.status == "done")
+        .map(|t| (t.title.clone(), t.result.clone()))
+        .collect()
+    } else {
+      task
+        .depends_on
+        .iter()
+        .filter_map(|dep_id| project.tasks.iter().find(|t| &t.id == dep_id))
+        .map(|t| (t.title.clone(), t.result.clone()))
+        .collect()
+    }
+  }
+
+  fn network_dep_text(outputs: &[(String, String)]) -> String {
+    outputs
+      .iter()
+      .map(|(title, result)| {
+        format!(
+          "### Output of \"{}\"\n\n{}",
+          if title.is_empty() { "dependency" } else { title },
+          result.trim()
+        )
+      })
+      .collect::<Vec<_>>()
+      .join("\n\n")
+  }
+
+  /// Prompt builders mirror buildNetworkTaskPrompt /
+  /// buildNetworkIntegrationPrompt / buildNetworkPlanPrompt in
+  /// src/shared/network.ts. Keep wording in sync.
+  #[allow(clippy::too_many_arguments)]
+  fn build_network_prompt(
+    is_integration: bool,
+    project: &NetworkProject,
+    member: &NetworkMember,
+    task: &NetworkTask,
+    dep_outputs: &[(String, String)],
+    dep_file_name: Option<&str>,
+    attached_skill_names: &[String],
+    inline_skills: &[(String, String)],
+  ) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    if is_integration {
+      sections.push(format!(
+        "[Muse Network] You are \"{}\", the integrator on the project team \"{}\". Every worker task is done; combine everyone's work into the final result. This chat is your dedicated project chat.",
+        member.alias, project.name
+      ));
+    } else {
+      sections.push(format!(
+        "[Muse Network] You are \"{}\", the {} on the project team \"{}\". This chat is your dedicated project chat; other members are working in their own chats in parallel.",
+        member.alias, member.role, project.name
+      ));
+    }
+    sections.push(format!("[Project goal / brief]\n{}", project.goal));
+    if !member.responsibility.is_empty() {
+      sections.push(format!("[Your responsibility]\n{}", member.responsibility));
+    }
+    if !attached_skill_names.is_empty() {
+      let names = attached_skill_names
+        .iter()
+        .map(|n| format!("\"{}\"", n.replace('"', "'")))
+        .collect::<Vec<_>>()
+        .join(", ");
+      sections.push(format!(
+        "[Attached skills] The attached skill file(s) {names} contain instructions for this work. Read and follow them."
+      ));
+    }
+    for (name, content) in inline_skills {
+      if !content.trim().is_empty() {
+        sections.push(format!("[Skill: \"{name}\"]\n{}", content.trim()));
+      }
+    }
+    if !dep_outputs.is_empty() {
+      if let Some(dep_file_name) = dep_file_name {
+        if is_integration {
+          sections.push(format!(
+            "[Team outputs] Every member's task output is in the attached file \"{dep_file_name}\". Read that file before integrating."
+          ));
+        } else {
+          sections.push(format!(
+            "[Dependency outputs] The outputs of the tasks you depend on are in the attached file \"{dep_file_name}\". Read that file before starting; build on those outputs instead of redoing them."
+          ));
+        }
+      } else if is_integration {
+        sections.push(format!(
+          "[Team outputs]\n\n{}",
+          Self::network_dep_text(dep_outputs)
+        ));
+      } else {
+        sections.push(format!(
+          "[Dependency outputs] Build on these completed outputs instead of redoing them:\n\n{}",
+          Self::network_dep_text(dep_outputs)
+        ));
+      }
+    }
+    if is_integration {
+      sections.push("[Integration task]\nIntegrate all team outputs into one final, complete result that fulfills the project goal. Resolve disagreements and inconsistencies, fill gaps, remove duplication, and keep the concrete deliverables (text, code, plans, data) rather than summarizing them away. Reply with the final result as self-contained text; your reply is captured as the project's final result. Do not ask follow-up questions; state any assumption you had to make.".into());
+    } else {
+      sections.push(format!("[Your task: {}]\n{}", task.title, task.instructions));
+      sections.push("Reply with the complete result of this task as text. Your reply text is captured back to the project board and handed to the integrator and to tasks that depend on you, so make it self-contained: include the actual deliverable, key decisions, and anything the next member must know. Do not ask follow-up questions; if something is ambiguous, state your assumption and continue.".into());
+    }
+    sections.join("\n\n")
+  }
+
+  fn build_network_plan_prompt(project: &NetworkProject) -> String {
+    let roster = project
+      .members
+      .iter()
+      .map(|m| {
+        format!(
+          "- accountId \"{}\" — {} ({}){}",
+          m.account_id,
+          m.alias,
+          m.role,
+          if m.responsibility.is_empty() {
+            String::new()
+          } else {
+            format!(": {}", m.responsibility)
+          }
+        )
+      })
+      .collect::<Vec<_>>()
+      .join("\n");
+    [
+      format!(
+        "[Muse Network] You are the coordinator of the project team \"{}\". Break the project goal into a task board for the team below. Do not do the work yourself; only propose the breakdown. A human will review and edit your proposal before anything runs.",
+        project.name
+      ),
+      format!("[Project goal / brief]\n{}", project.goal),
+      format!("[Team members]\n{roster}"),
+      [
+        "Reply with ONE fenced JSON code block and nothing else, in exactly this shape:",
+        "```json",
+        "{\"tasks\":[{\"key\":\"t1\",\"title\":\"Short task title\",\"instructions\":\"Complete, self-contained instructions for the assignee\",\"assigneeAccountId\":\"<accountId from the roster>\",\"dependsOnKeys\":[],\"skillIds\":[]}]}",
+        "```",
+        "Rules:",
+        "- Assign each task to the member whose responsibility fits best. The integrator's own work is added automatically afterwards, so do not create an integration task; you may still assign the integrator or coordinator a normal task when they are the right owner.",
+        "- Use dependsOnKeys only when a task truly needs another task's output; independent tasks run in parallel.",
+        "- Keep the board small and executable (usually 3-10 tasks). Instructions must be self-contained because each member works in a separate chat and only receives the goal, their responsibility, their task, and their dependencies' outputs.",
+        "- Leave skillIds empty unless you were given skill ids in the brief.",
+      ]
+      .join("\n"),
+    ]
+    .join("\n\n")
+  }
+
+  /// Parses a coordinator reply into draft tasks; mirrors
+  /// parseNetworkPlanReply in src/shared/network.ts (JSON block first,
+  /// "- Title | Assignee | instructions" lines as fallback).
+  fn parse_network_plan_reply(
+    text: &str,
+    project: &NetworkProject,
+  ) -> (Vec<NetworkTask>, String) {
+    let fallback_assignee = project
+      .members
+      .iter()
+      .find(|m| m.role == "worker")
+      .or_else(|| project.members.iter().find(|m| m.role == "integrator"))
+      .or_else(|| project.members.first())
+      .map(|m| m.account_id.clone())
+      .unwrap_or_default();
+    let resolve_assignee = |raw: &str| -> String {
+      let value = raw.trim();
+      if value.is_empty() {
+        return fallback_assignee.clone();
+      }
+      if let Some(m) = project.members.iter().find(|m| m.account_id == value) {
+        return m.account_id.clone();
+      }
+      if let Some(m) = project
+        .members
+        .iter()
+        .find(|m| m.alias.trim().to_lowercase() == value.to_lowercase())
+      {
+        return m.account_id.clone();
+      }
+      fallback_assignee.clone()
+    };
+    struct RawPlan {
+      key: String,
+      title: String,
+      instructions: String,
+      assignee: String,
+      depends_on_keys: Vec<String>,
+      skill_ids: Vec<String>,
+    }
+    let mut raw_tasks: Vec<RawPlan> = Vec::new();
+
+    let mut json_text: Option<String> = None;
+    if let Some(fence) = text.find("```") {
+      let rest = &text[fence + 3..];
+      if let Some(end) = rest.find("```") {
+        let mut block = rest[..end].trim().to_string();
+        if block.to_lowercase().starts_with("json") {
+          block = block[4..].trim().to_string();
+        }
+        json_text = Some(block);
+      }
+    }
+    if json_text.is_none() {
+      if let (Some(start), Some(end)) = (
+        text.find(|c| c == '{' || c == '['),
+        text.rfind(|c| c == '}' || c == ']'),
+      ) {
+        if start < end {
+          json_text = Some(text[start..=end].to_string());
+        }
+      }
+    }
+    if let Some(json_text) = json_text {
+      if let Ok(parsed) = serde_json::from_str::<Value>(&json_text) {
+        let list: Vec<Value> = if let Some(arr) = parsed.as_array() {
+          arr.clone()
+        } else if let Some(arr) = parsed.get("tasks").and_then(|v| v.as_array()) {
+          arr.clone()
+        } else {
+          Vec::new()
+        };
+        for (idx, item) in list.iter().enumerate() {
+          let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+          let instructions = item
+            .get("instructions")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+          if title.is_empty() && instructions.is_empty() {
+            continue;
+          }
+          let key = item
+            .get("key")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("t{}", idx + 1));
+          let str_array = |v: Option<&Value>| -> Vec<String> {
+            v.and_then(|x| x.as_array())
+              .map(|arr| {
+                arr.iter()
+                  .filter_map(|x| x.as_str().map(String::from))
+                  .collect()
+              })
+              .unwrap_or_default()
+          };
+          raw_tasks.push(RawPlan {
+            key,
+            title: if title.is_empty() {
+              instructions.chars().take(80).collect()
+            } else {
+              title.clone()
+            },
+            instructions: if instructions.is_empty() {
+              title
+            } else {
+              instructions
+            },
+            assignee: resolve_assignee(
+              item.get("assigneeAccountId")
+                .and_then(|v| v.as_str())
+                .or_else(|| item.get("assignee").and_then(|v| v.as_str()))
+                .unwrap_or(""),
+            ),
+            depends_on_keys: str_array(
+              item.get("dependsOnKeys").or_else(|| item.get("dependsOn")),
+            ),
+            skill_ids: str_array(item.get("skillIds")),
+          });
+        }
+      }
+    }
+    if raw_tasks.is_empty() {
+      for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(body) = trimmed
+          .strip_prefix("- ")
+          .or_else(|| trimmed.strip_prefix("* "))
+        else {
+          continue;
+        };
+        let parts: Vec<String> = body
+          .split('|')
+          .map(|p| p.trim().to_string())
+          .collect();
+        if parts.len() < 2 || parts[0].is_empty() {
+          continue;
+        }
+        let second = parts[1].clone();
+        let assignee_known = project.members.iter().any(|m| {
+          m.account_id == second || m.alias.to_lowercase() == second.to_lowercase()
+        });
+        let instructions = if assignee_known {
+          parts[2..].join(" | ")
+        } else {
+          parts[1..].join(" | ")
+        };
+        raw_tasks.push(RawPlan {
+          key: format!("t{}", raw_tasks.len() + 1),
+          title: parts[0].chars().take(300).collect(),
+          instructions: if instructions.is_empty() {
+            parts[0].clone()
+          } else {
+            instructions
+          },
+          assignee: if assignee_known {
+            resolve_assignee(&second)
+          } else {
+            fallback_assignee.clone()
+          },
+          depends_on_keys: Vec::new(),
+          skill_ids: Vec::new(),
+        });
+        if raw_tasks.len() >= 60 {
+          break;
+        }
+      }
+    }
+    if raw_tasks.is_empty() {
+      return (
+        Vec::new(),
+        "The coordinator reply did not contain a usable task breakdown (no JSON task block or task list was found). Nothing was added; try Auto-plan again or add tasks manually."
+          .into(),
+      );
+    }
+    let mut id_by_key: HashMap<String, String> = HashMap::new();
+    for raw in raw_tasks.iter().take(60) {
+      id_by_key
+        .entry(raw.key.clone())
+        .or_insert_with(|| uuid::Uuid::new_v4().to_string());
+    }
+    let mut tasks: Vec<NetworkTask> = raw_tasks
+      .iter()
+      .take(60)
+      .map(|raw| NetworkTask {
+        id: id_by_key
+          .get(&raw.key)
+          .cloned()
+          .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        title: raw.title.clone(),
+        instructions: raw.instructions.clone(),
+        assignee_account_id: raw.assignee.clone(),
+        depends_on: raw
+          .depends_on_keys
+          .iter()
+          .filter_map(|key| id_by_key.get(key).cloned())
+          .collect(),
+        status: "pending".into(),
+        result: String::new(),
+        error: String::new(),
+        skill_ids: raw.skill_ids.iter().take(8).cloned().collect(),
+      })
+      .collect();
+    for task in tasks.iter_mut() {
+      let own = task.id.clone();
+      task.depends_on.retain(|dep| dep != &own);
+    }
+    let mut guard = 0;
+    while !Self::network_dependency_cycle(&tasks).is_empty() && guard < 120 {
+      guard += 1;
+      let cycle = Self::network_dependency_cycle(&tasks);
+      if cycle.len() < 2 {
+        break;
+      }
+      let last_id = cycle[cycle.len() - 2].clone();
+      let first_id = cycle[0].clone();
+      if let Some(task) = tasks.iter_mut().find(|t| t.id == last_id) {
+        task.depends_on.retain(|dep| dep != &first_id);
+      } else {
+        break;
+      }
+    }
+    (tasks, String::new())
+  }
+
+  /// Starts async coordinator planning; proposed tasks land as pending
+  /// drafts for human review and are never auto-run.
+  async fn start_network_plan(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    project_id: &str,
+  ) -> Result<NetworkProject, String> {
+    let project = {
+      let mut st = self.inner.lock().await;
+      let Some(p) = st
+        .store
+        .network_projects
+        .iter()
+        .find(|p| p.id == project_id)
+        .cloned()
+      else {
+        return Err("Project not found.".into());
+      };
+      let errors = Self::validate_network_project_locked(&st, &p, false, true);
+      if !errors.is_empty() {
+        return Err(errors.join(" "));
+      }
+      if st.network_planning_projects.contains(project_id) {
+        return Err(
+          "Auto-plan is already running for this project; wait for the coordinator's proposal."
+            .into(),
+        );
+      }
+      if st.network_running_projects.contains(project_id) {
+        return Err("Wait for the current run to finish before auto-planning.".into());
+      }
+      st.network_planning_projects.insert(project_id.to_string());
+      Self::network_log_locked(
+        &mut st,
+        project_id,
+        "Auto-plan started: asking the coordinator for a task breakdown. Proposed tasks will land as drafts for your review; nothing runs automatically.",
+      );
+      st.store
+        .network_projects
+        .iter()
+        .find(|x| x.id == project_id)
+        .cloned()
+        .unwrap_or(p)
+    };
+    self.persist_and_emit(app).await;
+    let mgr = Arc::clone(self);
+    let app2 = app.clone();
+    let pid = project_id.to_string();
+    tauri::async_runtime::spawn(async move {
+      mgr.run_network_plan(&app2, &pid).await;
+    });
+    Ok(project)
+  }
+
+  async fn run_network_plan(self: &Arc<Self>, app: &AppHandle, project_id: &str) {
+    let Some(p) = self.network_project_clone(project_id).await else {
+      let mut st = self.inner.lock().await;
+      st.network_planning_projects.remove(project_id);
+      return;
+    };
+    let Some(coordinator) = p
+      .members
+      .iter()
+      .find(|m| m.role == "coordinator")
+      .cloned()
+    else {
+      let mut st = self.inner.lock().await;
+      st.network_planning_projects.remove(project_id);
+      return;
+    };
+    // Planning is dispatched like a task but never lands on the board.
+    let plan_task = NetworkTask {
+      id: format!("plan-{}", uuid::Uuid::new_v4()),
+      title: "Auto-plan".into(),
+      instructions: String::new(),
+      assignee_account_id: coordinator.account_id.clone(),
+      depends_on: Vec::new(),
+      status: "running".into(),
+      result: String::new(),
+      error: String::new(),
+      skill_ids: Vec::new(),
+    };
+    let prompt = Self::build_network_plan_prompt(&p);
+    let outcome = self
+      .dispatch_network_prompt(app, &p, &coordinator, &plan_task, Some(&prompt))
+      .await;
+    {
+      let mut st = self.inner.lock().await;
+      st.network_planning_projects.remove(project_id);
+      let Some(idx) = st
+        .store
+        .network_projects
+        .iter()
+        .position(|x| x.id == project_id)
+      else {
+        return;
+      };
+      match outcome {
+        NetworkDispatchOutcome::Done(reply) => {
+          let current = st.store.network_projects[idx].clone();
+          let (parsed, error) = Self::parse_network_plan_reply(&reply, &current);
+          if parsed.is_empty() {
+            Self::network_log_locked(
+              &mut st,
+              project_id,
+              &format!("Auto-plan failed: {error}"),
+            );
+            st.notice = Some(format!("Auto-plan failed: {error}"));
+          } else {
+            let room = 60usize.saturating_sub(st.store.network_projects[idx].tasks.len());
+            let added: Vec<NetworkTask> = parsed.into_iter().take(room).collect();
+            let added_count = added.len();
+            st.store.network_projects[idx].tasks.extend(added);
+            if st.store.network_projects[idx].status != "running" {
+              st.store.network_projects[idx].status = "draft".into();
+            }
+            Self::network_log_locked(
+              &mut st,
+              project_id,
+              &format!(
+                "Auto-plan proposed {added_count} draft task(s). Review, edit, and assign them, then press Run."
+              ),
+            );
+            let name = st.store.network_projects[idx].name.clone();
+            st.notice = Some(format!(
+              "Auto-plan proposed {added_count} draft task(s) for \"{name}\"; review them before running."
+            ));
+          }
+        }
+        NetworkDispatchOutcome::Blocked(reason)
+        | NetworkDispatchOutcome::Failed(reason, _) => {
+          Self::network_log_locked(
+            &mut st,
+            project_id,
+            &format!("Auto-plan failed: {reason}"),
+          );
+          st.notice = Some(format!("Auto-plan failed: {reason}"));
+        }
+        NetworkDispatchOutcome::Cancelled => {
+          Self::network_log_locked(&mut st, project_id, "Auto-plan cancelled.");
+        }
+      }
+    }
+    self.persist_and_emit(app).await;
+  }
+
+  /// Pause/resume/cancel/retry/reassign; mirrors applyNetworkControl in
+  /// src/shared/network.ts. Returns the updated project.
+  async fn control_network_project(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    project_id: &str,
+    action: &str,
+    task_id: &str,
+    account_id: &str,
+  ) -> Result<NetworkProject, String> {
+    let mut stop_accounts: Vec<String> = Vec::new();
+    let should_run = {
+      let mut st = self.inner.lock().await;
+      let Some(idx) = st
+        .store
+        .network_projects
+        .iter()
+        .position(|p| p.id == project_id)
+      else {
+        return Err("Project not found.".into());
+      };
+      let mut should_run = false;
+      match action {
+        "pause" => {
+          if st.store.network_projects[idx].status != "running" {
+            return Err("Only a running project can be paused.".into());
+          }
+          st.store.network_projects[idx].status = "paused".into();
+          Self::network_log_locked(
+            &mut st,
+            project_id,
+            "Run paused. Tasks already running will finish; no new tasks will start.",
+          );
+        }
+        "resume" => {
+          if st.store.network_projects[idx].status != "paused" {
+            return Err("Only a paused project can be resumed.".into());
+          }
+          st.store.network_projects[idx].status = "running".into();
+          Self::network_log_locked(&mut st, project_id, "Run resumed.");
+          should_run = true;
+        }
+        "cancel" => {
+          if !["running", "paused"].contains(&st.store.network_projects[idx].status.as_str()) {
+            return Err("Only a running or paused project can be cancelled.".into());
+          }
+          st.store.network_projects[idx].status = "cancelled".into();
+          for task in st.store.network_projects[idx].tasks.iter_mut() {
+            if task.status == "running" {
+              task.status = "blocked".into();
+              task.error =
+                "Run cancelled by the user before this task finished. Retry to run it again."
+                  .into();
+            }
+          }
+          Self::network_log_locked(
+            &mut st,
+            project_id,
+            "Run cancelled. Unfinished tasks can be retried.",
+          );
+          stop_accounts = st.network_active_accounts.iter().cloned().collect();
+        }
+        "retryTask" => {
+          let Some(t_idx) = st.store.network_projects[idx]
+            .tasks
+            .iter()
+            .position(|t| t.id == task_id)
+          else {
+            return Err("Task not found.".into());
+          };
+          if st.store.network_projects[idx].tasks[t_idx].status == "running" {
+            return Err("That task is already running.".into());
+          }
+          if st.store.network_projects[idx].tasks[t_idx].status == "done"
+            && st.store.network_projects[idx].status == "running"
+          {
+            return Err(
+              "Wait for the current run to finish before retrying a completed task.".into(),
+            );
+          }
+          let title = st.store.network_projects[idx].tasks[t_idx].title.clone();
+          st.store.network_projects[idx].tasks[t_idx].status = "pending".into();
+          st.store.network_projects[idx].tasks[t_idx].result = String::new();
+          st.store.network_projects[idx].tasks[t_idx].error = String::new();
+          for task in st.store.network_projects[idx].tasks.iter_mut() {
+            if task.status == "blocked" && task.depends_on.iter().any(|d| d == task_id) {
+              task.status = "pending".into();
+              task.error = String::new();
+            }
+          }
+          // Retrying a worker after integration invalidates the final
+          // result; integration re-runs when dependencies are done again.
+          let integration_id = st
+            .store
+            .network_integration_task_ids
+            .get(project_id)
+            .cloned();
+          if integration_id.as_deref() != Some(task_id)
+            && !st.store.network_projects[idx].final_result.is_empty()
+          {
+            st.store.network_projects[idx].final_result = String::new();
+            if let Some(integration_id) = integration_id {
+              if let Some(task) = st.store.network_projects[idx]
+                .tasks
+                .iter_mut()
+                .find(|t| t.id == integration_id)
+              {
+                if task.status == "done" {
+                  task.status = "pending".into();
+                  task.result = String::new();
+                  task.error = String::new();
+                }
+              }
+            }
+            Self::network_log_locked(
+              &mut st,
+              project_id,
+              "Final result cleared because a task is being retried; integration will run again.",
+            );
+          }
+          st.store.network_projects[idx].status = "running".into();
+          Self::network_log_locked(
+            &mut st,
+            project_id,
+            &format!(
+              "Retrying task \"{}\".",
+              if title.is_empty() { "Untitled task" } else { &title }
+            ),
+          );
+          should_run = true;
+        }
+        "reassignTask" => {
+          let Some(member) = st.store.network_projects[idx]
+            .members
+            .iter()
+            .find(|m| m.account_id == account_id)
+            .cloned()
+          else {
+            return Err("Choose a team member to reassign the task to.".into());
+          };
+          let Some(task) = st.store.network_projects[idx]
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == task_id)
+          else {
+            return Err("Task not found.".into());
+          };
+          if task.status == "running" {
+            return Err(
+              "That task is running; pause or cancel the run before reassigning it.".into(),
+            );
+          }
+          let title = task.title.clone();
+          task.assignee_account_id = member.account_id.clone();
+          if task.status == "failed" || task.status == "blocked" {
+            task.status = "pending".into();
+            task.error = String::new();
+          }
+          Self::network_log_locked(
+            &mut st,
+            project_id,
+            &format!(
+              "Task \"{}\" reassigned to {}.",
+              if title.is_empty() { "Untitled task" } else { &title },
+              member.alias
+            ),
+          );
+          should_run = st.store.network_projects[idx].status == "running";
+        }
+        other => return Err(format!("Unknown control action: {other}")),
+      }
+      should_run
+    };
+    self.persist_and_emit(app).await;
+    // Best effort: stop generation in the member chats we dispatched to.
+    if !stop_accounts.is_empty() {
+      let (labels, overrides) = {
+        let st = self.inner.lock().await;
+        let labels: Vec<String> = stop_accounts
+          .iter()
+          .filter_map(|id| st.warm_pool.get(id).map(|e| e.webview_label.clone()))
+          .collect();
+        (labels, st.store.site_adapter_overrides.clone())
+      };
+      for label in labels {
+        if let Some(wv) = app.get_webview(&label) {
+          let host = wv
+            .url()
+            .ok()
+            .and_then(|u| u.host_str().map(String::from))
+            .unwrap_or_else(|| "muse.ai".into());
+          let adapter = resolve_adapter_for_host(&overrides, &host);
+          let _ = wv.eval(&muse_scripts::build_stop_group_webview_js(&adapter));
+        }
+      }
+    }
+    if should_run {
+      // Reuse the run starter for validation + integration-task upkeep;
+      // it is a no-op spawn when the engine is already active.
+      return self.start_network_run(app, project_id).await;
+    }
+    self.network_project_clone(project_id)
+      .await
+      .ok_or_else(|| "Project not found.".to_string())
+  }
+
+  async fn dispatch_network_task(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    project_id: &str,
+    task_id: &str,
+  ) {
+    let Some(p) = self.network_project_clone(project_id).await else {
+      return;
+    };
+    let Some(task) = p.tasks.iter().find(|t| t.id == task_id).cloned() else {
+      return;
+    };
+    let Some(member) = p
+      .members
+      .iter()
+      .find(|m| m.account_id == task.assignee_account_id)
+      .cloned()
+    else {
+      self
+        .network_task_outcome(
+          app,
+          project_id,
+          task_id,
+          "blocked",
+          "",
+          "The assignee is no longer a team member. Reassign this task, then retry.",
+        )
+        .await;
+      return;
+    };
+    {
+      let mut st = self.inner.lock().await;
+      if let Some(proj) = st
+        .store
+        .network_projects
+        .iter_mut()
+        .find(|x| x.id == project_id)
+      {
+        if let Some(t) = proj.tasks.iter_mut().find(|t| t.id == task_id) {
+          t.status = "running".into();
+          t.error = String::new();
+        }
+      }
+      Self::network_log_locked(
+        &mut st,
+        project_id,
+        &format!(
+          "Dispatching \"{}\" to {} ({}).",
+          task.title, member.alias, member.role
+        ),
+      );
+    }
+    self.persist_and_emit(app).await;
+
+    let outcome = self
+      .dispatch_network_prompt(app, &p, &member, &task, None)
+      .await;
+    match outcome {
+      NetworkDispatchOutcome::Done(reply) => {
+        {
+          let mut st = self.inner.lock().await;
+          Self::network_log_locked(
+            &mut st,
+            project_id,
+            &format!(
+              "\"{}\" done ({}); reply text captured to the board.",
+              task.title, member.alias
+            ),
+          );
+        }
+        self
+          .network_task_outcome(app, project_id, task_id, "done", &reply, "")
+          .await;
+      }
+      NetworkDispatchOutcome::Blocked(reason) => {
+        {
+          let mut st = self.inner.lock().await;
+          Self::network_log_locked(
+            &mut st,
+            project_id,
+            &format!("\"{}\" blocked: {reason}", task.title),
+          );
+        }
+        self
+          .network_task_outcome(app, project_id, task_id, "blocked", "", &reason)
+          .await;
+      }
+      NetworkDispatchOutcome::Failed(reason, partial) => {
+        {
+          let mut st = self.inner.lock().await;
+          Self::network_log_locked(
+            &mut st,
+            project_id,
+            &format!("\"{}\" failed: {reason}", task.title),
+          );
+        }
+        self
+          .network_task_outcome(app, project_id, task_id, "failed", &partial, &reason)
+          .await;
+      }
+      NetworkDispatchOutcome::Cancelled => {
+        self
+          .network_task_outcome(
+            app,
+            project_id,
+            task_id,
+            "blocked",
+            "",
+            "Run cancelled by the user before this task finished. Retry to run it again.",
+          )
+          .await;
+      }
+    }
+  }
+
+  /// Sends one prompt into the member's dedicated project chat and waits
+  /// for the reply text. Shared by task dispatch and coordinator planning.
+  async fn dispatch_network_prompt(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    project: &NetworkProject,
+    member: &NetworkMember,
+    task: &NetworkTask,
+    prompt_override: Option<&str>,
+  ) -> NetworkDispatchOutcome {
+    let project_id = project.id.clone();
+    let (account, skills, dep_outputs, is_integration, adapter_overrides) = {
+      let mut st = self.inner.lock().await;
+      let account = st
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.id == member.account_id)
+        .cloned();
+      let mut skill_ids: Vec<String> = Vec::new();
+      for sid in member.skill_ids.iter().chain(task.skill_ids.iter()) {
+        if !skill_ids.contains(sid) {
+          skill_ids.push(sid.clone());
+          if skill_ids.len() >= 8 {
+            break;
+          }
+        }
+      }
+      let mut skills: Vec<SkillRecord> = Vec::new();
+      for sid in &skill_ids {
+        match st.store.skills.iter().find(|s| &s.id == sid) {
+          Some(sk) if sk.enabled => skills.push(sk.clone()),
+          _ => Self::network_log_locked(
+            &mut st,
+            &project_id,
+            &format!(
+              "Skill {sid} attached to \"{}\" is missing or disabled in the library; dispatching without it.",
+              task.title
+            ),
+          ),
+        }
+      }
+      let dep_outputs = if prompt_override.is_none() {
+        Self::network_dep_outputs_locked(&st, project, task)
+      } else {
+        Vec::new()
+      };
+      let is_integration = st
+        .store
+        .network_integration_task_ids
+        .get(&project_id)
+        .map(|id| id == &task.id)
+        .unwrap_or(false);
+      (
+        account,
+        skills,
+        dep_outputs,
+        is_integration,
+        st.store.site_adapter_overrides.clone(),
+      )
+    };
+    let Some(account) = account else {
+      return NetworkDispatchOutcome::Blocked(format!(
+        "{}: account no longer exists. Reassign this task to another member.",
+        member.alias
+      ));
+    };
+    if account.auth_state == "logged_out" {
+      return NetworkDispatchOutcome::Blocked(format!(
+        "{} is signed out. Sign in to that account, then retry this task.",
+        member.alias
+      ));
+    }
+    if evaluate_account_quota(&account).depleted {
+      return NetworkDispatchOutcome::Blocked(format!(
+        "{} is out of quota. Reassign this task or wait for quota to reset, then retry.",
+        member.alias
+      ));
+    }
+    {
+      let st = self.inner.lock().await;
+      if st.transfer_in_progress || st.attach_skills_in_progress {
+        return NetworkDispatchOutcome::Blocked(
+          "A chat Transfer or Skills attach is using an account chat. Retry this task when it finishes."
+            .into(),
+        );
+      }
+    }
+
+    // Serialize with group-chat turns on the same account so two prompts
+    // never collide in one webview (same lock group dispatch uses).
+    let busy_key = format!("muse:{}", member.account_id);
+    {
+      let mut st = self.inner.lock().await;
+      *st.in_flight_group_counts.entry(busy_key.clone()).or_insert(0) += 1;
+      st.busy_members.insert(busy_key.clone());
+      Self::apply_layout_locked(app, &mut st);
+    }
+    let outcome = self
+      .dispatch_network_prompt_inner(
+        app,
+        project,
+        member,
+        task,
+        prompt_override,
+        &skills,
+        &dep_outputs,
+        is_integration,
+        &adapter_overrides,
+        &busy_key,
+      )
+      .await;
+    {
+      let mut st = self.inner.lock().await;
+      st.active_member_turns.remove(&busy_key);
+      st.network_active_accounts.remove(&member.account_id);
+      if let Some(count) = st.in_flight_group_counts.get_mut(&busy_key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+          st.in_flight_group_counts.remove(&busy_key);
+          st.busy_members.remove(&busy_key);
+        }
+      }
+      Self::apply_layout_locked(app, &mut st);
+    }
+    outcome
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn dispatch_network_prompt_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    project: &NetworkProject,
+    member: &NetworkMember,
+    task: &NetworkTask,
+    prompt_override: Option<&str>,
+    skills: &[SkillRecord],
+    dep_outputs: &[(String, String)],
+    is_integration: bool,
+    adapter_overrides: &[SiteAdapterConfig],
+    busy_key: &str,
+  ) -> NetworkDispatchOutcome {
+    use base64::Engine;
+    let project_id = &project.id;
+    let is_cancelled = |p: &Option<NetworkProject>| {
+      p.as_ref().map(|x| x.status.as_str()) == Some("cancelled")
+    };
+    let lock_deadline = now_ms() + 20 * 60 * 1000;
+    loop {
+      let acquired = {
+        let mut st = self.inner.lock().await;
+        if !st.active_member_turns.contains(busy_key) {
+          st.active_member_turns.insert(busy_key.to_string());
+          st.network_active_accounts.insert(member.account_id.clone());
+          true
+        } else {
+          false
+        }
+      };
+      if acquired {
+        break;
+      }
+      if is_cancelled(&self.network_project_clone(project_id).await) {
+        return NetworkDispatchOutcome::Cancelled;
+      }
+      if now_ms() > lock_deadline {
+        return NetworkDispatchOutcome::Blocked(format!(
+          "{} stayed busy with another chat turn for 20 minutes. Retry this task.",
+          member.alias
+        ));
+      }
+      tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    if is_cancelled(&self.network_project_clone(project_id).await) {
+      return NetworkDispatchOutcome::Cancelled;
+    }
+
+    let label = match self.ensure_account_view(app, &member.account_id, false).await {
+      Ok(label) => label,
+      Err(e) => {
+        return NetworkDispatchOutcome::Blocked(format!(
+          "Could not open {}'s account view: {e}. Retry this task.",
+          member.alias
+        ));
+      }
+    };
+    self.recompute_bounds(app).await;
+    let Some(wv) = app.get_webview(&label) else {
+      return NetworkDispatchOutcome::Blocked(format!(
+        "Could not open {}'s account view. Retry this task.",
+        member.alias
+      ));
+    };
+    let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
+    for _ in 0..60 {
+      let ready = {
+        let st = self.inner.lock().await;
+        st.warm_pool
+          .get(&member.account_id)
+          .map(|e| e.ready)
+          .unwrap_or(false)
+      };
+      if ready {
+        break;
+      }
+      if is_cancelled(&self.network_project_clone(project_id).await) {
+        return NetworkDispatchOutcome::Cancelled;
+      }
+      tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+    let _ = Self::eval_json(&wv, muse_scripts::WAKE_GROUP_WEBVIEW_JS).await;
+    tokio::time::sleep(Duration::from_millis(380)).await;
+    if is_cancelled(&self.network_project_clone(project_id).await) {
+      return NetworkDispatchOutcome::Cancelled;
+    }
+    let host = wv
+      .url()
+      .ok()
+      .and_then(|u| u.host_str().map(String::from))
+      .unwrap_or_else(|| "muse.ai".into());
+    let adapter = resolve_adapter_for_host(adapter_overrides, &host);
+
+    // Dedicated project chat for this member (group side-chat machinery).
+    if let Some(reason) = self
+      .ensure_network_thread(app, &wv, &adapter, project_id, &member.account_id)
+      .await
+    {
+      return NetworkDispatchOutcome::Blocked(reason);
+    }
+    if is_cancelled(&self.network_project_clone(project_id).await) {
+      return NetworkDispatchOutcome::Cancelled;
+    }
+
+    let dep_text = Self::network_dep_text(dep_outputs);
+    let attach_dep_file = dep_text.len() > 12000;
+    let dep_file_name: Option<String> = if attach_dep_file {
+      let slug: String = format!("{}-{}", project.name, task.title)
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(60)
+        .collect();
+      Some(format!(
+        "muse-network-inputs-{}.md",
+        if slug.is_empty() { "task" } else { &slug }
+      ))
+    } else {
+      None
+    };
+
+    let make_prompt = |attached_skill_names: &[String],
+                       inline_skills: &[(String, String)],
+                       use_dep_file: bool,
+                       dep_outputs_override: &[(String, String)]|
+     -> String {
+      if let Some(prompt_override) = prompt_override {
+        if inline_skills.is_empty() && attached_skill_names.is_empty() {
+          return prompt_override.to_string();
+        }
+        let mut head = prompt_override.to_string();
+        if !attached_skill_names.is_empty() {
+          let names = attached_skill_names
+            .iter()
+            .map(|n| format!("\"{}\"", n.replace('"', "'")))
+            .collect::<Vec<_>>()
+            .join(", ");
+          head.push_str(&format!(
+            "\n\n[Attached skills] The attached skill file(s) {names} contain instructions for this work. Read and follow them."
+          ));
+        }
+        for (name, content) in inline_skills {
+          head.push_str(&format!("\n\n[Skill: \"{name}\"]\n{content}"));
+        }
+        return head;
+      }
+      Self::build_network_prompt(
+        is_integration,
+        project,
+        member,
+        task,
+        dep_outputs_override,
+        if use_dep_file {
+          dep_file_name.as_deref()
+        } else {
+          None
+        },
+        attached_skill_names,
+        inline_skills,
+      )
+    };
+
+    // Baseline chat state, captured before anything is submitted, so the
+    // new reply can be told apart from earlier project-chat turns.
+    let baseline = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
+      .await
+      .unwrap_or(Value::Null);
+    let baseline_user_total = baseline
+      .get("totalUserMessages")
+      .and_then(|v| v.as_i64())
+      .unwrap_or(0);
+    let baseline_messages: Vec<Value> = baseline
+      .get("messages")
+      .and_then(|v| v.as_array())
+      .cloned()
+      .unwrap_or_default();
+    let baseline_assistant_count = baseline_messages
+      .iter()
+      .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+      .count();
+    let baseline_last_assistant = baseline_messages
+      .iter()
+      .rev()
+      .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+      .and_then(|m| {
+        m.get("content")
+          .or_else(|| m.get("text"))
+          .and_then(|t| t.as_str())
+          .map(String::from)
+      })
+      .unwrap_or_default();
+
+    // Attach skill files (+ dependency file when large) with the prompt on
+    // the last file, exactly like Skills attach; fall back to inlining
+    // skill contents and dependency outputs in the message.
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut used_names: HashSet<String> = HashSet::new();
+    for sk in skills {
+      let raw_slug = if sk.slug.trim().is_empty() {
+        sk.name.as_str()
+      } else {
+        sk.slug.as_str()
+      };
+      let slug = slugify_skill_name(raw_slug);
+      let mut file_name = format!("{slug}-SKILL.md");
+      let mut suffix = 2usize;
+      while !used_names.insert(file_name.clone()) {
+        file_name = format!("{slug}-{suffix}-SKILL.md");
+        suffix += 1;
+      }
+      files.push((
+        file_name,
+        base64::engine::general_purpose::STANDARD
+          .encode(serialize_skill_markdown(sk).as_bytes()),
+      ));
+    }
+    if attach_dep_file {
+      if let Some(dep_file_name) = &dep_file_name {
+        let content = format!(
+          "# Muse Network inputs for \"{}\"\n\nProject: {}\n\nThese are the completed outputs of the tasks this task depends on. Read them before starting.\n\n{dep_text}\n",
+          task.title, project.name
+        );
+        files.push((
+          dep_file_name.clone(),
+          base64::engine::general_purpose::STANDARD.encode(content.as_bytes()),
+        ));
+      }
+    }
+
+    let mut submitted = false;
+    let mut file_error = String::new();
+    if !files.is_empty() {
+      let skill_names: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
+      let prompt = make_prompt(&skill_names, &[], attach_dep_file, dep_outputs);
+      let last_idx = files.len() - 1;
+      for (index, (file_name, b64)) in files.iter().enumerate() {
+        if index > 0 {
+          tokio::time::sleep(Duration::from_millis(450)).await;
+        }
+        if is_cancelled(&self.network_project_clone(project_id).await) {
+          return NetworkDispatchOutcome::Cancelled;
+        }
+        let is_last = index == last_idx;
+        let js = muse_scripts::build_upload_local_file_js(
+          file_name,
+          "text/markdown",
+          b64,
+          if is_last { prompt.as_str() } else { "" },
+          is_last,
+        );
+        match Self::eval_json(&wv, &js).await {
+          Some(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+            if is_last {
+              submitted = true;
+            }
+          }
+          Some(res) => {
+            file_error = res
+              .get("error")
+              .and_then(|v| v.as_str())
+              .filter(|s| !s.is_empty())
+              .unwrap_or("the file could not be attached")
+              .to_string();
+            break;
+          }
+          None => {
+            file_error = "the chat page did not respond while attaching a file".into();
+            break;
+          }
+        }
+      }
+    }
+    if !submitted {
+      if !file_error.is_empty() {
+        {
+          let mut st = self.inner.lock().await;
+          Self::network_log_locked(
+            &mut st,
+            project_id,
+            &format!(
+              "File attachment failed for \"{}\" ({file_error}); sending skill/dependency content inline instead.",
+              task.title
+            ),
+          );
+        }
+        self.persist_and_emit(app).await;
+      }
+      // Inline fallback caps dependency text so one huge output cannot
+      // blow up the composer; truncation is stated in the prompt itself.
+      let truncated: Vec<(String, String)>;
+      let inline_deps: &[(String, String)] = if dep_text.len() > 60000 {
+        truncated = vec![(
+          "Dependency outputs (truncated)".to_string(),
+          format!(
+            "{}\n\n[Truncated: dependency outputs exceeded 60000 characters and file attachment was unavailable.]",
+            dep_text.chars().take(60000).collect::<String>()
+          ),
+        )];
+        &truncated
+      } else {
+        dep_outputs
+      };
+      let inline_skills: Vec<(String, String)> = skills
+        .iter()
+        .map(|sk| (sk.name.clone(), serialize_skill_markdown(sk)))
+        .collect();
+      let prompt = make_prompt(&[], &inline_skills, false, inline_deps);
+      let inject_js = muse_scripts::build_inject_composer_js(&prompt, true);
+      let mut last_error = String::new();
+      for attempt in 0..5 {
+        if attempt > 0 {
+          tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        if is_cancelled(&self.network_project_clone(project_id).await) {
+          return NetworkDispatchOutcome::Cancelled;
+        }
+        match Self::eval_json(&wv, &inject_js).await {
+          Some(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+            submitted = true;
+            break;
+          }
+          Some(res) => {
+            if let Some(err) = res.get("error").and_then(|v| v.as_str()) {
+              if !err.is_empty() {
+                last_error = err.to_string();
+              }
+            }
+          }
+          None => {}
+        }
+      }
+      if !submitted {
+        let detail = if last_error.is_empty() {
+          String::new()
+        } else {
+          format!(" ({last_error})")
+        };
+        return NetworkDispatchOutcome::Failed(
+          format!(
+            "The task prompt could not be sent in {}'s project chat{detail}. Check that chat, then retry.",
+            member.alias
+          ),
+          String::new(),
+        );
+      }
+    }
+
+    // Wait for the reply: require submission evidence, then a settled
+    // (not generating) chat with a new assistant message. A pending
+    // approval keeps the wait going and is surfaced in the activity log.
+    let deadline = now_ms() + 15 * 60 * 1000;
+    let wait_started = now_ms();
+    let mut saw_submitted = false;
+    let mut idle_polls = 0;
+    let mut approval_logged = false;
+    let mut nudge_sent = false;
+    let mut latest_assistant = String::new();
+    while now_ms() < deadline {
+      tokio::time::sleep(Duration::from_millis(2000)).await;
+      if is_cancelled(&self.network_project_clone(project_id).await) {
+        return NetworkDispatchOutcome::Cancelled;
+      }
+      let state = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
+        .await
+        .unwrap_or(Value::Null);
+      // Capture the dedicated chat URL once the thread exists so later
+      // tasks return to this same chat.
+      if let Some(url) = state.get("url").and_then(|v| v.as_str()) {
+        if let Some(captured) =
+          crate::group_thread::normalize_group_thread_url(url, &adapter.thread_url_patterns)
+        {
+          self
+            .save_network_thread_binding(project_id, &member.account_id, &captured)
+            .await;
+        }
+      }
+      let messages: Vec<Value> = state
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+      let assistant_messages: Vec<&Value> = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+        .collect();
+      if let Some(last) = assistant_messages.last() {
+        if let Some(text) = last
+          .get("content")
+          .or_else(|| last.get("text"))
+          .and_then(|t| t.as_str())
+        {
+          if assistant_messages.len() > baseline_assistant_count
+            || text != baseline_last_assistant
+          {
+            latest_assistant = text.trim().to_string();
+          }
+        }
+      }
+      let user_total = state
+        .get("totalUserMessages")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+      let is_generating = state
+        .get("isGenerating")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let has_pending_approval = state
+        .get("hasPendingApproval")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      if is_generating || has_pending_approval || user_total > baseline_user_total {
+        saw_submitted = true;
+      }
+      if has_pending_approval {
+        idle_polls = 0;
+        if !approval_logged {
+          approval_logged = true;
+          {
+            let mut st = self.inner.lock().await;
+            Self::network_log_locked(
+              &mut st,
+              project_id,
+              &format!(
+                "\"{}\" is waiting on an approval in {}'s project chat.",
+                task.title, member.alias
+              ),
+            );
+          }
+          self.persist_and_emit(app).await;
+        }
+        continue;
+      }
+      if is_generating {
+        idle_polls = 0;
+        continue;
+      }
+      if saw_submitted {
+        idle_polls += 1;
+        if idle_polls >= 2 {
+          if latest_assistant.is_empty() {
+            return NetworkDispatchOutcome::Failed(
+              format!(
+                "{} finished without a readable text reply in the project chat. Open that chat to see what happened, then retry.",
+                member.alias
+              ),
+              String::new(),
+            );
+          }
+          return NetworkDispatchOutcome::Done(latest_assistant);
+        }
+        continue;
+      }
+      if !nudge_sent && now_ms() - wait_started >= 20_000 {
+        nudge_sent = true;
+        let _ = Self::eval_json(&wv, &muse_scripts::build_submit_composer_js("")).await;
+      }
+    }
+    if saw_submitted {
+      return NetworkDispatchOutcome::Failed(
+        format!(
+          "Timed out after 15 minutes waiting for {} to finish \"{}\" (an approval may still be pending in the project chat). Any partial reply text is kept on the task; retry to run it again.",
+          member.alias, task.title
+        ),
+        latest_assistant,
+      );
+    }
+    NetworkDispatchOutcome::Failed(
+      format!(
+        "The task prompt did not appear to be submitted in {}'s project chat. Check that chat, then retry.",
+        member.alias
+      ),
+      String::new(),
+    )
+  }
+
+  async fn save_network_thread_binding(
+    self: &Arc<Self>,
+    project_id: &str,
+    account_id: &str,
+    url: &str,
+  ) {
+    let mut st = self.inner.lock().await;
+    if st
+      .store
+      .network_thread_bindings
+      .get(project_id)
+      .and_then(|by_account| by_account.get(account_id))
+      .map(|existing| existing.as_str())
+      == Some(url)
+    {
+      return;
+    }
+    st.store
+      .network_thread_bindings
+      .entry(project_id.to_string())
+      .or_default()
+      .insert(account_id.to_string(), url.to_string());
+    save_store_atomic(&st.store, &st.store_path);
+  }
+
+  /// Opens (or returns to) the member's dedicated project chat, reusing
+  /// the group side-chat probe/new/return scripts. Returns an error
+  /// reason when isolation cannot be confirmed; sending is then blocked
+  /// rather than polluting the member's main chat.
+  async fn ensure_network_thread(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    wv: &tauri::Webview,
+    adapter: &SiteAdapterConfig,
+    project_id: &str,
+    account_id: &str,
+  ) -> Option<String> {
+    let host = wv
+      .url()
+      .ok()
+      .and_then(|u| u.host_str().map(String::from))
+      .unwrap_or_else(|| "muse.ai".into());
+    if !crate::group_thread::is_muse_host(&host) {
+      return None;
+    }
+    let probe_js = muse_scripts::build_group_thread_probe_js(adapter);
+    let bound: Option<String> = {
+      let st = self.inner.lock().await;
+      st.store
+        .network_thread_bindings
+        .get(project_id)
+        .and_then(|by_account| by_account.get(account_id))
+        .and_then(|raw| {
+          crate::group_thread::normalize_group_thread_url(raw, &adapter.thread_url_patterns)
+        })
+    };
+    let current_url = |probe: &Value| -> String {
+      crate::group_thread::group_capture_thread_url(
+        &wv.url().map(|u| u.to_string()).unwrap_or_default(),
+        probe.get("url").and_then(|v| v.as_str()),
+        true,
+        &adapter.thread_url_patterns,
+      )
+      .or_else(|| crate::group_thread::group_probe_thread_url(probe, &adapter.thread_url_patterns))
+      .or_else(|| {
+        probe
+          .get("url")
+          .and_then(|v| v.as_str())
+          .map(String::from)
+      })
+      .unwrap_or_else(|| wv.url().map(|u| u.to_string()).unwrap_or_default())
+    };
+
+    if let Some(bound) = bound {
+      let mut probe = Self::eval_json(wv, &probe_js).await.unwrap_or(Value::Null);
+      if probe.get("loggedOut").and_then(|v| v.as_bool()) == Some(true) {
+        return Some(
+          "This account's login session has expired. Sign in again in the workspace, then retry this task."
+            .into(),
+        );
+      }
+      if !crate::group_thread::group_bound_thread_url_mismatch(
+        &current_url(&probe),
+        Some(&bound),
+      ) {
+        return None;
+      }
+      let return_js = muse_scripts::build_group_return_to_thread_js(&bound);
+      for _ in 0..2 {
+        let _ = Self::eval_json(wv, &return_js).await;
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        probe = Self::eval_json(wv, &probe_js).await.unwrap_or(Value::Null);
+        if !crate::group_thread::group_bound_thread_url_mismatch(
+          &current_url(&probe),
+          Some(&bound),
+        ) {
+          return None;
+        }
+      }
+      if let Ok(url) = Url::parse(&bound) {
+        {
+          let mut st = self.inner.lock().await;
+          if let Some(entry) = st.warm_pool.get_mut(account_id) {
+            entry.ready = false;
+          }
+        }
+        let _ = wv.navigate(url);
+        for _ in 0..35 {
+          let ready = {
+            let st = self.inner.lock().await;
+            st.warm_pool
+              .get(account_id)
+              .map(|e| e.ready)
+              .unwrap_or(false)
+          };
+          if ready {
+            break;
+          }
+          tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        probe = Self::eval_json(wv, &probe_js).await.unwrap_or(Value::Null);
+        if !crate::group_thread::group_bound_thread_url_mismatch(
+          &current_url(&probe),
+          Some(&bound),
+        ) {
+          return None;
+        }
+      }
+      let _ = app;
+      return Some(
+        "Could not switch back to the member's dedicated project chat; sending was blocked to avoid polluting the main chat. Open the account, then retry this task."
+          .into(),
+      );
+    }
+
+    // No binding yet: wait for hydration, adopt an empty thread when the
+    // account is parked on one, otherwise click "New chat" (side chat).
+    let mut probe = Value::Null;
+    for _ in 0..20 {
+      probe = Self::eval_json(wv, &probe_js).await.unwrap_or(Value::Null);
+      if probe.get("loggedOut").and_then(|v| v.as_bool()) == Some(true) {
+        return Some(
+          "This account's login session has expired. Sign in again in the workspace, then retry this task."
+            .into(),
+        );
+      }
+      if probe.get("hasComposer").and_then(|v| v.as_bool()) == Some(true) {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if let Some(adopted) =
+      crate::group_thread::can_adopt_current_empty_thread(&probe, &adapter.thread_url_patterns)
+    {
+      self
+        .save_network_thread_binding(project_id, account_id, &adopted)
+        .await;
+      return None;
+    }
+    let before =
+      crate::group_thread::group_probe_thread_url(&probe, &adapter.thread_url_patterns);
+    let new_click_js = muse_scripts::build_group_new_thread_click_js(adapter);
+    for attempt in 0..4 {
+      if attempt > 0 {
+        let _ = Self::eval_json(wv, muse_scripts::RELAY_OPEN_SIDE_CHATS_JS).await;
+        tokio::time::sleep(Duration::from_millis(650)).await;
+      }
+      let mut click_res = Self::eval_json(wv, &new_click_js)
+        .await
+        .unwrap_or(Value::Null);
+      if click_res.get("clicked").and_then(|v| v.as_bool()) != Some(true) {
+        let _ = Self::eval_json(wv, muse_scripts::RELAY_OPEN_SIDE_CHATS_JS).await;
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        click_res = Self::eval_json(wv, &new_click_js)
+          .await
+          .unwrap_or(Value::Null);
+      }
+      if click_res.get("clicked").and_then(|v| v.as_bool()) == Some(true) {
+        for _ in 0..10 {
+          tokio::time::sleep(Duration::from_millis(350)).await;
+          let p2 = Self::eval_json(wv, &probe_js).await.unwrap_or(Value::Null);
+          if let Some(new_url) =
+            crate::group_thread::group_probe_thread_url(&p2, &adapter.thread_url_patterns)
+          {
+            if Some(&new_url) != before.as_ref() {
+              self
+                .save_network_thread_binding(project_id, account_id, &new_url)
+                .await;
+              return None;
+            }
+          }
+          let path = p2
+            .get("pathname")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+          if p2.get("hasComposer").and_then(|v| v.as_bool()) == Some(true)
+            && (path.contains("/new") || path.contains("/draft"))
+          {
+            return None;
+          }
+        }
+      }
+      tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+    Some(
+      "Dedicated project chat creation was not confirmed (the page may not have finished loading); sending was blocked to avoid polluting the main chat. Warm up the account, then retry this task."
+        .into(),
+    )
+  }
+
+  // ---- Muse Network relay RPC payloads ----
+
+  fn network_summary_json(p: &NetworkProject) -> Value {
+    let mut counts = serde_json::Map::new();
+    for status in ["pending", "running", "done", "failed", "blocked"] {
+      counts.insert(
+        status.to_string(),
+        json!(p.tasks.iter().filter(|t| t.status == status).count()),
+      );
+    }
+    json!({
+      "id": p.id,
+      "name": p.name,
+      "goal": p.goal,
+      "status": p.status,
+      "memberCount": p.members.len(),
+      "taskCounts": Value::Object(counts),
+      "updatedAtMs": p.updated_at_ms,
+    })
   }
 
   // MARK: - Multi-Account Shared Relay Vault & Auto-Handoff
@@ -8486,7 +13606,7 @@ impl AppManager {
         Some(oid) => {
           let found: Vec<_> = st.store.accounts.iter().filter(|a| a.id == oid).cloned().collect();
           if found.is_empty() {
-            return Err("未找到指定账号".into());
+            return Err("Specified account not found".into());
           }
           found
         }
@@ -8502,7 +13622,7 @@ impl AppManager {
       )
     };
     if accounts.is_empty() {
-      return Err("当前还没有可备份的 Muse 账号".into());
+      return Err("There is no Muse account available to back up yet".into());
     }
     let ts = now_ms();
     let mut last_target = String::new();
@@ -8525,7 +13645,7 @@ impl AppManager {
       last_target = relay_vault::write_account_documents(&docs, &cfg, &webdav).await?;
     }
     let msg = format!(
-      "已将 {} 个账号的记忆与任务档案备份至共享库（{}）",
+      "Backed up the memory and task profiles of {} accounts to the shared vault ({})",
       accounts.len(),
       last_target
     );
@@ -8575,7 +13695,7 @@ impl AppManager {
         .iter()
         .find(|a| a.id == source_account_id)
         .cloned()
-        .ok_or_else(|| "未找到源账号".to_string())?;
+        .ok_or_else(|| "Source account not found".to_string())?;
       let cfg = st.store.settings.relay_vault.clone();
       let valid_chain: Vec<String> = cfg
         .relay_chain_account_ids
@@ -8646,7 +13766,7 @@ impl AppManager {
 
     let Some(target) = next_acc else {
       let msg = format!(
-        "已将「{}」的任务接力包写入 emergency-handoff/pending/{file_name}，暂未找到可用健康接棒账号，待后续扫描自动认领",
+        "Wrote the task handoff package for "{}" to emergency-handoff/pending/{file_name}; no healthy receiving account is available yet, so a later scan will claim it automatically",
         source.alias
       );
       let mut st = self.inner.lock().await;
@@ -8670,13 +13790,13 @@ impl AppManager {
       self.mark_emergency_dispatched(&file_name).await;
       let archive_warn = match relay_vault::archive_emergency_task(&file_name, &md, &cfg, &webdav).await {
         Ok(()) => String::new(),
-        Err(e) => format!("（归档至 done/ 稍后重试：{e}）"),
+        Err(e) => format!("(archiving to done/ will be retried later: {e})"),
       };
       let msg = format!(
-        "已将「{}」任务自动接力给「{}」{}",
+        "Automatically handed off the task from "{}" to "{}"{}",
         source.alias,
         target.alias,
-        if archive_warn.is_empty() { "并归档至 done/" } else { &archive_warn }
+        if archive_warn.is_empty() { " and archived it to done/" } else { &archive_warn }
       );
       let mut st = self.inner.lock().await;
       st.relay_vault_status.last_relay_at_ms = Some(ts);
@@ -8685,7 +13805,7 @@ impl AppManager {
       Ok((true, Some(target.alias), Some(file_name), msg))
     } else {
       let msg = format!(
-        "已写入紧急接力包 {file_name} 并切到「{}」，页面尚未就绪，下次扫描将继续认领",
+        "Wrote the emergency handoff package {file_name} and switched to "{}"; the page is not ready yet, so the next scan will continue claiming it",
         target.alias
       );
       let mut st = self.inner.lock().await;
@@ -8837,13 +13957,13 @@ impl AppManager {
 
     let msg = if dispatched_count > 0 {
       format!(
-        "扫描紧急文件夹完成：已自动认领并接力 {dispatched_count} 个任务，剩余 {} 个待处理",
+        "Emergency folder scan complete: automatically claimed and handed off {dispatched_count} tasks, {} remaining",
         remaining.len()
       )
     } else if remaining.is_empty() {
-      "扫描紧急文件夹完成：当前无待接力任务".into()
+      "Emergency folder scan complete: no pending handoff tasks".into()
     } else {
-      format!("发现 {} 个待接力任务", remaining.len())
+      format!("Found {} pending handoff tasks", remaining.len())
     };
     let rem_len = remaining.len();
     {
@@ -8907,7 +14027,7 @@ impl AppManager {
         return;
       }
       let rem = relay_vault::remaining_quota_percent(&acc).unwrap_or(0);
-      let reason = format!("自动限额监测：剩余额度 {rem}% ≤ 阈值 {threshold}%");
+      let reason = format!("Automatic quota monitoring: remaining quota {rem}% ≤ threshold {threshold}%");
       if this
         .run_emergency_handoff(&app, &acc.id, None, &reason)
         .await
@@ -9050,7 +14170,7 @@ impl AppManager {
         let js = muse_scripts::build_inject_composer_js(&prompt, auto_submit);
         let mut res = Self::eval_json(&wv, &js)
           .await
-          .unwrap_or_else(|| json!({ "ok": false, "error": "注入失败" }));
+          .unwrap_or_else(|| json!({ "ok": false, "error": "Injection failed" }));
         if res.get("ok").and_then(|v| v.as_bool()) == Some(true) && auto_submit {
           self.usage_tracker.record_muse_turn(&target_id, &alias, &prompt, "");
         }
@@ -9231,10 +14351,10 @@ impl AppManager {
         };
 
         if !bridge_enabled {
-          return json!({ "ok": false, "error": "请先在「Muse Code → 外部连接与自动化」中开启「本机电脑桥接」并配置白名单目录" });
+          return json!({ "ok": false, "error": "Enable "Local Computer Bridge" and configure allowlist directories under "Muse Code → External connections & automation" first" });
         }
         if allowed_dirs.is_empty() {
-          return json!({ "ok": false, "error": "请先在「本机电脑桥接」中添加至少一个允许访问的白名单目录，以保护本机文件安全" });
+          return json!({ "ok": false, "error": "Add at least one allowlist directory under "Local Computer Bridge" first to protect local files" });
         }
         let resolved = match crate::local_bridge::resolve_whitelisted_path(&raw_path, &allowed_dirs, false) {
           Ok(p) => p,
@@ -9246,33 +14366,33 @@ impl AppManager {
           use base64::Engine;
           use std::io::Read;
           let meta = std::fs::metadata(&resolved_clone)
-            .map_err(|e| format!("读取文件信息失败: {e}"))?;
+            .map_err(|e| format!("Failed to read file information: {e}"))?;
           if !meta.is_file() {
-            return Err("目标路径不是普通文件".into());
+            return Err("Target path is not a regular file".into());
           }
           if meta.len() == 0 {
-            return Err("目标文件为空".into());
+            return Err("Target file is empty".into());
           }
           if meta.len() > MAX_UPLOAD_BYTES as u64 {
-            return Err("文件体积超过 20 MB 上限".into());
+            return Err("File size exceeds the 20 MB limit".into());
           }
           let file = std::fs::File::open(&resolved_clone)
-            .map_err(|e| format!("打开文件失败: {e}"))?;
+            .map_err(|e| format!("Failed to open the file: {e}"))?;
           let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_UPLOAD_BYTES));
           file
             .take((MAX_UPLOAD_BYTES + 1) as u64)
             .read_to_end(&mut buf)
-            .map_err(|e| format!("读取文件失败: {e}"))?;
+            .map_err(|e| format!("Failed to read the file: {e}"))?;
           if buf.is_empty() {
-            return Err("目标文件为空".into());
+            return Err("Target file is empty".into());
           }
           if buf.len() > MAX_UPLOAD_BYTES {
-            return Err("文件体积超过 20 MB 上限".into());
+            return Err("File size exceeds the 20 MB limit".into());
           }
           Ok(base64::engine::general_purpose::STANDARD.encode(&buf))
         })
         .await
-        .unwrap_or_else(|_| Err("后台读取文件任务失败".into()));
+        .unwrap_or_else(|_| Err("Background file-read task failed".into()));
         let b64 = match read_res {
           Ok(s) => s,
           Err(e) => return json!({ "ok": false, "error": e }),
@@ -9317,7 +14437,7 @@ impl AppManager {
         let js = muse_scripts::build_upload_local_file_js(&file_name, mime, &b64, &prompt, auto_submit);
         let mut res = Self::eval_json(&wv, &js)
           .await
-          .unwrap_or_else(|| json!({ "ok": false, "error": "上传注入失败" }));
+          .unwrap_or_else(|| json!({ "ok": false, "error": "Upload injection failed" }));
         if let Some(obj) = res.as_object_mut() {
           obj.insert("accountId".into(), json!(target_id));
           obj.insert("accountAlias".into(), json!(alias));
@@ -9989,5 +15109,87 @@ mod tests {
     assert!(AppManager::validate_download_dir("   ").unwrap().is_empty());
     assert!(AppManager::validate_download_dir("D:\\bad\npath").is_err());
     assert!(AppManager::validate_download_dir("relative/dir").is_err());
+  }
+
+  #[test]
+  fn error_boundary_decision_reloads_screenshot_page() {
+    // Screenshot DOM: body is exactly "Something went wrong", no composer.
+    let health = serde_json::json!({
+      "state": "unhealthy", "reason": "error_page", "errorBoundary": true,
+      "errorPage": true, "hasComposer": false, "hasChat": false,
+      "protected": false, "working": false, "needsAuth": false, "draft": false
+    });
+    // Switch-back: immediate regardless of background duration.
+    assert_eq!(
+      error_boundary_decision(&health, false, None, 0, 100_000, true),
+      ErrorBoundaryDecision::Reload
+    );
+    // Foreground watchdog: first sighting waits out the grace period.
+    assert_eq!(
+      error_boundary_decision(&health, false, None, 0, 100_000, false),
+      ErrorBoundaryDecision::Wait
+    );
+    assert_eq!(
+      error_boundary_decision(&health, false, Some(100_000), 0, 100_000 + ERROR_BOUNDARY_GRACE_MS - 1, false),
+      ErrorBoundaryDecision::Wait
+    );
+    assert_eq!(
+      error_boundary_decision(&health, false, Some(100_000), 0, 100_000 + ERROR_BOUNDARY_GRACE_MS, false),
+      ErrorBoundaryDecision::Reload
+    );
+    // Exhausted recently: cooldown wins even on switch-back.
+    assert_eq!(
+      error_boundary_decision(&health, false, None, 200_000, 100_000, true),
+      ErrorBoundaryDecision::Cooldown
+    );
+    // Busy with Transfer/Skills/Network/group work: never reload.
+    assert_eq!(
+      error_boundary_decision(&health, true, None, 0, 100_000, true),
+      ErrorBoundaryDecision::Protected
+    );
+  }
+
+  #[test]
+  fn error_boundary_decision_ignores_healthy_chat_with_phrase() {
+    // A chat merely containing the phrase keeps its composer: the probe
+    // reports healthy and errorBoundary=false.
+    let healthy = serde_json::json!({
+      "state": "healthy", "reason": "ok", "errorBoundary": false,
+      "hasComposer": true, "hasChat": true, "protected": false
+    });
+    assert_eq!(
+      error_boundary_decision(&healthy, false, None, 0, 100_000, true),
+      ErrorBoundaryDecision::Ignore
+    );
+    // Working / needs-auth / draft pages are protected even if flagged.
+    for key in ["working", "needsAuth", "draft", "protected"] {
+      let mut h = serde_json::json!({
+        "state": "protected", "reason": "working", "errorBoundary": true
+      });
+      h[key] = serde_json::json!(true);
+      assert_eq!(
+        error_boundary_decision(&h, false, None, 0, 100_000, true),
+        ErrorBoundaryDecision::Protected,
+        "{key}"
+      );
+    }
+    // Still loading after a load/switch: never race it.
+    let loading = serde_json::json!({
+      "state": "unhealthy", "reason": "error_page", "errorBoundary": true,
+      "readyState": "loading"
+    });
+    assert_eq!(
+      error_boundary_decision(&loading, false, Some(0), 0, 100_000, true),
+      ErrorBoundaryDecision::Ignore
+    );
+    // Sign-in page carrying the phrase is not reload-worthy.
+    let sign_in = serde_json::json!({
+      "state": "healthy", "reason": "sign_in", "errorBoundary": true,
+      "protected": true
+    });
+    assert_eq!(
+      error_boundary_decision(&sign_in, false, None, 0, 100_000, true),
+      ErrorBoundaryDecision::Protected
+    );
   }
 }

@@ -152,7 +152,7 @@ impl MuseCodeProxyServer {
           Err(err) => {
             if let Ok(mut g) = state.lock() {
               g.running = false;
-              g.last_error = Some(format!("绑定 {} 失败: {}", bind_addr, err));
+              g.last_error = Some(format!("Failed to bind {}: {}", bind_addr, err));
             }
             if let Some(cb) = &on_update {
               cb();
@@ -286,7 +286,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<ParsedRequest> {
 
 async fn send_json_error(stream: &mut TcpStream, status: u16, msg: &str) {
   let body = serde_json::json!({
-    "error": { "message": msg, "type": "muse_switcher_proxy_error" }
+    "error": { "message": msg, "type": "muse_manager_proxy_error" }
   })
   .to_string();
   let resp = format!(
@@ -352,7 +352,7 @@ async fn handle_connection(
     return;
   }
   if req.path == "/health" || req.path == "/v1/health" {
-    let body = r#"{"ok":true,"service":"muse-switcher-proxy"}"#;
+    let body = r#"{"ok":true,"service":"muse-manager-proxy"}"#;
     let resp = format!(
       "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
       body.len(),
@@ -367,14 +367,14 @@ async fn handle_connection(
     send_json_error(
       &mut stream,
       503,
-      "Muse Switcher 本地代理未选定激活的第三方供应商，请先在 Muse Code 标签页启用一个供应商。",
+      "The Muse Manager local proxy has no active third-party provider selected. Enable a provider on the Muse Code tab first.",
     )
     .await;
     return;
   };
 
   let Some(target_url) = resolve_upstream_url(&provider.base_url, &req.path) else {
-    send_json_error(&mut stream, 500, "上游 Base URL 无效").await;
+    send_json_error(&mut stream, 500, "Invalid upstream Base URL").await;
     return;
   };
 
@@ -466,7 +466,7 @@ async fn handle_connection(
       if let Ok(mut g) = state.lock() {
         g.last_error = Some(e.to_string());
       }
-      send_json_error(&mut stream, 502, &format!("上游请求失败: {}", e)).await;
+      send_json_error(&mut stream, 502, &format!("Upstream request failed: {}", e)).await;
       return;
     }
   };
@@ -477,7 +477,7 @@ async fn handle_connection(
       match build_req(req.body.clone()).send().await {
         Ok(r2) => resp = r2,
         Err(e) => {
-          send_json_error(&mut stream, 502, &format!("上游重试失败: {}", e)).await;
+          send_json_error(&mut stream, 502, &format!("Upstream retry failed: {}", e)).await;
           return;
         }
       }
@@ -529,7 +529,7 @@ async fn handle_connection(
       let bytes = match chunk_res {
         Ok(b) => b,
         Err(e) => {
-          upstream_stream_err = Some(format!("读取上游流式响应中断: {e}"));
+          upstream_stream_err = Some(format!("Reading the upstream streaming response was interrupted: {e}"));
           break;
         }
       };
@@ -661,14 +661,14 @@ async fn handle_connection(
         Ok(c) => c,
         Err(e) => {
           if let Ok(mut g) = state.lock() {
-            g.last_error = Some(format!("读取上游响应失败: {e}"));
+            g.last_error = Some(format!("Failed to read the upstream response: {e}"));
           }
-          send_json_error(&mut stream, 502, &format!("读取上游响应中断: {e}")).await;
+          send_json_error(&mut stream, 502, &format!("Reading the upstream response was interrupted: {e}")).await;
           return;
         }
       };
       if bytes.len().saturating_add(chunk.len()) > MAX_PROXY_RESPONSE_BYTES {
-        send_json_error(&mut stream, 502, "上游响应体超过 16MB 安全上限").await;
+        send_json_error(&mut stream, 502, "Upstream response body exceeds the 16 MB safety limit").await;
         return;
       }
       bytes.extend_from_slice(&chunk);

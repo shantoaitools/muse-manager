@@ -26,7 +26,7 @@ pub fn resolve_whitelisted_path(
 ) -> Result<PathBuf, String> {
   let trimmed = raw_path.trim();
   if trimmed.is_empty() {
-    return Err("路径不能为空".into());
+    return Err("Path must not be empty".into());
   }
   let canonical_roots: Vec<PathBuf> = allowed_dirs
     .iter()
@@ -36,43 +36,43 @@ pub fn resolve_whitelisted_path(
     .filter(|p| p.is_dir())
     .collect();
   if canonical_roots.is_empty() {
-    return Err("尚未配置有效的本机白名单目录，请先在「本机电脑桥接」中添加目录".into());
+    return Err("No valid local allowlist directory is configured yet. Add a directory under "Local Computer Bridge" first".into());
   }
 
   let input_path = Path::new(trimmed);
   let candidate = if input_path.exists() {
-    fs::canonicalize(input_path).map_err(|e| format!("解析路径失败: {e}"))?
+    fs::canonicalize(input_path).map_err(|e| format!("Failed to resolve the path: {e}"))?
   } else if allow_non_existent_leaf {
     if fs::symlink_metadata(input_path).is_ok() {
-      return Err("访问被拒绝：目标路径是悬空符号链接".into());
+      return Err("Access denied: the target path is a dangling symbolic link".into());
     }
     let parent = input_path
       .parent()
-      .ok_or_else(|| "无法解析目标父目录".to_string())?;
+      .ok_or_else(|| "Could not resolve the target parent directory".to_string())?;
     let leaf = input_path
       .file_name()
       .and_then(|s| s.to_str())
-      .ok_or_else(|| "无效的文件名".to_string())?;
+      .ok_or_else(|| "Invalid file name".to_string())?;
     if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains('/') || leaf.contains('\\') {
-      return Err("无效的文件名".into());
+      return Err("Invalid file name".into());
     }
     if input_path
       .components()
       .any(|c| matches!(c, Component::ParentDir))
     {
-      return Err("路径中不允许包含 ..".into());
+      return Err("Path must not contain ..".into());
     }
-    let canon_parent = fs::canonicalize(parent).map_err(|_| format!("目标父目录不存在: {}", parent.display()))?;
+    let canon_parent = fs::canonicalize(parent).map_err(|_| format!("Target parent directory does not exist: {}", parent.display()))?;
     if !canon_parent.is_dir() {
-      return Err("目标父路径不是目录".into());
+      return Err("Target parent path is not a directory".into());
     }
     canon_parent.join(leaf)
   } else {
-    return Err(format!("路径不存在: {trimmed}"));
+    return Err(format!("Path does not exist: {trimmed}"));
   };
 
   if !canonical_roots.iter().any(|root| candidate.starts_with(root)) {
-    return Err("访问被拒绝：目标路径不在已授权白名单目录内".into());
+    return Err("Access denied: the target path is not inside an authorized allowlist directory".into());
   }
   Ok(candidate)
 }
@@ -83,7 +83,7 @@ pub async fn execute_local_tool(
   config: &LocalBridgeConfig,
 ) -> Value {
   if !config.enabled {
-    return json!({ "ok": false, "tool": tool, "error": "本机电脑桥接未开启" });
+    return json!({ "ok": false, "tool": tool, "error": "Local Computer Bridge is not enabled" });
   }
 
   match tool {
@@ -154,7 +154,7 @@ pub async fn execute_local_tool(
               let note = if truncated { "\n...[truncated at 128 KB]" } else { "" };
               json!({ "ok": true, "tool": tool, "output": format!("{txt}{note}") })
             }
-            None => json!({ "ok": false, "tool": tool, "error": "文件不是有效的 UTF-8 文本" }),
+            None => json!({ "ok": false, "tool": tool, "error": "File is not valid UTF-8 text" }),
           }
         }
         Err(e) => json!({ "ok": false, "tool": tool, "error": e.to_string() }),
@@ -164,10 +164,10 @@ pub async fn execute_local_tool(
     "fs_write_file" => {
       let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
       let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
-        return json!({ "ok": false, "tool": tool, "error": "缺少 content 字段" });
+        return json!({ "ok": false, "tool": tool, "error": "Missing content field" });
       };
       if content.len() > MAX_WRITE_BYTES {
-        return json!({ "ok": false, "tool": tool, "error": "写入内容超过 512 KB 上限" });
+        return json!({ "ok": false, "tool": tool, "error": "Content to write exceeds the 512 KB limit" });
       }
       let file = match resolve_whitelisted_path(raw_path, &config.allowed_dirs, true) {
         Ok(p) => p,
@@ -177,7 +177,7 @@ pub async fn execute_local_tool(
         Ok(_) => json!({
           "ok": true,
           "tool": tool,
-          "output": format!("已写入 {}（{} 字节）", file.display(), content.len())
+          "output": format!("Wrote {} ({} bytes)", file.display(), content.len())
         }),
         Err(e) => json!({ "ok": false, "tool": tool, "error": e.to_string() }),
       }
@@ -190,14 +190,14 @@ pub async fn execute_local_tool(
         Err(e) => return json!({ "ok": false, "tool": tool, "error": e }),
       };
       match open::that(&target) {
-        Ok(_) => json!({ "ok": true, "tool": tool, "output": format!("已使用系统默认应用打开 {}", target.display()) }),
+        Ok(_) => json!({ "ok": true, "tool": tool, "output": format!("Opened {} with the system default app", target.display()) }),
         Err(e) => json!({ "ok": false, "tool": tool, "error": e.to_string() }),
       }
     }
 
     "shell_run" => {
       if !config.allow_shell {
-        return json!({ "ok": false, "tool": tool, "error": "本机终端命令执行未开启，请在「本机电脑桥接」中手动启用" });
+        return json!({ "ok": false, "tool": tool, "error": "Local terminal command execution is not enabled. Enable it manually under "Local Computer Bridge"" });
       }
       let cmd = args
         .get("command")
@@ -206,7 +206,7 @@ pub async fn execute_local_tool(
         .trim()
         .to_string();
       if cmd.is_empty() {
-        return json!({ "ok": false, "tool": tool, "error": "command 不能为空" });
+        return json!({ "ok": false, "tool": tool, "error": "command must not be empty" });
       }
       let raw_cwd = args
         .get("cwd")
@@ -218,7 +218,7 @@ pub async fn execute_local_tool(
         .unwrap_or_default();
       let cwd = match resolve_whitelisted_path(&raw_cwd, &config.allowed_dirs, false) {
         Ok(p) if p.is_dir() => strip_verbatim_prefix(&p),
-        Ok(_) => return json!({ "ok": false, "tool": tool, "error": "cwd 必须是有效目录" }),
+        Ok(_) => return json!({ "ok": false, "tool": tool, "error": "cwd must be a valid directory" }),
         Err(e) => return json!({ "ok": false, "tool": tool, "error": e }),
       };
       let child_fut = tokio::process::Command::new("cmd")
@@ -252,11 +252,11 @@ pub async fn execute_local_tool(
           json!({ "ok": out.status.success(), "tool": tool, "output": combined })
         }
         Ok(Err(e)) => json!({ "ok": false, "tool": tool, "error": e.to_string() }),
-        Err(_) => json!({ "ok": false, "tool": tool, "error": "命令执行超时（15 秒）" }),
+        Err(_) => json!({ "ok": false, "tool": tool, "error": "Command execution timed out (15 seconds)" }),
       }
     }
 
-    _ => json!({ "ok": false, "tool": tool, "error": format!("不支持的工具: {tool}") }),
+    _ => json!({ "ok": false, "tool": tool, "error": format!("Unsupported tool: {tool}") }),
   }
 }
 
