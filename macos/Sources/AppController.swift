@@ -615,20 +615,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   static let restoreBackoffSeconds: [Double] = [2, 5, 12]
   static let restoreCooldownMs: Int64 = 30 * 1000
   /// Foreground watchdog grace: the exact error-boundary page must still
-  /// be showing this long after first detection (the probe timer runs
-  /// every 5s, so at least two sightings) before the watchdog reloads it.
+  /// be showing this long after first detection (the fast watchdog
+  /// probes every 1s, so at least two sightings) before it reloads.
   /// Switch-back detection is immediate instead.
-  static let errorBoundaryGraceMs: Int64 = 4_500
+  static let errorBoundaryGraceMs: Int64 = 800
   /// How long a working / needs-auth flag may veto recovery of the exact
   /// error-boundary page. That page has no composer and no chat, so the
   /// flag is necessarily stale (leftover aria-busy shell, stop button,
   /// approval helper, or a stuck native bot-state) and must not block
   /// recovery forever. The probe already clears these flags on the exact
   /// page; this is the native backstop.
-  static let errorBoundaryStuckWorkingMs: Int64 = 15_000
+  static let errorBoundaryStuckWorkingMs: Int64 = 2_500
   /// Same backstop for native busy flags (Transfer / Skills / Network /
   /// group turn / sync).
-  static let errorBoundaryStuckBusyMs: Int64 = 60_000
+  static let errorBoundaryStuckBusyMs: Int64 = 10_000
   /// Cooldown after an exhausted error-boundary sequence; the attempt
   /// budget resets when it expires (matches Windows/Android).
   static let errorBoundaryExhaustedCooldownMs: Int64 = 90_000
@@ -698,6 +698,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private var groupContextSynced: [String: String] = [:]
 
   private var probeTimer: Timer?
+  private var errorWatchdogTimer: Timer?
   private var probeIdleTickCount: Int = 0
   private var silentSyncTimer: Timer?
   private var updateCheckTimer: Timer?
@@ -878,6 +879,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   func applicationWillTerminate(_ notification: Notification) {
     isQuitting = true
     probeTimer?.invalidate()
+    errorWatchdogTimer?.invalidate()
     silentSyncTimer?.invalidate()
     updateCheckTimer?.invalidate()
     relayVaultTimer?.invalidate()
@@ -2976,6 +2978,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   private func startTimers() {
     probeTimer?.invalidate()
+    // 1s fast error-boundary watchdog (see errorBoundaryGraceMs): the
+    // exact error page reloads within ~1-2s instead of waiting for the
+    // 5s probe tick plus grace. Bounded recovery; healthy/draft/auth
+    // pages are never reloaded.
+    errorWatchdogTimer?.invalidate()
+    errorWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+      Task { @MainActor in
+        await self?.checkForegroundErrorBoundaryWatchdog()
+      }
+    }
     probeIdleTickCount = 0
     probeTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
       Task { @MainActor in
