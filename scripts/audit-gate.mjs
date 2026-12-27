@@ -13,7 +13,8 @@ const errors = [];
 const checks = [];
 
 function read(rel) {
-  return fs.readFileSync(path.join(ROOT, rel), "utf8");
+  // Normalize CRLF (Windows checkouts) so content assertions are platform-stable.
+  return fs.readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 }
 
 function assert(cond, msg) {
