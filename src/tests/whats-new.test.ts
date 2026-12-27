@@ -22,8 +22,8 @@ test("whats-new matches normalized version tags and shows once per release", () 
   assert.equal(shouldAutoShowWhatsNew("1.9.3", "v1.9.3"), false);
   assert.equal(shouldAutoShowWhatsNew("9.9.9", null), false);
 
-  assert.equal(getLatestWhatsNew().version, "1.9.9-custom.3");
-  assert.ok(getLatestWhatsNew().items.some((item) => item.id === "new-github-home"));
+  assert.equal(getLatestWhatsNew().version, "1.9.9-custom.4");
+  assert.ok(getLatestWhatsNew().items.some((item) => item.id === "error-recovery-hardened"));
   assert.equal(shouldAutoShowWhatsNew("1.9.9-custom.1", "1.9.9"), true);
   assert.equal(shouldAutoShowWhatsNew("1.9.9-custom.1", "v1.9.9-custom.1"), false);
   assert.equal(shouldAutoShowWhatsNew("1.9.8", "1.9.7"), true);

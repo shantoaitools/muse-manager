@@ -23,9 +23,9 @@ test("core version dominates the custom revision", () => {
 });
 
 test("parseVersionParts handles tags, build metadata and junk", () => {
-  assert.deepEqual(parseVersionParts("v1.9.9-custom.3"), {
+  assert.deepEqual(parseVersionParts("v1.9.9-custom.4"), {
     core: [1, 9, 9],
-    customRevision: 3,
+    customRevision: 4,
   });
   assert.deepEqual(parseVersionParts("1.9.9"), {
     core: [1, 9, 9],

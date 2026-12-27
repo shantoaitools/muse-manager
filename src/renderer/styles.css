@@ -182,7 +182,7 @@ html, body, #app {
   filter: drop-shadow(0 2px 5px rgba(0, 100, 224, 0.22));
 }
 
-.brand-mark svg {
+.brand-mark svg, .brand-mark img {
   width: 26px;
   height: 26px;
   display: block;
@@ -1049,7 +1049,7 @@ html, body, #app {
   filter: drop-shadow(0 8px 18px rgba(0, 100, 224, 0.24));
 }
 
-.atelier-emblem svg {
+.atelier-emblem svg, .atelier-emblem img {
   width: 60px;
   height: 60px;
   display: block;
@@ -1437,6 +1437,25 @@ html, body, #app {
   color: var(--warn);
 }
 
+/* English status/expiry labels (Working / Instant / Expiry Unknown) are far
+   wider than upstream's Chinese pills, so name + status + expiry + shortcut
+   no longer fit the ~200px compact name row: the name was crushed to an
+   ellipsis and the pills displaced it. Compact cards therefore use a
+   deterministic two-row head — name + shortcut, then status/expiry pills —
+   with the quota/email row below, in every state. */
+.acc-card.compact .acc-head {
+  align-items: flex-start;
+}
+
+.compact-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 5px;
+  margin-top: 3px;
+  min-width: 0;
+}
+
 /* ==================== Muse Power Features (v1.3.0) ==================== */
 .nav-icon-group {
   display: inline-flex;
@@ -1655,6 +1674,10 @@ html, body, #app {
 }
 
 .compact-quota-text {
+  /* min-width:0 lets a long email/plan label ellipsize inside the row
+     instead of overflowing the card (flex items default to min-width:auto). */
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 11px;
   color: var(--text-sub);
   white-space: nowrap;
@@ -1759,8 +1782,11 @@ html, body, #app {
 }
 
 .quota-label {
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .quota-val {
@@ -2128,6 +2154,21 @@ html, body, #app {
   flex-wrap: wrap;
   gap: 5px;
   align-items: center;
+  min-width: 0;
+}
+
+/* Card rows must never exceed the card: long emails, plan labels and badge
+   text shrink/ellipsize or wrap to the next line instead of overlapping. */
+.acc-card > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.acc-card .badge,
+.acc-card .acc-tag-pill {
+  flex-shrink: 0;
+  max-width: 100%;
+  white-space: nowrap;
 }
 
 .acc-ops {
@@ -5342,7 +5383,11 @@ code {
   .btn:active:not(:disabled) {
     transform: scale(0.97);
   }
-  .acc-card:hover,
+  /* Account cards keep their position on hover (shadow only): a translate
+     made the whole card, badges included, jump up over its neighbours. */
+  .acc-card:hover {
+    box-shadow: var(--card-shadow-hover);
+  }
   .panel-card:hover,
   .card:hover,
   .grp-tpl-card:hover {

@@ -29,6 +29,26 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
+    version: "1.9.9-custom.4",
+    headline: "What's New in v1.9.9-custom.4",
+    items: [
+      {
+        id: "error-recovery-hardened",
+        badge: "RELIABILITY",
+        title: "Error Pages Recover Themselves",
+        desc: "A stuck \"Something went wrong\" page now reloads itself within seconds, even if the account looked busy or working. Healthy chats, drafts and sign-in pages are never reloaded.",
+        actionLabel: "Got it",
+      },
+      {
+        id: "new-logo",
+        badge: "BRANDING",
+        title: "New Muse Manager Logo",
+        desc: "The new blue Muse Manager logo now appears on the app icon, tray, Android launcher, docs and README. Account cards also got a layout fix so status badges never overlap the account name.",
+        actionLabel: "Nice",
+      },
+    ],
+  },
+  {
     version: "1.9.9-custom.3",
     headline: "What's New in v1.9.9-custom.3",
     items: [

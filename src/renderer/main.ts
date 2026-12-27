@@ -2741,10 +2741,12 @@ function renderAccountCard(
             <div class="acc-name-row">
               ${pinBadge}
               <span class="acc-name">${esc(acc.alias)}</span>
+              <span class="kbd">${formatAccountShortcutBadge(idx)}</span>
+            </div>
+            <div class="compact-status-row">
               ${warmPill}
               ${vidCdPill}
               <span class="compact-expiry ${expiry.tone}">${esc(compactExpiry)}</span>
-              <span class="kbd">${formatAccountShortcutBadge(idx)}</span>
             </div>
             ${
               needsAuth
@@ -3776,7 +3778,7 @@ function renderAccountsStage(): string {
                 <button class="btn" id="btn-empty-legacy">${ICO.upload} Migrate Legacy Backup</button>
               </div>
               <div class="hint-text" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <span>Current version v${esc(snapshot?.appVersion || "1.9.9-custom.3")}</span>
+                <span>Current version v${esc(snapshot?.appVersion || "1.9.9-custom.4")}</span>
                 <span>·</span>
                 <button class="btn xs ghost" id="btn-empty-check-update" style="padding:1px 6px">Check for Updates</button>
                 <span>·</span>
