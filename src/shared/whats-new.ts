@@ -29,6 +29,19 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
+    version: "1.9.9-custom.6",
+    headline: "What's New in v1.9.9-custom.6",
+    items: [
+      {
+        id: "instant-error-recovery",
+        badge: "RELIABILITY",
+        title: "Error Pages Now Recover Almost Instantly",
+        desc: "If muse.ai shows the \"Something went wrong\" page, Muse Manager now detects it and reloads the account almost instantly, bringing you straight back to your chat instead of leaving you stuck on the error. Healthy chats, drafts and sign-in pages are never reloaded.",
+        actionLabel: "Got it",
+      },
+    ],
+  },
+  {
     version: "1.9.9-custom.5",
     headline: "What's New in v1.9.9-custom.5",
     items: [

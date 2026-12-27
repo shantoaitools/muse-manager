@@ -2,10 +2,10 @@
   "lastSyncDate": "2026-12-27",
   "lastSyncNote": "Initial base snapshot imported from upstream v1.9.9; custom changes #1-#8 applied on top. Update upstreamBaseVersion/upstreamBaseCommit/ourVersion/lastSyncDate on every upstream sync (see UPDATING.md).",
   "ourRepo": "shantoaitools/muse-manager",
-  "ourVersion": "1.9.9-custom.5",
-  "releaseTag": "v1.9.9-custom.5",
+  "ourVersion": "1.9.9-custom.6",
+  "releaseTag": "v1.9.9-custom.6",
   "upstreamBaseCommit": "134357fbf3eccf98bdedcbe860242346d0ad8ae9",
   "upstreamBaseVersion": "1.9.9",
   "upstreamRepo": "lucaisgrowing/muse-switcher",
-  "versionScheme": "<upstream core>-custom.<n>, e.g. 1.9.9-custom.1. The custom revision sorts after the plain core: 1.9.9 < 1.9.9-custom.1 < 1.9.9-custom.5 < 1.9.10. See UPDATING.md."
+  "versionScheme": "<upstream core>-custom.<n>, e.g. 1.9.9-custom.1. The custom revision sorts after the plain core: 1.9.9 < 1.9.9-custom.1 < 1.9.9-custom.6 < 1.9.10. See UPDATING.md."
 }
