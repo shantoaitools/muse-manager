@@ -2057,8 +2057,8 @@ enum MuseScripts {
           if (el.disabled || el.readOnly) return false;
           const type = String(el.getAttribute('type') || '').toLowerCase();
           if (type === 'hidden' || type === 'password' || type === 'email' || type === 'search') return false;
-          const ph = String(el.getAttribute('placeholder') || el.getAttribute('aria-label') || '').toLowerCase();
-          if (/\b(search|filter)\b/.test(ph)) return false;
+          const ph = String(el.getAttribute('placeholder') || el.getAttribute('aria-label') || el.getAttribute('aria-placeholder') || '').toLowerCase();
+          if (/\b(search|find|filter)\b/.test(ph)) return false;
           return isVis(el, 80, 16);
         });
       out.hasComposer = composers.length > 0;
@@ -2071,7 +2071,16 @@ enum MuseScripts {
         return text !== placeholder;
       });
 
-      out.hasChatContent = !!document.querySelector('article, [data-testid*="message" i]');
+      const errorHeadingRe = /(?:^|\n)\s*(?:Something went wrong|Application Error)\b[^.!?\n]{0,80}[.!?]?\s*(?:\n|$)/i;
+      // An <article> wrapping the error card itself is not chat content:
+      // require real text, and a short node whose own line is the error
+      // heading does not count.
+      out.hasChatContent = Array.from(
+        document.querySelectorAll('[data-message-author-role], article, [data-testid*="message" i]')
+      ).some((el) => {
+        const text = String(el.innerText || el.textContent || '').trim();
+        return text.length >= 2 && !(text.length <= 300 && errorHeadingRe.test(text));
+      });
       out.hasAppChrome = !!document.querySelector('[data-hatch-avatar-host], [data-hatch-media-owner="avatar-layer"], nav a[href*="/settings"], a[href*="/spaces"], button[aria-label*="New chat" i]');
 
       const chromeText = Array.from(document.querySelectorAll(
@@ -2094,9 +2103,15 @@ enum MuseScripts {
       // control. A healthy chat merely containing the phrase keeps its
       // composer/chat and never matches. Classified distinctly so the
       // switch-back check and foreground watchdog can recover exactly it.
+      const headingText = Array.from(document.querySelectorAll('h1, h2, [role="heading"], [role="alert"]'))
+        .map((el) => String(el.innerText || el.textContent || '').trim())
+        .filter(Boolean)
+        .join('\n');
+      const pageTextLen = Math.max(trimmed.length, headingText.length);
       out.errorBoundary = isMuse && !out.hasComposer && !out.hasChatContent
-        && trimmed.length > 0 && trimmed.length <= 300
-        && /(?:^|\n)\s*(?:Something went wrong|Application Error)\s*[.!?]?\s*(?:\n|$)/i.test(trimmed);
+        && pageTextLen > 0
+        && (pageTextLen <= 300 || (pageTextLen <= 1000 && !out.hasAppChrome))
+        && (errorHeadingRe.test(trimmed) || errorHeadingRe.test(headingText));
       if (out.errorBoundary) out.pageError = true;
 
       try {
@@ -2105,9 +2120,29 @@ enum MuseScripts {
           || (typeof window.__museFindAuthPrompt === 'function' && window.__museFindAuthPrompt())
         );
       } catch (_) {}
-      if (/\b(verify you are human|security check|checking your browser)\b/i.test(shortPageText)) out.needsAuth = true;
+      const securityCheck = /\b(verify you are human|security check|checking your browser)\b/i.test(shortPageText);
+      if (securityCheck) out.needsAuth = true;
       out.botWorking = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[data-testid*="stop" i], [aria-busy="true"]'))
-        .some((el) => isVis(el, 12, 12));
+        .some((el) => {
+          if (!isVis(el, 12, 12)) return false;
+          // A viewport-sized aria-busy shell left busy by the crash is
+          // not a generation in progress.
+          try {
+            const r = el.getBoundingClientRect();
+            const vw = window.innerWidth || 0;
+            const vh = window.innerHeight || 0;
+            if (vw > 0 && vh > 0 && r.width >= vw * 0.9 && r.height >= vh * 0.9) return false;
+          } catch (_) {}
+          return true;
+        });
+      if (out.errorBoundary) {
+        // No composer and no chat: a generation or approval prompt cannot
+        // be live on this page, so working/needs-auth flags are stale
+        // leftovers and must not veto recovery. A genuine security check
+        // still protects the page, and a draft is left untouched.
+        out.botWorking = false;
+        if (!securityCheck) out.needsAuth = false;
+      }
     } catch (_) {}
     return JSON.stringify(out);
   })();
