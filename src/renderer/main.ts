@@ -8288,14 +8288,14 @@ function renderModal(): string {
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
                 <label style="margin:0">Batch Prompts / Video Scripts <span class="hint-text" id="pipe-parsed-count">(${`${previewPrompts.length} parsed`})</span></label>
                 <div style="display:flex;gap:6px;align-items:center">
-                  <select id="pipe-split-mode" class="select" style="height:28px;font-size:12px">
+                  <select id="pipe-split-mode" class="select" style="height:30px;font-size:12px;padding:0 26px 0 9px">
                     <option value="lines" ${pipelineState.splitMode === "lines" ? "selected" : ""}>One per line</option>
                     <option value="paragraphs" ${pipelineState.splitMode === "paragraphs" ? "selected" : ""}>Split by blank line</option>
                     <option value="repeat" ${pipelineState.splitMode === "repeat" ? "selected" : ""}>Repeat single prompt ×N</option>
                   </select>
                   ${
                     pipelineState.splitMode === "repeat"
-                      ? `<input id="pipe-repeat-count" type="number" min="1" max="200" class="input mono" style="width:68px;height:28px;font-size:12px" value="${pipelineState.repeatCount}" />`
+                      ? `<input id="pipe-repeat-count" type="number" min="1" max="200" class="input mono" style="width:68px;height:30px;font-size:12px;padding:0 8px" value="${pipelineState.repeatCount}" />`
                       : ""
                   }
                 </div>
@@ -8317,20 +8317,20 @@ function renderModal(): string {
             <div class="field-row" style="gap:10px;flex-wrap:wrap;align-items:center">
               <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin:0;white-space:nowrap">
                 <span style="white-space:nowrap">Strategy</span>
-                <select id="pipe-strategy" class="select" style="height:28px;font-size:12px">
+                <select id="pipe-strategy" class="select" style="height:30px;font-size:12px;padding:0 26px 0 9px">
                   <option value="best_quota" ${pipelineState.strategy === "best_quota" ? "selected" : ""}>Best Quota First</option>
                   <option value="round_robin" ${pipelineState.strategy === "round_robin" ? "selected" : ""}>Round Robin</option>
                 </select>
               </label>
               <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin:0;white-space:nowrap">
                 <span style="white-space:nowrap">Concurrency</span>
-                <select id="pipe-concurrency" class="select" style="height:28px;font-size:12px">
+                <select id="pipe-concurrency" class="select" style="height:30px;font-size:12px;padding:0 26px 0 9px">
                   ${[1, 2, 3, 4].map((n) => `<option value="${n}" ${pipelineState.maxConcurrency === n ? "selected" : ""}>${n} parallel</option>`).join("")}
                 </select>
               </label>
               <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin:0;white-space:nowrap">
                 <span style="white-space:nowrap">Stagger</span>
-                <select id="pipe-stagger" class="select" style="height:28px;font-size:12px">
+                <select id="pipe-stagger" class="select" style="height:30px;font-size:12px;padding:0 26px 0 9px">
                   <option value="balanced" ${pipelineState.staggerPreset === "balanced" ? "selected" : ""}>3-8s Balanced</option>
                   <option value="safe" ${pipelineState.staggerPreset === "safe" ? "selected" : ""}>6-15s Safe</option>
                   <option value="fast" ${pipelineState.staggerPreset === "fast" ? "selected" : ""}>1-3s Fast</option>

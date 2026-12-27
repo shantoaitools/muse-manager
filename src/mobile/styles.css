@@ -1930,3 +1930,82 @@ input, textarea, select {
     transform: none !important;
   }
 }
+
+/* ---- Text-clipping guard (global audit vs upstream 134357f) ----
+   Buttons/inputs had no font:inherit, so they fell back to the UA
+   font and its platform-dependent "normal" line-height inside
+   fixed-height or tight-padding pills. Pin family + line-height,
+   convert fixed-height count badges to min-height, and keep sheet
+   heads/feet from being squeezed by the scrolling body. */
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  line-height: 1.4;
+}
+
+.btn,
+.chip,
+.sub-tab,
+.badge,
+.brand-status-pill,
+.history-pill-btn,
+.btn-stop-gen,
+.sw-foot-btn,
+.settings-quick-btn,
+.space-mirror-busy-pill,
+.msg-link-chip,
+.composer-skills-btn,
+.header-actions .btn.sm {
+  line-height: 1.35;
+}
+
+.field input,
+.field textarea,
+.network-select,
+.picker-search {
+  min-height: 46px;
+  line-height: 1.4;
+}
+
+.tabbar-badge {
+  height: auto;
+  min-height: 16px;
+  line-height: 1.25;
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+
+.composer-av-badge {
+  height: auto;
+  min-height: 17px;
+  line-height: 1.25;
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+
+.tabbar-btn span:last-child {
+  line-height: 1.25;
+}
+
+/* overflow-x:auto clips vertically too; pad scrolling chip rows so
+   pill shadows and descenders are not cut off. */
+.quick-chips {
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+
+.sub-tabs {
+  padding-top: 3px;
+}
+
+.switcher-sheet > .switcher-panel-head,
+.switcher-sheet > .picker-foot,
+.switcher-sheet > .sheet-grabber-wrap {
+  flex-shrink: 0;
+}
+
+.picker-foot .btn {
+  flex-shrink: 0;
+}

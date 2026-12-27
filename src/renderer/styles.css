@@ -5420,3 +5420,279 @@ code {
     transform: none !important;
   }
 }
+
+/* ---- Text-clipping guard (global audit vs upstream 134357f) ----
+   Root cause of the clipped Batch Pipeline selects: box-sizing is
+   border-box, .input/.select carry 8px vertical padding, and those
+   selects set an inline height:28px with no padding override, leaving
+   a 10px content box for 12px text. The same pattern (fixed height +
+   inherited vertical padding, or a line-height left to the platform
+   font's "normal", which is far taller on Windows/Segoe UI than on
+   macOS/SF) is a clipping risk everywhere below. Rules here therefore
+   pin an explicit line-height on every text control, convert fixed
+   heights on text-bearing controls to min-height + vertical padding
+   so the box can always grow to fit its line box, and let crowded
+   bars/rows wrap or scroll instead of squeezing nowrap labels. */
+button,
+input,
+select,
+textarea,
+.btn,
+.input,
+.select,
+.search-input,
+.group-search-input,
+.split-pane-select {
+  line-height: 1.4;
+}
+
+.input,
+.select {
+  min-height: 36px;
+}
+
+.badge,
+.acc-tag-pill,
+.nav-alert-pill,
+.compact-warm-pill,
+.split-pane-tag,
+.kbd,
+.pipe-gallery-badge,
+.grp-tel-pill,
+.version-pill,
+.update-pill,
+.relay-status-pill,
+.member-order-badge,
+.chip,
+.seg-btn,
+.pipe-tab,
+.pipe-acc-chip,
+.net-skill-chip,
+.mini-acc-chip,
+.member-promote-btn,
+.mc-subtab-btn,
+.nav-pill,
+.pipeline-pill,
+.prompt-bar-label,
+.subbar-title {
+  line-height: 1.35;
+}
+
+/* Fixed-height pills/chips/buttons -> min-height so descenders and
+   taller platform fonts grow the box instead of being cut off. */
+.nav-count {
+  display: inline-flex;
+  align-items: center;
+  height: auto;
+  min-height: 17px;
+  line-height: 1.35;
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+
+.grp-warmup-cnt {
+  height: auto;
+  min-height: 16px;
+  line-height: 1.35;
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+
+.prompt-pill {
+  height: auto;
+  min-height: 24px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  line-height: 1.35;
+}
+
+.tag-chip {
+  height: auto;
+  min-height: 23px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  line-height: 1.35;
+}
+
+.select.prompt-skill-select {
+  height: auto;
+  min-height: 26px;
+  line-height: 1.4;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.split-pane-select {
+  height: auto;
+  min-height: 26px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.prompt-dual-toggle {
+  height: auto;
+  min-height: 25px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  line-height: 1.35;
+}
+
+.btn.xs,
+.grp-warmup-btn {
+  height: auto;
+  min-height: 26px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.gh-dock-btn {
+  height: auto;
+  min-height: 27px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  line-height: 1.35;
+}
+
+.topbar-tools-btn {
+  height: auto;
+  min-height: 30px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  line-height: 1.35;
+}
+
+.search-input {
+  height: auto;
+  min-height: 30px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.group-search-input {
+  height: auto;
+  min-height: 28px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+.dl-pill {
+  height: auto;
+  min-height: 36px;
+  padding-top: 7px;
+  padding-bottom: 8px;
+  line-height: 1.35;
+}
+
+/* Crowded bars: wrap to a second row instead of overflowing the
+   stage (which clips) when English labels outgrow the width. */
+.topbar {
+  height: auto;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  row-gap: 6px;
+}
+
+.subbar {
+  height: auto;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  row-gap: 6px;
+}
+
+.subbar > .btn,
+.subbar > .icon-op,
+.subbar > .badge,
+.topbar .btn,
+.topbar .top-icon-btn,
+.topbar .topbar-tools-btn {
+  flex-shrink: 0;
+}
+
+.subbar-title {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.prompt-bar {
+  height: auto;
+  padding-top: 5px;
+  padding-bottom: 5px;
+  overflow: visible;
+}
+
+/* overflow-x:auto also clips vertically (shadow/focus ring/text
+   descenders at the edge); give scrolling pill rows breathing room. */
+.prompt-pills {
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+.tag-filter-row {
+  padding-top: 3px;
+  padding-bottom: 8px;
+}
+
+.split-header-bar {
+  height: auto;
+  min-height: 32px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+.split-pane-head {
+  height: auto;
+  min-height: 26px;
+}
+
+/* Modals: title wraps instead of pushing the close button out,
+   body children scroll rather than squeeze, footer buttons wrap. */
+.modal-head {
+  gap: 12px;
+  line-height: 1.35;
+}
+
+.modal-head > * {
+  min-width: 0;
+}
+
+.modal-head .icon-op {
+  flex-shrink: 0;
+}
+
+.modal-body > * {
+  flex-shrink: 0;
+}
+
+.modal-foot {
+  flex-wrap: wrap;
+}
+
+.modal-foot .btn {
+  flex-shrink: 0;
+}
+
+/* Form rows wrap instead of crushing nowrap buttons/labels;
+   fields and inputs may shrink (their text scrolls internally). */
+.field-row {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.field-row > .field,
+.field-row > .input,
+.field-row > .select,
+.field-row > input,
+.field-row > select,
+.field-row > textarea {
+  min-width: 0;
+}
+
+.field-row > .btn {
+  flex-shrink: 0;
+}
+
+.field label {
+  line-height: 1.4;
+}
