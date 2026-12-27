@@ -3,17 +3,18 @@
 
 Usage: python3 tools/generate_icons.py [path-to-source-logo.png]
 
-The supplied logo (blue "M" mark + "Muse Manager" wordmark inside a blue
-rounded frame) is used in full at large sizes (>= 256 px, README, docs,
-OG card). Below 256 px the wordmark is illegible, so small icons use the
-extracted "M" mark alone, composited on a white rounded square with a blue
-border matching the supplied artwork. Tray / notification icons use a
-monochrome silhouette of the same mark (platform template convention).
+The COMPLETE supplied logo (blue "M" mark + "Muse Manager" wordmark inside
+its rounded blue frame) is used at EVERY size, including 16/24/32 px
+taskbar/tray icons. The artwork is trimmed to its alpha bounds and centered
+with ~9% transparent safe padding on every side, so the rounded frame is
+never cropped by the canvas, a launcher mask, or the taskbar. Only the
+macOS tray template and Android notification small icon stay monochrome
+silhouettes (platform convention: the OS tints them).
 
 Canonical assets written to icons/ (used by the Swift render tools so macOS
 builds never redraw the old logo):
   muse-manager-logo.png   1024x1024 full supplied logo
-  muse-manager-mark.png   1024x1024 M-mark icon (white squircle, blue border)
+  muse-manager-mark.png   1024x1024 full logo with safe padding (same artwork)
   muse-manager-glyph.png  transparent M glyph extracted from the logo
 """
 import base64
@@ -46,6 +47,23 @@ def save(img, path):
 
 def resize(img, size):
     return img.resize((size, size), Image.LANCZOS)
+
+
+def full_logo(src, size, pad_frac=0.09):
+    """Complete logo trimmed + centered with transparent safe padding.
+
+    The supplied artwork's frame touches the source canvas edge, so a plain
+    resize crops the rounded border. Trim to alpha bounds, then place the
+    artwork inside `pad_frac` margin on every side of a square canvas.
+    """
+    art = src.crop(src.split()[3].getbbox())
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    inner = max(1, round(size * (1 - 2 * pad_frac)))
+    scale = inner / max(art.width, art.height)
+    w, h = max(1, round(art.width * scale)), max(1, round(art.height * scale))
+    canvas.alpha_composite(art.resize((w, h), Image.LANCZOS),
+                           ((size - w) // 2, (size - h) // 2))
+    return canvas
 
 
 def on_background(img, size, scale, bg):
@@ -153,12 +171,14 @@ def main():
     src = Image.open(src_path).convert("RGBA")
     assert src.width == src.height, "source logo must be square"
     glyph = extract_glyph(src)
-    full1024 = resize(src, 1024)
-    mark1024 = mark_icon(glyph, 1024)
+    full1024 = full_logo(src, 1024)
+    # Canonical "mark" asset is now the same complete padded logo, so every
+    # consumer (Swift render tools, banner, favicons) shows the full frame.
+    mark1024 = full1024
 
     def pick(size):
-        """Full logo at large sizes, M mark below 256 px."""
-        return resize(full1024, size) if size >= 256 else resize(mark1024, size)
+        """Complete logo with safe padding at every size."""
+        return full_logo(src, size)
 
     # --- canonical assets -------------------------------------------------
     save(full1024, f"{ROOT}/icons/muse-manager-logo.png")
@@ -201,17 +221,14 @@ def main():
     densities = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
     for density, size in densities.items():
         folder = f"{ROOT}/android/app/src/main/res/mipmap-{density}"
-        # Legacy launcher: opaque full-bleed (pre-adaptive launchers mask it)
-        save(on_background(mark1024, size, 0.94, (244, 246, 252, 255)),
-             f"{folder}/ic_launcher.png")
-        # Adaptive foreground: glyph only, inside the 66dp safe zone.
+        # Legacy launcher: complete logo, padded so masks never crop frame.
+        save(full_logo(src, size), f"{folder}/ic_launcher.png")
+        # Adaptive foreground: complete logo inside the 66dp safe zone of
+        # the 108dp canvas (artwork ~58% of canvas, frame fully visible
+        # under circle/squircle masks).
         fg = size * 108 // 48
-        canvas = Image.new("RGBA", (fg, fg), (0, 0, 0, 0))
-        w = int(fg * 0.54)
-        h = int(w * glyph.height / glyph.width)
-        canvas.alpha_composite(glyph.resize((w, h), Image.LANCZOS),
-                               ((fg - w) // 2, (fg - h) // 2))
-        save(canvas, f"{folder}/ic_launcher_foreground.png")
+        save(full_logo(src, fg, pad_frac=0.21),
+             f"{folder}/ic_launcher_foreground.png")
     # Notification small icon: white silhouette (alpha-only convention)
     for density, size in {"mdpi": 24, "hdpi": 36, "xhdpi": 48,
                           "xxhdpi": 72, "xxxhdpi": 96}.items():
@@ -220,14 +237,14 @@ def main():
 
     # --- PWA / mobile / docs favicons -----------------------------------------
     # Maskable-safe: artwork inset on opaque white (iOS/maskable cropping).
-    icon512 = on_background(full1024, 512, 0.90, (255, 255, 255, 255))
-    icon192 = on_background(mark1024, 192, 0.92, (255, 255, 255, 255))
-    apple180 = on_background(mark1024, 180, 0.92, (255, 255, 255, 255))
+    icon512 = on_background(full1024, 512, 0.96, (255, 255, 255, 255))
+    icon192 = on_background(full1024, 192, 0.96, (255, 255, 255, 255))
+    apple180 = on_background(full1024, 180, 0.96, (255, 255, 255, 255))
     for folder in (f"{ROOT}/src/mobile/public", f"{ROOT}/docs/mobile"):
         save(icon512, f"{folder}/icon-512.png")
         save(icon192, f"{folder}/icon-192.png")
         save(apple180, f"{folder}/apple-touch-icon.png")
-        # icon.svg is the small/favicon slot: embed the M mark, not the wordmark
+        # icon.svg embeds the complete padded logo
         svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">\n'
                '  <title>Muse Manager</title>\n'
                f'  <image width="256" height="256" href="{data_uri(resize(mark1024, 256))}"/>\n'
@@ -236,10 +253,21 @@ def main():
             fh.write(svg)
         changed.append(rel(f"{folder}/icon.svg"))
     save(apple180, f"{ROOT}/docs/apple-touch-icon.png")
-    save(resize(mark1024, 64), f"{ROOT}/docs/favicon.png")
+    save(full_logo(src, 64), f"{ROOT}/docs/favicon.png")
 
     # --- renderer UI ------------------------------------------------------------
-    save(resize(mark1024, 256), f"{ROOT}/src/renderer/logo-mark.png")
+    save(full_logo(src, 256), f"{ROOT}/src/renderer/logo-mark.png")
+
+    # --- NSIS installer wizard images (complete logo, never cropped) --------
+    def bmp(img, path):
+        img.convert("RGB").save(path, format="BMP")
+        changed.append(rel(path))
+    header = Image.new("RGBA", (150, 57), (255, 255, 255, 255))
+    header.alpha_composite(full_logo(src, 53), (94, 2))
+    bmp(header, f"{win}/nsis-header.bmp")
+    sidebar = Image.new("RGBA", (164, 314), (255, 255, 255, 255))
+    sidebar.alpha_composite(full_logo(src, 148), (8, 24))
+    bmp(sidebar, f"{win}/nsis-sidebar.bmp")
 
     # --- docs banner + OG card: embed the supplied artwork ----------------------
     banner_path = f"{ROOT}/docs/assets/muse-manager-banner.svg"

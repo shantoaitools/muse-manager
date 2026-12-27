@@ -3,8 +3,8 @@ import AppKit
 import Foundation
 
 // Renders PWA / docs favicon icons from the supplied logo artwork in icons/
-// (see tools/generate_icons.py): full logo at 512 px, the extracted "M" mark
-// at smaller sizes, inset on opaque white so maskable/iOS cropping is safe.
+// (see tools/generate_icons.py): the COMPLETE logo at every size, inset on
+// opaque white so maskable/iOS cropping never cuts the rounded frame.
 // Do not redraw the logo here — regenerate the canonical PNGs instead.
 
 let rootDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().deletingLastPathComponent()
@@ -51,14 +51,14 @@ func render(pixelSize: Int, source: NSImage, scale: CGFloat, opaqueWhite: Bool) 
 
 // (file, pixels, source, artwork scale, opaque white background)
 let outputs: [(URL, Int, NSImage, CGFloat, Bool)] = [
-  (mobilePubDir.appendingPathComponent("apple-touch-icon.png"), 180, markLogo, 0.92, true),
-  (mobilePubDir.appendingPathComponent("icon-192.png"), 192, markLogo, 0.92, true),
-  (mobilePubDir.appendingPathComponent("icon-512.png"), 512, fullLogo, 0.90, true),
-  (docsMobileDir.appendingPathComponent("apple-touch-icon.png"), 180, markLogo, 0.92, true),
-  (docsMobileDir.appendingPathComponent("icon-192.png"), 192, markLogo, 0.92, true),
-  (docsMobileDir.appendingPathComponent("icon-512.png"), 512, fullLogo, 0.90, true),
-  (docsDir.appendingPathComponent("apple-touch-icon.png"), 180, markLogo, 0.92, true),
-  (docsDir.appendingPathComponent("favicon.png"), 64, markLogo, 1.0, false),
+  (mobilePubDir.appendingPathComponent("apple-touch-icon.png"), 180, fullLogo, 0.96, true),
+  (mobilePubDir.appendingPathComponent("icon-192.png"), 192, fullLogo, 0.96, true),
+  (mobilePubDir.appendingPathComponent("icon-512.png"), 512, fullLogo, 0.96, true),
+  (docsMobileDir.appendingPathComponent("apple-touch-icon.png"), 180, fullLogo, 0.96, true),
+  (docsMobileDir.appendingPathComponent("icon-192.png"), 192, fullLogo, 0.96, true),
+  (docsMobileDir.appendingPathComponent("icon-512.png"), 512, fullLogo, 0.96, true),
+  (docsDir.appendingPathComponent("apple-touch-icon.png"), 180, fullLogo, 0.96, true),
+  (docsDir.appendingPathComponent("favicon.png"), 64, fullLogo, 1.0, false),
 ]
 
 for (url, px, source, scale, opaque) in outputs {

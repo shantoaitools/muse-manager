@@ -112,8 +112,15 @@ pub fn run() {
       }
       let _ = tray_builder.build(app)?;
 
-      let main_window = tauri::window::WindowBuilder::new(app, "main")
-        .title("Muse Manager")
+      // Explicit embedded full-logo window icon: the Windows taskbar shows
+      // the window icon, so set it directly instead of relying on the exe
+      // resource / icon cache from an older install.
+      let mut main_builder = tauri::window::WindowBuilder::new(app, "main")
+        .title("Muse Manager");
+      if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png")) {
+        main_builder = main_builder.icon(icon)?;
+      }
+      let main_window = main_builder
         .inner_size(1360.0, 880.0)
         .min_inner_size(980.0, 640.0)
         .build()?;

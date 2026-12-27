@@ -3,8 +3,8 @@ import AppKit
 import Foundation
 
 // Renders the Muse Manager app icon set from the supplied logo artwork in
-// icons/ (see tools/generate_icons.py): the full logo (with wordmark) at
-// >= 256 px, the extracted "M" mark below that where text is illegible.
+// icons/ (see tools/generate_icons.py): the COMPLETE logo (frame + wordmark,
+// safe padding baked in) at every size, never cropped.
 // Do not redraw the logo here — regenerate the canonical PNGs instead.
 
 let rootDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().deletingLastPathComponent()
@@ -38,7 +38,7 @@ func pngData(pixelSize: Int, draw: (NSRect) -> Void) -> Data {
 }
 
 func appIcon(pixelSize: Int) -> Data {
-  let source = pixelSize >= 256 ? fullLogo : markLogo
+  let source = fullLogo
   return pngData(pixelSize: pixelSize) { rect in
     source.draw(in: rect, from: .zero, operation: .copy, fraction: 1)
   }

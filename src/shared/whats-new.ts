@@ -29,6 +29,19 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
+    version: "1.9.9-custom.7",
+    headline: "What's New in v1.9.9-custom.7",
+    items: [
+      {
+        id: "full-logo-everywhere",
+        badge: "BRANDING",
+        title: "Complete Logo Everywhere, Never Cropped",
+        desc: "The full Muse Manager logo \u2014 rounded blue frame and wordmark \u2014 now shows complete with safe padding at every size: taskbar, tray, shortcuts, installer, Android launcher, macOS and mobile. Nothing is cropped anymore.",
+        actionLabel: "Nice",
+      },
+    ],
+  },
+  {
     version: "1.9.9-custom.6",
     headline: "What's New in v1.9.9-custom.6",
     items: [
