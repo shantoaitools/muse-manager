@@ -13,7 +13,8 @@ use crate::group_engine::{
   EligibleMember,
 };
 use crate::models::{
-  ensure_builtin_plugins, generate_random_hex, generate_relay_e2ee_key, load_store,
+  ensure_builtin_plugins, generate_random_hex, migrate_legacy_default_skills,
+  migrate_legacy_quick_prompts, generate_relay_e2ee_key, load_store,
   merge_site_adapters, now_ms, resolve_adapter_for_host, save_store_atomic, AccountBotState,
   AccountPageError, BackupPayload, CookieSpec, DownloadItemRecord, ExternalAgentRecord,
   GroupChatAttachment, GroupChatMessage, GroupChatRecord, GroupMemberRole, GroupQuoteRef,
@@ -7291,6 +7292,8 @@ impl AppManager {
         }
       }
       st.store.plugins = ensure_builtin_plugins(st.store.plugins.clone());
+      st.store.skills = migrate_legacy_default_skills(st.store.skills.clone());
+      st.store.quick_prompts = migrate_legacy_quick_prompts(st.store.quick_prompts.clone());
       if st.active_account_id.is_none() {
         st.active_account_id = st.store.accounts.first().map(|a| a.id.clone());
       }

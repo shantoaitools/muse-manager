@@ -1429,6 +1429,64 @@ func defaultSkills(_ ts: Int64 = nowMs()) -> [SkillRecord] {
   ]
 }
 
+/// True when text contains Han or Hangul characters. Used only to detect
+/// legacy (pre-English-only) seeded defaults persisted by older versions.
+func containsCJK(_ text: String) -> Bool {
+  text.unicodeScalars.contains { scalar in
+    (0x4E00...0x9FFF).contains(scalar.value)
+      || (0x3400...0x4DBF).contains(scalar.value)
+      || (0xAC00...0xD7A3).contains(scalar.value)
+  }
+}
+
+/// English replacements for every skill id ever seeded by default (macOS/
+/// shared `preset-*` ids incl. legacy concise-zh, Windows `skill-*` ids).
+func legacyDefaultSkillReplacements(_ ts: Int64 = nowMs()) -> [SkillRecord] {
+  var out = defaultSkills(ts)
+  func extra(_ id: String, _ name: String, _ slug: String, _ description: String, _ category: String, _ content: String) -> SkillRecord {
+    SkillRecord(id: id, name: name, slug: slug, description: description, category: category, content: content, enabled: true, scope: "global", sourcePath: nil, pluginId: nil, updatedAtMs: ts)
+  }
+  out.append(extra("preset-concise-zh", "Ultra-concise English", "concise", "Constrains replies to conclusions and key points only, with no pleasantries or preamble.", "General", "Always reply in English; give conclusions, key evidence, and actionable plans directly, with no pleasantries or redundant preamble."))
+  out.append(extra("skill-research-brief", "In-depth research brief", "research-brief", "Lead with the conclusion, then present sections on facts, data sources, competitor comparison, risks, and recommendations.", "Research & analysis", "# In-depth research brief guidelines\n- Open with the core conclusion in 3 sentences or fewer.\n- Distinguish [verified facts] from [reasonable inferences], and cite sources or evidence for key conclusions.\n- List at least 2 counterarguments or potential risks.\n- End with an actionable next-steps checklist."))
+  out.append(extra("skill-code-reviewer", "Strict code review", "code-reviewer", "Locate security vulnerabilities, concurrency races, and edge-case defects by P0/P1/P2 priority and provide minimal fix patches.", "Engineering", "# Strict code review checklist\n- Grade findings as P0 (blocking/security), P1 (logic defects/performance), or P2 (maintainability).\n- Focus on null/empty edge cases, concurrency locks, authorization bypasses, swallowed errors, and resource leaks.\n- For each issue, give the exact code location and the smallest viable fix."))
+  out.append(extra("skill-concise-cn", "Concise expression", "concise-expression", "Cut filler and pleasantries, get straight to the point, and prefer short sentences and structured lists.", "Writing & formatting", "# Concise expression constraints\n- No opening pleasantries and no restating the question.\n- Prefer numbered lists and Markdown tables for complex information.\n- If a key premise is missing, give the best default answer first, then add 1-2 clarifying questions."))
+  return out
+}
+
+/// Migrates legacy Chinese/Korean seeded default skills to English on load.
+/// Only known default ids whose stored copy contains Han/Hangul are replaced;
+/// user-created skills are never touched. Enabled/scope/links are preserved.
+func migrateLegacyDefaultSkills(_ skills: [SkillRecord]) -> [SkillRecord] {
+  let replacements = legacyDefaultSkillReplacements()
+  return skills.map { sk in
+    let legacy = containsCJK(sk.name) || containsCJK(sk.description) || containsCJK(sk.category) || containsCJK(sk.content) || containsCJK(sk.slug)
+    guard legacy, let rep = replacements.first(where: { $0.id == sk.id }) else { return sk }
+    var migrated = sk
+    migrated.name = rep.name
+    migrated.slug = rep.slug
+    migrated.description = rep.description
+    migrated.category = rep.category
+    migrated.content = rep.content
+    migrated.updatedAtMs = rep.updatedAtMs
+    return migrated
+  }
+}
+
+/// Migrates legacy Chinese/Korean seeded quick prompts to English on load.
+/// Only known default ids with Han/Hangul copy are replaced.
+func migrateLegacyQuickPrompts(_ prompts: [QuickPromptRecord]) -> [QuickPromptRecord] {
+  var replacements = defaultQuickPrompts()
+  replacements.append(QuickPromptRecord(id: "qp-continue", label: "Go deeper", content: "Continue developing the current line of thinking in detail, adding an actionable plan and potential risks:"))
+  replacements.append(QuickPromptRecord(id: "qp-polish", label: "Polish", content: "Rewrite the following text to be clearer, more natural, and more concise:"))
+  replacements.append(QuickPromptRecord(id: "qp-translate", label: "Translate", content: "Translate the following into natural, idiomatic English:"))
+  replacements.append(QuickPromptRecord(id: "qp-review", label: "Code Review", content: "Review the following plan or code as a senior engineer; list only high-priority risks and minimal-change suggestions:"))
+  return prompts.map { qp in
+    guard containsCJK(qp.label) || containsCJK(qp.content),
+          let rep = replacements.first(where: { $0.id == qp.id }) else { return qp }
+    return rep
+  }
+}
+
 func defaultBuiltinPlugins(_ ts: Int64 = nowMs()) -> [PluginRecord] {
   [
     PluginRecord(
@@ -1539,6 +1597,22 @@ func ensureBuiltinPlugins(_ existing: [PluginRecord]) -> [PluginRecord] {
   for def in defaults {
     if var prev = byId.removeValue(forKey: def.id) {
       prev.builtin = true
+      // Built-in display copy always follows the shipped (English) defaults;
+      // user state (enabled, config, custom CSS) is preserved.
+      prev.name = def.name
+      prev.description = def.description
+      prev.author = def.author
+      prev.category = def.category
+      prev.slashCommands = def.slashCommands
+      if let bundled = prev.bundledSkills, bundled.contains(where: { containsCJK($0.name) || containsCJK($0.description) || containsCJK($0.content) }) {
+        prev.bundledSkills = def.bundledSkills
+      }
+      if let hooks = prev.webhooks, hooks.contains(where: { containsCJK($0.name) || containsCJK($0.description) }) {
+        prev.webhooks = def.webhooks
+      }
+      if let css = prev.customCss, containsCJK(css) {
+        prev.customCss = def.customCss
+      }
       for (k, v) in def.config where prev.config[k] == nil {
         prev.config[k] = v
       }
@@ -1650,9 +1724,22 @@ enum StorePersistence {
           var parsed = try? JSONDecoder().decode(MuseStoreFile.self, from: data) else {
       return createDefaultStore()
     }
-    parsed.plugins = ensureBuiltinPlugins(parsed.plugins)
-    if parsed.skills.isEmpty { parsed.skills = defaultSkills() }
     var migrated = false
+    parsed.plugins = ensureBuiltinPlugins(parsed.plugins)
+    if parsed.skills.isEmpty {
+      parsed.skills = defaultSkills()
+    } else {
+      let migratedSkills = migrateLegacyDefaultSkills(parsed.skills)
+      if migratedSkills != parsed.skills { migrated = true }
+      parsed.skills = migratedSkills
+    }
+    if parsed.quickPrompts.isEmpty {
+      parsed.quickPrompts = defaultQuickPrompts()
+    } else {
+      let migratedPrompts = migrateLegacyQuickPrompts(parsed.quickPrompts)
+      if migratedPrompts != parsed.quickPrompts { migrated = true }
+      parsed.quickPrompts = migratedPrompts
+    }
     if parsed.version < 2 {
       parsed.version = 2
       parsed.settings.isolateSameProxyKeepAlive = false

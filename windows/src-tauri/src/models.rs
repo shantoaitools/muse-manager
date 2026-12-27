@@ -1405,6 +1405,105 @@ pub fn default_skills(ts: i64) -> Vec<SkillRecord> {
   ]
 }
 
+/// True when text contains Han or Hangul characters. Used only to detect
+/// legacy (pre-English-only) seeded defaults persisted by older versions.
+pub fn contains_cjk(text: &str) -> bool {
+  text.chars().any(|c| {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+      || ('\u{3400}'..='\u{4dbf}').contains(&c)
+      || ('\u{ac00}'..='\u{d7a3}').contains(&c)
+  })
+}
+
+/// English replacements for every skill id ever seeded by default (Windows
+/// `skill-*` ids and macOS/shared `preset-*` ids, incl. legacy concise-cn).
+fn legacy_default_skill_replacements(ts: i64) -> Vec<SkillRecord> {
+  let mut out = default_skills(ts);
+  let preset = |id: &str, name: &str, slug: &str, description: &str, category: &str, scope: &str, content: &str| SkillRecord {
+    id: id.into(),
+    name: name.into(),
+    slug: slug.into(),
+    description: description.into(),
+    category: category.into(),
+    content: content.into(),
+    enabled: true,
+    scope: scope.into(),
+    source_path: None,
+    plugin_id: None,
+    updated_at_ms: ts,
+  };
+  out.push(preset("preset-concise-en", "Ultra-Concise English", "concise", "Reply with conclusions and key points only; no pleasantries or preamble.", "General", "global", "Always reply in English; lead with the conclusion, key evidence, and actionable plan. No pleasantries or redundant preamble."));
+  out.push(preset("preset-concise-zh", "Ultra-Concise English", "concise", "Reply with conclusions and key points only; no pleasantries or preamble.", "General", "global", "Always reply in English; lead with the conclusion, key evidence, and actionable plan. No pleasantries or redundant preamble."));
+  out.push(preset("preset-arch-review", "Architecture & Risk Review", "arch-review", "Review across stability, edge cases, security, and performance.", "Engineering", "global", "When analyzing a technical plan, check edge cases, concurrency races, permission security, and resource usage first; call out trade-offs, potential risks, and actionable fixes."));
+  out.push(preset("preset-fact-check", "Cross Fact-Check", "fact-check", "Flag flaws in prior statements or premises before adding new conclusions.", "Review", "group_chat", "If the shared context or prior members' statements contain factual errors, logical contradictions, flawed assumptions, or omissions, point them out and correct them one by one before giving your additional judgment."));
+  out.push(preset("preset-deep-research", "Deep Research Report", "research", "Structured background, multi-dimension comparison table, core conclusions, and sources.", "Research", "global", "Answer as a structured research report: 1) core conclusion summary (max 3); 2) key-dimension comparison table; 3) risks and blind spots; 4) recommended next actions."));
+  out.push(preset("preset-code-refactor", "Code Refactoring Expert", "refactor", "Focus on readability, modularity, type safety, and minimal-change principles.", "Engineering", "muse_chat", "When reviewing or refactoring code, follow minimal-change principles: eliminate hidden bugs, edge-case flaws, and duplicated logic first, keep interfaces backward compatible, and include key change notes and test suggestions."));
+  out
+}
+
+/// Migrates legacy Chinese/Korean seeded default skills to English on load.
+/// Only known default ids whose stored copy contains Han/Hangul are replaced;
+/// user-created skills (any other id, or English copy) are never touched.
+/// Enabled state, scope, and source/plugin links are preserved.
+pub fn migrate_legacy_default_skills(skills: Vec<SkillRecord>) -> Vec<SkillRecord> {
+  let replacements = legacy_default_skill_replacements(now_ms());
+  skills
+    .into_iter()
+    .map(|sk| {
+      let legacy = contains_cjk(&sk.name)
+        || contains_cjk(&sk.description)
+        || contains_cjk(&sk.category)
+        || contains_cjk(&sk.content)
+        || contains_cjk(&sk.slug);
+      if !legacy {
+        return sk;
+      }
+      match replacements.iter().find(|r| r.id == sk.id) {
+        Some(rep) => SkillRecord {
+          name: rep.name.clone(),
+          slug: rep.slug.clone(),
+          description: rep.description.clone(),
+          category: rep.category.clone(),
+          content: rep.content.clone(),
+          updated_at_ms: rep.updated_at_ms,
+          ..sk
+        },
+        None => sk,
+      }
+    })
+    .collect()
+}
+
+/// English replacements for every quick-prompt id ever seeded by default
+/// (desktop qp-summary/verify/table/continue/deep, Android polish/translate/review).
+fn legacy_default_quick_prompt_replacements() -> Vec<QuickPromptRecord> {
+  let mut out = default_quick_prompts();
+  out.push(QuickPromptRecord { id: "qp-deep".into(), label: "Go deeper".into(), content: "Based on the conclusion just reached, analyze the underlying causes, potential risks, and actionable options in greater depth.".into() });
+  out.push(QuickPromptRecord { id: "qp-polish".into(), label: "Polish".into(), content: "Rewrite the following text to be clearer, more natural, and more concise:".into() });
+  out.push(QuickPromptRecord { id: "qp-translate".into(), label: "Translate".into(), content: "Translate the following into natural, idiomatic English:".into() });
+  out.push(QuickPromptRecord { id: "qp-review".into(), label: "Code Review".into(), content: "Review the following plan or code as a senior engineer; list only high-priority risks and minimal-change suggestions:".into() });
+  out
+}
+
+/// Migrates legacy Chinese/Korean seeded quick prompts to English on load.
+/// Only known default ids with Han/Hangul copy are replaced; custom prompts
+/// are never touched.
+pub fn migrate_legacy_quick_prompts(prompts: Vec<QuickPromptRecord>) -> Vec<QuickPromptRecord> {
+  let replacements = legacy_default_quick_prompt_replacements();
+  prompts
+    .into_iter()
+    .map(|qp| {
+      if !contains_cjk(&qp.label) && !contains_cjk(&qp.content) {
+        return qp;
+      }
+      match replacements.iter().find(|r| r.id == qp.id) {
+        Some(rep) => rep.clone(),
+        None => qp,
+      }
+    })
+    .collect()
+}
+
 pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
   let mut p1_cfg = HashMap::new();
   p1_cfg.insert("preferSingleAllow".into(), serde_json::json!(true));
@@ -1538,6 +1637,19 @@ pub fn ensure_builtin_plugins(existing: Vec<PluginRecord>) -> Vec<PluginRecord> 
       prev.author = def.author.clone();
       prev.category = def.category.clone();
       prev.slash_commands = def.slash_commands.clone();
+      if prev.bundled_skills.as_ref().is_some_and(|v| {
+        v.iter().any(|b| contains_cjk(&b.name) || contains_cjk(&b.description) || contains_cjk(&b.content))
+      }) {
+        prev.bundled_skills = def.bundled_skills.clone();
+      }
+      if prev.webhooks.as_ref().is_some_and(|v| {
+        v.iter().any(|w| contains_cjk(&w.name) || contains_cjk(&w.description))
+      }) {
+        prev.webhooks = def.webhooks.clone();
+      }
+      if prev.custom_css.as_deref().is_some_and(contains_cjk) {
+        prev.custom_css = def.custom_css.clone();
+      }
       for (k, v) in def.config {
         prev.config.entry(k).or_insert(v);
       }
@@ -1676,9 +1788,13 @@ pub fn load_store(path: &Path) -> MuseStoreFile {
   parsed.plugins = ensure_builtin_plugins(parsed.plugins);
   if parsed.skills.is_empty() {
     parsed.skills = default_skills(now_ms());
+  } else {
+    parsed.skills = migrate_legacy_default_skills(parsed.skills);
   }
   if parsed.quick_prompts.is_empty() {
     parsed.quick_prompts = default_quick_prompts();
+  } else {
+    parsed.quick_prompts = migrate_legacy_quick_prompts(parsed.quick_prompts);
   }
   if let Some(pl) = parsed.plugins.iter_mut().find(|p| p.id == "builtin-auto-approve") {
     pl.enabled = parsed.settings.auto_approve;
@@ -1700,5 +1816,57 @@ pub fn save_store_atomic(store: &MuseStoreFile, path: &Path) {
       let _ = fs::copy(&tmp, path);
       let _ = fs::remove_file(&tmp);
     }
+  }
+}
+
+#[cfg(test)]
+mod legacy_migration_tests {
+  use super::*;
+
+  fn skill(id: &str, name: &str) -> SkillRecord {
+    SkillRecord {
+      id: id.into(),
+      name: name.into(),
+      slug: "x".into(),
+      description: name.into(),
+      category: name.into(),
+      content: name.into(),
+      enabled: false,
+      scope: "muse_chat".into(),
+      source_path: None,
+      plugin_id: None,
+      updated_at_ms: 1,
+    }
+  }
+
+  #[test]
+  fn migrates_legacy_default_skills_and_prompts_only() {
+    // Legacy copy built from escapes so this file stays free of Han/Hangul.
+    let zh = "\u{6df1}\u{5ea6}";
+    let ko = "\u{d55c}\u{ad6d}";
+    let out = migrate_legacy_default_skills(vec![
+      skill("skill-research-brief", zh),
+      skill("skill-concise-cn", zh),
+      skill("preset-concise-zh", ko),
+      skill("my-own-skill", zh),
+      skill("skill-code-reviewer", "My English custom review"),
+    ]);
+    assert_eq!(out[0].slug, "research-brief");
+    assert!(!contains_cjk(&out[0].content));
+    assert!(!out[0].enabled); // user state preserved
+    assert_eq!(out[0].scope, "muse_chat");
+    assert_eq!(out[1].slug, "concise-expression");
+    assert_eq!(out[2].slug, "concise");
+    assert_eq!(out[3].name, zh); // custom skill untouched
+    assert_eq!(out[4].name, "My English custom review"); // English copy untouched
+
+    let prompts = migrate_legacy_quick_prompts(vec![
+      QuickPromptRecord { id: "qp-summary".into(), label: zh.into(), content: zh.into() },
+      QuickPromptRecord { id: "qp-deep".into(), label: ko.into(), content: ko.into() },
+      QuickPromptRecord { id: "custom-1".into(), label: zh.into(), content: zh.into() },
+    ]);
+    assert_eq!(prompts[0].label, "Summarize key points");
+    assert_eq!(prompts[1].label, "Go deeper");
+    assert_eq!(prompts[2].label, zh);
   }
 }
