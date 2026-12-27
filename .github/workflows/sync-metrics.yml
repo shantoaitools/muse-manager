@@ -18,6 +18,8 @@ jobs:
 
       - name: Fetch GitHub metrics and update docs/metrics.json
         env:
+          # Metrics describe OUR repo now, not upstream.
+          METRICS_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_GITHUB_TOKEN }}
         run: |
@@ -37,12 +39,12 @@ jobs:
 
           const headers = (token) => ({
             "Accept": "application/vnd.github+json",
-            "User-Agent": "muse-switcher-metrics-sync",
+            "User-Agent": "muse-manager-metrics-sync",
             ...(token ? { "Authorization": `Bearer ${token}` } : {}),
           });
 
           async function run() {
-            const repoRes = await fetch("https://api.github.com/repos/lucaisgrowing/muse-switcher", {
+            const repoRes = await fetch(`https://api.github.com/repos/${process.env.METRICS_REPO}`, {
               headers: headers(process.env.GH_TOKEN),
             });
             let stars = prev.stars;
@@ -51,7 +53,7 @@ jobs:
               if (typeof repo.stargazers_count === "number") stars = repo.stargazers_count;
             }
 
-            const relRes = await fetch("https://api.github.com/repos/lucaisgrowing/muse-switcher/releases?per_page=100", {
+            const relRes = await fetch(`https://api.github.com/repos/${process.env.METRICS_REPO}/releases?per_page=100`, {
               headers: headers(process.env.GH_TOKEN),
             });
             let downloads = prev.downloads;
@@ -73,7 +75,7 @@ jobs:
             let visitors14d = prev.visitors14d;
             let views14d = prev.views14d;
             if (process.env.TRAFFIC_TOKEN) {
-              const trafficRes = await fetch("https://api.github.com/repos/lucaisgrowing/muse-switcher/traffic/views", {
+              const trafficRes = await fetch(`https://api.github.com/repos/${process.env.METRICS_REPO}/traffic/views`, {
                 headers: headers(process.env.TRAFFIC_TOKEN),
               });
               if (trafficRes.ok) {
@@ -92,7 +94,7 @@ jobs:
               const starDates = [];
               const maxPages = Math.max(1, Math.min(20, Math.ceil((stars || 1) / 100)));
               for (let p = 1; p <= maxPages; p++) {
-                const sRes = await fetch(`https://api.github.com/repos/lucaisgrowing/muse-switcher/stargazers?per_page=100&page=${p}`, {
+                const sRes = await fetch(`https://api.github.com/repos/${process.env.METRICS_REPO}/stargazers?per_page=100&page=${p}`, {
                   headers: { ...headers(process.env.GH_TOKEN), "Accept": "application/vnd.github.star+json" },
                 });
                 if (!sRes.ok) break;

@@ -1,0 +1,103 @@
+name: Build Muse Manager (macOS)
+
+# There was no macOS release workflow before Change #6: the .dmg/.zip were
+# built locally. This mirrors build-windows.yml / build-android.yml so a
+# version tag produces all three platforms' assets in our repo.
+# Signing is ad-hoc (scripts/build-app.sh uses `codesign --sign -`); there is
+# no Developer ID signing/notarization yet — see UPDATING.md limitations.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing GitHub Release tag (e.g. v1.9.9-custom.1) to attach the macOS assets to"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Resolve version and verify release tag matches
+        id: ver
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          echo "version_name=$VER" >> "$GITHUB_OUTPUT"
+          TAG=""
+          if [ "${{ github.ref_type }}" = "tag" ]; then TAG="${{ github.ref_name }}";
+          elif [ -n "${{ inputs.release_tag }}" ]; then TAG="${{ inputs.release_tag }}"; fi
+          if [ -n "$TAG" ] && [ "$TAG" != "v$VER" ]; then
+            echo "Tag $TAG does not match package.json version v$VER; refusing to attach mismatched assets."
+            exit 1
+          fi
+          echo "Resolved macOS version: $VER (arch $(uname -m))"
+
+      - name: Install dependencies, run audit gate/typecheck/tests
+        run: |
+          npm ci
+          npm run audit:gate
+          npm run typecheck
+          npm test
+
+      - name: Build macOS app bundle
+        run: npm run build:app
+
+      - name: Package DMG + updater ZIP & SHA-256
+        run: |
+          VER="${{ steps.ver.outputs.version_name }}"
+          ARCH="$(uname -m)"
+          mkdir -p dist-macos
+          # Release assets use Muse-Manager-* names; in-app updaters also
+          # accept the legacy pre-rename asset prefix as a fallback.
+          bash scripts/build-dmg.sh --no-rebuild "dist/Muse Manager.app" "$VER" \
+            "dist-macos/Muse-Manager-${VER}-macOS-${ARCH}.dmg"
+          ls -lh dist-macos/
+          cat dist-macos/*.sha256
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-manager-macos-arm64
+          path: dist-macos/*
+          if-no-files-found: error
+
+      - name: Upload to GitHub Release (draft created if missing)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG=""
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "No release tag specified; skipping release upload."
+            exit 0
+          fi
+          # Create a DRAFT release if none exists yet (the three platform
+          # workflows race here; losing the race is fine). A maintainer/Muse
+          # publishes only after all platform builds succeed, so in-app
+          # updaters never see a half-uploaded release. See UPDATING.md.
+          gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "${{ github.repository }}" --draft \
+              --title "$TAG" --notes "Release $TAG. Assets are attached by the platform build workflows; publish only after Windows, macOS and Android builds all succeed (see UPDATING.md)." || true
+          gh release upload "$TAG" dist-macos/*.dmg dist-macos/*.dmg.sha256 \
+            dist-macos/*.zip dist-macos/*.zip.sha256 \
+            --repo "${{ github.repository }}" --clobber
+          echo "Uploaded macOS DMG + updater ZIP + .sha256 files to release $TAG"

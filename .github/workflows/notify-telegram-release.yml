@@ -1,5 +1,10 @@
 name: Notify Telegram on Release
 
+# Opt-in only: this workflow is a no-op unless the repository variable
+# TELEGRAM_NOTIFY_ENABLED is set to "true" AND the TELEGRAM_BOT_TOKEN /
+# TELEGRAM_CHAT_ID secrets point at OUR chat. It must never announce our
+# releases to the upstream project's Telegram group.
+
 on:
   release:
     types: [published]
@@ -27,6 +32,10 @@ jobs:
           EVENT_TAG: ${{ github.event.release.tag_name }}
           REPO: ${{ github.repository }}
         run: |
+          if [ "${{ vars.TELEGRAM_NOTIFY_ENABLED }}" != "true" ]; then
+            echo "TELEGRAM_NOTIFY_ENABLED repo variable is not 'true'; skipping (opt-in only, see UPDATING.md)."
+            exit 0
+          fi
           if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
             echo "TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID secret is missing; skipping."
             exit 0
@@ -53,7 +62,7 @@ jobs:
                   headers={
                       "Accept": "application/vnd.github+json",
                       "Authorization": f"Bearer {gh_token}",
-                      "User-Agent": "muse-switcher-release-notifier",
+                      "User-Agent": "muse-manager-release-notifier",
                   },
               )
               with urllib.request.urlopen(req, timeout=20) as r:
@@ -86,17 +95,17 @@ jobs:
                   print(f"Transient GitHub API error while polling release assets: {err}; retrying...")
 
           tag_name = rel.get("tag_name") or tag or "latest"
-          title = rel.get("name") or f"Muse Switcher {tag_name}"
+          title = rel.get("name") or f"Muse Manager {tag_name}"
           html_url = rel.get("html_url") or f"https://github.com/{repo}/releases"
           body = (rel.get("body") or "").strip()
           if len(body) > 1600:
-              body = body[:1580].rstrip() + "\n…（完整说明请点下方链接查看）"
+              body = body[:1580].rstrip() + "\n…(see the link below for full notes)"
 
           msg = (
-              f"🎉 Muse Switcher 新版本发布：{title}\n\n"
+              f"🎉 New Muse Manager release: {title}\n\n"
               f"{body}\n\n"
-              f"📥 下载与完整更新日志：\n{html_url}\n"
-              f"🌐 官网文档：https://museswitcher.org/"
+              f"📥 Download & full changelog:\n{html_url}\n"
+              f"🌐 Website & docs: https://shantoaitoolsforsmartwork.github.io/muse-manager/"
           )
 
           payload = {

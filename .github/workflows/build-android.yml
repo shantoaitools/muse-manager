@@ -1,4 +1,4 @@
-name: Build Android Client
+name: Build Muse Manager (Android)
 
 on:
   workflow_dispatch:
@@ -37,10 +37,24 @@ jobs:
         run: |
           VER=$(node -p "require('./package.json').version" 2>/dev/null || echo "1.0.0")
           IFS='.' read -r MAJ MIN PAT <<< "${VER%%-*}"
-          CODE=$(( ${MAJ:-1} * 10000 + ${MIN:-0} * 100 + ${PAT:-0} ))
+          # Version scheme <core>-custom.<n> (UPDATING.md): versionCode must grow
+          # with the custom revision too: ((MAJ*100+MIN)*100+PAT)*100+REV.
+          REV=0
+          if [[ "$VER" =~ -custom\.([0-9]+) ]]; then REV="${BASH_REMATCH[1]}"; fi
+          CODE=$(( ((${MAJ:-1} * 100 + ${MIN:-0}) * 100 + ${PAT:-0}) * 100 + REV ))
           echo "version_name=$VER" >> "$GITHUB_OUTPUT"
           echo "version_code=$CODE" >> "$GITHUB_OUTPUT"
           echo "Resolved Android version: $VER (code $CODE)"
+
+      - name: Verify release tag matches package version
+        run: |
+          TAG=""
+          if [ "${{ github.ref_type }}" = "tag" ]; then TAG="${{ github.ref_name }}";
+          elif [ -n "${{ inputs.release_tag }}" ]; then TAG="${{ inputs.release_tag }}"; fi
+          if [ -n "$TAG" ] && [ "$TAG" != "v${{ steps.ver.outputs.version_name }}" ]; then
+            echo "Tag $TAG does not match package.json version v${{ steps.ver.outputs.version_name }}; refusing to attach mismatched assets."
+            exit 1
+          fi
 
       - name: Decode release keystore (if configured)
         env:
@@ -71,7 +85,7 @@ jobs:
             echo "APK not found!"
             exit 1
           fi
-          OUT="dist-android/Muse-Switcher-${{ steps.ver.outputs.version_name }}-Android.apk"
+          OUT="dist-android/Muse-Manager-${{ steps.ver.outputs.version_name }}-Android.apk"
           cp "$APK" "$OUT"
           (cd dist-android && sha256sum "$(basename "$OUT")" > "$(basename "$OUT").sha256")
           ls -lh dist-android/
@@ -80,13 +94,13 @@ jobs:
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: muse-switcher-android-apk
+          name: muse-manager-android-apk
           path: dist-android/*
           if-no-files-found: error
 
-      - name: Upload to GitHub Release (if release exists, including draft)
+      - name: Upload to GitHub Release (draft created if missing)
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG=""
           if [ "${{ github.ref_type }}" = "tag" ]; then
@@ -98,22 +112,13 @@ jobs:
             echo "No release tag specified; skipping release upload."
             exit 0
           fi
-          REL_ID=$(gh api "repos/${{ github.repository }}/releases?per_page=100" --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n 1)
-          if [ -z "$REL_ID" ]; then
-            echo "Release $TAG does not exist yet (not even as draft); skipping release upload."
-            exit 0
-          fi
-          echo "Found release $TAG (id=$REL_ID), uploading Android APK (GitHub computes native sha256 digest automatically)..."
-          for FILE in dist-android/*.apk; do
-            NAME=$(basename "$FILE")
-            ENC_NAME=$(node -e "console.log(encodeURIComponent(process.argv[1]))" "$NAME")
-            OLD_ID=$(gh api "repos/${{ github.repository }}/releases/$REL_ID/assets" --jq ".[] | select(.name == \"$NAME\") | .id" | head -n 1)
-            if [ -n "$OLD_ID" ]; then
-              gh api -X DELETE "repos/${{ github.repository }}/releases/assets/$OLD_ID" >/dev/null || true
-            fi
-            gh api -X POST \
-              -H "Content-Type: application/octet-stream" \
-              "https://uploads.github.com/repos/${{ github.repository }}/releases/$REL_ID/assets?name=$ENC_NAME" \
-              --input "$FILE" >/dev/null
-            echo "Uploaded $NAME to release $TAG"
-          done
+          # Create a DRAFT release if none exists yet (the three platform
+          # workflows race here; losing the race is fine). A maintainer/Muse
+          # publishes only after all platform builds succeed, so in-app
+          # updaters never see a half-uploaded release. See UPDATING.md.
+          gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "${{ github.repository }}" --draft \
+              --title "$TAG" --notes "Release $TAG. Assets are attached by the platform build workflows; publish only after Windows, macOS and Android builds all succeed (see UPDATING.md)." || true
+          gh release upload "$TAG" dist-android/*.apk dist-android/*.apk.sha256 \
+            --repo "${{ github.repository }}" --clobber
+          echo "Uploaded Android APK + .sha256 to release $TAG"
