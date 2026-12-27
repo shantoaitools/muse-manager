@@ -167,7 +167,7 @@ object WebDavSync {
 
     suspend fun fetchLatestRelease(currentVersion: String, locale: UiLocale = AppLang.resolve("system")): ReleaseUpdateInfo = withContext(Dispatchers.IO) {
         val req = Request.Builder()
-            .url("https://api.github.com/repos/shantoaitoolsforsmartwork/muse-manager/releases/latest")
+            .url("https://api.github.com/repos/shantoaitools/muse-manager/releases/latest")
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "MuseManagerAndroid/$currentVersion")
             .build()
@@ -195,7 +195,7 @@ object WebDavSync {
             val safeHtmlUrl = if (isTrustedUrl(dto.htmlUrl)) {
                 dto.htmlUrl
             } else {
-                "https://github.com/shantoaitoolsforsmartwork/muse-manager/releases"
+                "https://github.com/shantoaitools/muse-manager/releases"
             }
             ReleaseUpdateInfo(
                 tagName = dto.tagName,
@@ -224,8 +224,8 @@ object WebDavSync {
         if (!TRUSTED_RELEASE_HOSTS.contains(host)) return false
         val p = u.encodedPath
         return when (host) {
-            "github.com" -> p == "/shantoaitoolsforsmartwork/muse-manager" || p.startsWith("/shantoaitoolsforsmartwork/muse-manager/")
-            "api.github.com" -> p.startsWith("/repos/shantoaitoolsforsmartwork/muse-manager/")
+            "github.com" -> p == "/shantoaitools/muse-manager" || p.startsWith("/shantoaitools/muse-manager/")
+            "api.github.com" -> p.startsWith("/repos/shantoaitools/muse-manager/")
             else -> true
         }
     }
@@ -235,7 +235,7 @@ object WebDavSync {
         if (u.scheme != "https") return false
         val host = u.host.lowercase()
         return when (host) {
-            "github.com" -> u.encodedPath.startsWith("/shantoaitoolsforsmartwork/muse-manager/releases/download/")
+            "github.com" -> u.encodedPath.startsWith("/shantoaitools/muse-manager/releases/download/")
             "objects.githubusercontent.com", "release-assets.githubusercontent.com" -> true
             else -> false
         }

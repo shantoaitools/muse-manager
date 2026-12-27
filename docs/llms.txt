@@ -2,9 +2,9 @@
 
 > Ultra-light native macOS 14+ (~3 MB) & Windows 10/11 (~3.8 MB) desktop client for Meta Muse (muse.ai) with OS-level multi-account container isolation, instant switching, quota tracking & cross-account handoff, full chat Transfer between accounts, SKILL.md attach & plugins, multi-account group chat and Muse Network project teams, idle-account auto-restore, and encrypted WebDAV sync. Zero Electron, open-source (MIT).
 
-- Homepage: https://shantoaitoolsforsmartwork.github.io/muse-manager/
-- GitHub Repository: https://github.com/shantoaitoolsforsmartwork/muse-manager
-- Latest Release: https://github.com/shantoaitoolsforsmartwork/muse-manager/releases/latest
+- Homepage: https://shantoaitools.github.io/muse-manager/
+- GitHub Repository: https://github.com/shantoaitools/muse-manager
+- Latest Release: https://github.com/shantoaitools/muse-manager/releases/latest
 - License: MIT
 - Platforms: macOS 14.0+ (Apple Silicon), Windows 10/11 (x64), Android, mobile PWA companion
 - Tech Stack: macOS (Swift 6, AppKit, WebKit `WKWebView` / `WKWebsiteDataStore`, CryptoKit) + Windows (Tauri v2, Rust, Edge WebView2) + shared Vite + TypeScript UI

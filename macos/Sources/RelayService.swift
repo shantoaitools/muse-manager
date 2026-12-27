@@ -474,7 +474,7 @@ final class RelayService: @unchecked Sendable {
     if host == "museswitcher.org"
       || host == "www.museswitcher.org"
       || host == "lucaisgrowing.github.io"
-      || host == "shantoaitoolsforsmartwork.github.io"
+      || host == "shantoaitools.github.io"
       || host == "localhost"
       || host == "127.0.0.1"
     {

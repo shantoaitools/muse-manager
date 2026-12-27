@@ -159,7 +159,7 @@ const macRelay = read("macos/Sources/RelayService.swift");
 assert(macRelay.includes("Bearer \\(hostToken)") && macRelay.includes("probeRelayWorkerSupportsHeaderAuth"), "macOS RelayService: prefers Bearer header auth with explicit v1 Worker version probe");
 assert(macRelay.includes("seenE2eeReplayKeys") && macRelay.includes("maxRelayBodyBytes"), "macOS RelayService: E2EE replay guard & body cap present");
 const macUpdater = read("macos/Sources/Updater.swift");
-assert(macUpdater.includes("/shantoaitoolsforsmartwork/muse-manager/releases/download/") && macUpdater.includes("--proto-redir"), "macOS Updater: repo path & curl https-only redirect guard present");
+assert(macUpdater.includes("/shantoaitools/muse-manager/releases/download/") && macUpdater.includes("--proto-redir"), "macOS Updater: repo path & curl https-only redirect guard present");
 
 // 8. Windows Rust security & reliability invariants
 const winLib = read("windows/src-tauri/src/lib.rs");
@@ -176,7 +176,7 @@ assert(winProxy.includes("is_allowed_loopback_host") && winProxy.includes("MAX_P
 const winProxyRelay = read("windows/src-tauri/src/proxy_relay.rs");
 assert(winProxyRelay.includes("is_http_connect_200") && winProxyRelay.includes("impl Drop for ProxyRelay"), "Windows proxy_relay.rs: strict CONNECT status & Drop cleanup present");
 const winUpdater = read("windows/src-tauri/src/updater.rs");
-assert(winUpdater.includes("/shantoaitoolsforsmartwork/muse-manager/releases/download/") && winUpdater.includes("is_trusted_updater_hop"), "Windows updater.rs: repo path & per-hop redirect allowlist present");
+assert(winUpdater.includes("/shantoaitools/muse-manager/releases/download/") && winUpdater.includes("is_trusted_updater_hop"), "Windows updater.rs: repo path & per-hop redirect allowlist present");
 const winGroup = read("windows/src-tauri/src/group_engine.rs");
 assert(winGroup.includes("kill_on_drop(true)") && winGroup.includes("parsed.set_host("), "Windows group_engine.rs: CLI kill_on_drop & trailing-dot DNS pin normalization present");
 const winScripts = read("windows/src-tauri/src/muse_scripts.rs");
@@ -270,10 +270,10 @@ assert(
   // fallback prefix (section 14).
   assert(
     docsEn.includes(`v${pkgVersion}`) &&
-      docsEn.includes("github.com/shantoaitoolsforsmartwork/muse-manager/releases/latest") &&
+      docsEn.includes("github.com/shantoaitools/muse-manager/releases/latest") &&
       !docsEn.includes("lucaisgrowing/muse-switcher/releases") &&
       docsV2En.includes(`v${pkgVersion}`) &&
-      docsV2En.includes("github.com/shantoaitoolsforsmartwork/muse-manager/releases/latest") &&
+      docsV2En.includes("github.com/shantoaitools/muse-manager/releases/latest") &&
       !docsV2En.includes("lucaisgrowing/muse-switcher/releases"),
     `Official website (docs/index.html, docs/v2/index.html) synced to v${pkgVersion} and our repo`
   );
@@ -287,7 +287,7 @@ for (const rel of ["docs/zh.html", "docs/v2/zh.html", "docs/guide-zh.html", "doc
 // 14. Update source: in-app updaters must target OUR repo, never upstream.
 // Upstream (lucaisgrowing/muse-switcher) is attribution/sync source only.
 {
-  const OUR_API = "https://api.github.com/repos/shantoaitoolsforsmartwork/muse-manager/releases/latest";
+  const OUR_API = "https://api.github.com/repos/shantoaitools/muse-manager/releases/latest";
   const updaterFiles = {
     "macos/Sources/Updater.swift": read("macos/Sources/Updater.swift"),
     "windows/src-tauri/src/updater.rs": read("windows/src-tauri/src/updater.rs"),
@@ -298,7 +298,7 @@ for (const rel of ["docs/zh.html", "docs/v2/zh.html", "docs/guide-zh.html", "doc
     const src = rawSrc.split("#[cfg(test)]")[0];
     assert(src.includes(OUR_API), `${name}: update check targets our repo`);
     assert(
-      src.includes("/shantoaitoolsforsmartwork/muse-manager/releases/download/"),
+      src.includes("/shantoaitools/muse-manager/releases/download/"),
       `${name}: trusted download path is our repo`
     );
     assert(
@@ -312,7 +312,7 @@ for (const rel of ["docs/zh.html", "docs/v2/zh.html", "docs/guide-zh.html", "doc
     );
   }
   const base = JSON.parse(read("UPSTREAM_BASE.json"));
-  assert(base.ourRepo === "shantoaitoolsforsmartwork/muse-manager", "UPSTREAM_BASE.json: ourRepo is our repo");
+  assert(base.ourRepo === "shantoaitools/muse-manager", "UPSTREAM_BASE.json: ourRepo is our repo");
   assert(base.upstreamRepo === "lucaisgrowing/muse-switcher", "UPSTREAM_BASE.json: upstreamRepo recorded");
   assert(base.ourVersion === pkgVer, `UPSTREAM_BASE.json ourVersion (${base.ourVersion}) matches package.json (${pkgVer})`);
   assert(

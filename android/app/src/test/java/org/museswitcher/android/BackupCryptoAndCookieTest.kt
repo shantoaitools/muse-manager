@@ -136,7 +136,7 @@ class BackupCryptoAndCookieTest {
         assertTrue(WebDavSync.compareSemver("1.1.0", "1.0.0") > 0)
         assertTrue(WebDavSync.compareSemver("1.0.0", "1.0.0") == 0)
         assertTrue(WebDavSync.compareSemver("1.9.0", "1.10.0") < 0)
-        assertTrue(WebDavSync.isTrustedUrl("https://github.com/shantoaitoolsforsmartwork/muse-manager/releases"))
+        assertTrue(WebDavSync.isTrustedUrl("https://github.com/shantoaitools/muse-manager/releases"))
         assertFalse(WebDavSync.isTrustedUrl("https://evil.example.com/muse.apk"))
     }
 }

@@ -11,24 +11,24 @@ with Muse Network team projects, complete chat Transfer between accounts, and a 
 you can attach to any chat. English-only, on computer and mobile, with no Electron.
 
 <p>
-  <a href="https://github.com/shantoaitoolsforsmartwork/muse-manager/releases/latest"><img src="https://img.shields.io/github/v/release/shantoaitoolsforsmartwork/muse-manager?style=flat-square&color=0058d6&label=Release" alt="Latest release" /></a>
+  <a href="https://github.com/shantoaitools/muse-manager/releases/latest"><img src="https://img.shields.io/github/v/release/shantoaitools/muse-manager?style=flat-square&color=0058d6&label=Release" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078d4?style=flat-square" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/macOS-14%2B-111827?style=flat-square" alt="macOS 14+" />
   <img src="https://img.shields.io/badge/Android-8.0%2B-3ddc84?style=flat-square" alt="Android 8.0+" />
   <img src="https://img.shields.io/badge/UI-English--only-0ea5e9?style=flat-square" alt="English-only UI" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748b?style=flat-square" alt="MIT License" /></a>
-  <a href="https://github.com/shantoaitoolsforsmartwork/muse-manager/releases"><img src="https://img.shields.io/github/downloads/shantoaitoolsforsmartwork/muse-manager/total?style=flat-square&color=10b981&label=Downloads" alt="Downloads" /></a>
+  <a href="https://github.com/shantoaitools/muse-manager/releases"><img src="https://img.shields.io/github/downloads/shantoaitools/muse-manager/total?style=flat-square&color=10b981&label=Downloads" alt="Downloads" /></a>
 </p>
 
 <p>
-  <a href="https://github.com/shantoaitoolsforsmartwork/muse-manager/releases/latest"><strong>Download</strong></a> ·
-  <a href="https://shantoaitoolsforsmartwork.github.io/muse-manager/">Website</a> ·
-  <a href="https://shantoaitoolsforsmartwork.github.io/muse-manager/guide.html">Guide</a> ·
+  <a href="https://github.com/shantoaitools/muse-manager/releases/latest"><strong>Download</strong></a> ·
+  <a href="https://shantoaitools.github.io/muse-manager/">Website</a> ·
+  <a href="https://shantoaitools.github.io/muse-manager/guide.html">Guide</a> ·
   <a href="./UPDATING.md">How updates work</a> ·
-  <a href="https://github.com/shantoaitoolsforsmartwork/muse-manager/issues">Issues</a>
+  <a href="https://github.com/shantoaitools/muse-manager/issues">Issues</a>
 </p>
 
-<sub>Current version: <strong>1.9.9-custom.2</strong> · Windows 10/11 native (Rust + Tauri v2, ~4.5 MB) · macOS 14+ native (Swift 6 + WebKit, ~4 MB) · Android native (Kotlin + Compose, ~5 MB) · Zero Electron</sub>
+<sub>Current version: <strong>1.9.9-custom.3</strong> · Windows 10/11 native (Rust + Tauri v2, ~4.5 MB) · macOS 14+ native (Swift 6 + WebKit, ~4 MB) · Android native (Kotlin + Compose, ~5 MB) · Zero Electron</sub>
 
 </div>
 
@@ -118,8 +118,8 @@ documentation, and release notes are **English-only**.
 ## Download
 
 Installers are published on this repo's
-**[GitHub Releases](https://github.com/shantoaitoolsforsmartwork/muse-manager/releases/latest)**
-page. Current version: **1.9.9-custom.2**.
+**[GitHub Releases](https://github.com/shantoaitools/muse-manager/releases/latest)**
+page. Current version: **1.9.9-custom.3**.
 
 | Platform | Release asset | Notes |
 | :--- | :--- | :--- |
@@ -150,13 +150,13 @@ releases page rather than direct asset files.
 Muse Manager is a customized build, so updates are handled deliberately:
 
 - **In-app updates** on Windows, macOS, and Android check
-  `shantoaitoolsforsmartwork/muse-manager` releases — never upstream — and verify SHA-256 before
+  `shantoaitools/muse-manager` releases — never upstream — and verify SHA-256 before
   installing.
 - **Upstream sync is automatic**: new upstream releases are detected on a schedule, merged while
   preserving all customizations (English-only, Muse Network, Transfer, Skills, reliability
   fixes, rename), then verified and built. A release is published **only if checks and builds
   succeed**; otherwise the blocker is reported instead of shipping something broken.
-- **Version scheme**: `<upstream core>-custom.<n>` — this build is `1.9.9-custom.2`, based on
+- **Version scheme**: `<upstream core>-custom.<n>` — this build is `1.9.9-custom.3`, based on
   upstream core `1.9.9`.
 
 Full details, endpoints, and maintainer steps: **[UPDATING.md](./UPDATING.md)**.
@@ -233,7 +233,7 @@ Accounts are isolated on-device, backups and WebDAV sync are end-to-end encrypte
 through your own self-hosted worker with `AES-256-GCM` E2EE. No shared public relay is hardcoded.
 
 **Something else broken?**
-Open an issue on [this repo](https://github.com/shantoaitoolsforsmartwork/muse-manager/issues)
+Open an issue on [this repo](https://github.com/shantoaitools/muse-manager/issues)
 with your platform, app version (shown in the top bar), and what you expected to happen.
 
 <img src="./docs/assets/muse-manager-divider.svg" alt="" width="100%" />
@@ -246,4 +246,4 @@ Muse Manager is based on the open-source
 [lucaisgrowing/muse-switcher](https://github.com/lucaisgrowing/muse-switcher) project (MIT),
 with the customizations described above. Upstream is credited here and used as the sync source;
 all downloads and in-app updates for this build come from
-[shantoaitoolsforsmartwork/muse-manager](https://github.com/shantoaitoolsforsmartwork/muse-manager).
+[shantoaitools/muse-manager](https://github.com/shantoaitools/muse-manager).

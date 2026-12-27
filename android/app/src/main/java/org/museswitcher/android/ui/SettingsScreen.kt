@@ -437,7 +437,7 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f),
                     ) { Text("Check Updates") }
                     OutlinedButton(
-                        onClick = { onOpenUrl("https://github.com/shantoaitoolsforsmartwork/muse-manager") },
+                        onClick = { onOpenUrl("https://github.com/shantoaitools/muse-manager") },
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.weight(1f),
                     ) { Text("GitHub") }

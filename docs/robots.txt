@@ -19,4 +19,4 @@ Allow: /
 User-agent: Applebot
 Allow: /
 
-Sitemap: https://shantoaitoolsforsmartwork.github.io/muse-manager/sitemap.xml
+Sitemap: https://shantoaitools.github.io/muse-manager/sitemap.xml
