@@ -54,6 +54,6 @@ test("asset rank accepts Manager and Switcher names, preferring Manager", () => 
 test("update source is our repo, not upstream", () => {
   assert.equal(
     UPDATE_LATEST_RELEASE_API,
-    "https://api.github.com/repos/shantoaitoolsforsmartwork/muse-manager/releases/latest"
+    "https://api.github.com/repos/shantoaitools/muse-manager/releases/latest"
   );
 });

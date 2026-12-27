@@ -38,11 +38,11 @@ if (!TOKEN) {
   process.exit(1);
 }
 
-const REPO = "shantoaitoolsforsmartwork/muse-manager"; // our repo: release announcements track our releases, not upstream
+const REPO = "shantoaitools/muse-manager"; // our repo: release announcements track our releases, not upstream
 const REPO_URL = `https://github.com/${REPO}`;
-const SITE_URL = "https://shantoaitoolsforsmartwork.github.io/muse-manager/";
-const DOCS_URL = "https://shantoaitoolsforsmartwork.github.io/muse-manager/guide.html";
-const SPONSOR_URL = "https://shantoaitoolsforsmartwork.github.io/muse-manager/sponsor.html";
+const SITE_URL = "https://shantoaitools.github.io/muse-manager/";
+const DOCS_URL = "https://shantoaitools.github.io/muse-manager/guide.html";
+const SPONSOR_URL = "https://shantoaitools.github.io/muse-manager/sponsor.html";
 const ADMIN_USERNAME = (process.env.TELEGRAM_ADMIN_USERNAME || "autumal").replace(/^@/, "");
 const ADMIN_CHAT_ID = (process.env.TELEGRAM_ADMIN_CHAT_ID || "").trim();
 const API_BASE = `https://api.telegram.org/bot${TOKEN}`;

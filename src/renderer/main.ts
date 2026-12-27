@@ -2879,10 +2879,10 @@ function renderAccountCard(
   `;
 }
 
-const GITHUB_REPO_URL = "https://github.com/shantoaitoolsforsmartwork/muse-manager";
-const GITHUB_ISSUE_URL = "https://github.com/shantoaitoolsforsmartwork/muse-manager/issues/new";
-const WEBSITE_URL = "https://shantoaitoolsforsmartwork.github.io/muse-manager/";
-const COMMUNITY_URL = "https://shantoaitoolsforsmartwork.github.io/muse-manager/#community";
+const GITHUB_REPO_URL = "https://github.com/shantoaitools/muse-manager";
+const GITHUB_ISSUE_URL = "https://github.com/shantoaitools/muse-manager/issues/new";
+const WEBSITE_URL = "https://shantoaitools.github.io/muse-manager/";
+const COMMUNITY_URL = "https://shantoaitools.github.io/muse-manager/#community";
 
 function renderSidebarCommunityBanner(): string {
   const siteUrl = WEBSITE_URL;
@@ -3776,7 +3776,7 @@ function renderAccountsStage(): string {
                 <button class="btn" id="btn-empty-legacy">${ICO.upload} Migrate Legacy Backup</button>
               </div>
               <div class="hint-text" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <span>Current version v${esc(snapshot?.appVersion || "1.9.9-custom.2")}</span>
+                <span>Current version v${esc(snapshot?.appVersion || "1.9.9-custom.3")}</span>
                 <span>·</span>
                 <button class="btn xs ghost" id="btn-empty-check-update" style="padding:1px 6px">Check for Updates</button>
                 <span>·</span>
@@ -6778,7 +6778,7 @@ function renderModal(): string {
                 </div>
                 <div class="hint-text">
                   Free self-hosted relay (100K free requests/day; paste an https:// or wss:// URL):
-                  <a href="#" data-open-url="https://github.com/shantoaitoolsforsmartwork/muse-manager/tree/main/relay-worker">View 1-min Deploy Guide</a>
+                  <a href="#" data-open-url="https://github.com/shantoaitools/muse-manager/tree/main/relay-worker">View 1-min Deploy Guide</a>
                 </div>
               </div>
 

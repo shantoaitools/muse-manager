@@ -29,6 +29,19 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
+    version: "1.9.9-custom.3",
+    headline: "What's New in v1.9.9-custom.3",
+    items: [
+      {
+        id: "new-github-home",
+        badge: "UPDATES",
+        title: "New GitHub Home",
+        desc: "Muse Manager now lives at github.com/shantoaitools/muse-manager. In-app updates, download links and docs all point to the new home, and legacy Chinese defaults continue to migrate to English automatically.",
+        actionLabel: "Got it",
+      },
+    ],
+  },
+  {
     version: "1.9.9-custom.2",
     headline: "What's New in v1.9.9-custom.2",
     items: [
@@ -56,7 +69,7 @@ export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
         id: "updates-from-our-repo",
         badge: "UPDATES",
         title: "Updates Now Come From Our Repo",
-        desc: "In-app updates on Windows, macOS and Android now check shantoaitoolsforsmartwork/muse-manager on GitHub, so custom builds update in place instead of being overwritten by upstream releases.",
+        desc: "In-app updates on Windows, macOS and Android now check shantoaitools/muse-manager on GitHub, so custom builds update in place instead of being overwritten by upstream releases.",
         targetSelector: "#btn-open-update-modal",
         actionLabel: "Got it",
       },

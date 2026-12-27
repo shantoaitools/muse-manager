@@ -74,8 +74,8 @@ export function updateAssetRank(name: string | null | undefined): number {
 }
 
 /** Our update source. Upstream is only an attribution/sync source now. */
-export const UPDATE_REPO = "shantoaitoolsforsmartwork/muse-manager";
+export const UPDATE_REPO = "shantoaitools/muse-manager";
 export const UPDATE_LATEST_RELEASE_API =
-  "https://api.github.com/repos/shantoaitoolsforsmartwork/muse-manager/releases/latest";
+  "https://api.github.com/repos/shantoaitools/muse-manager/releases/latest";
 export const UPDATE_RELEASES_URL =
-  "https://github.com/shantoaitoolsforsmartwork/muse-manager/releases";
+  "https://github.com/shantoaitools/muse-manager/releases";

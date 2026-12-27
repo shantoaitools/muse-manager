@@ -3,7 +3,7 @@
 This build is a customized derivative of the upstream open-source project
 [lucaisgrowing/muse-switcher](https://github.com/lucaisgrowing/muse-switcher)
 (MIT). **All in-app updates come from our repo,
-[shantoaitoolsforsmartwork/muse-manager](https://github.com/shantoaitoolsforsmartwork/muse-manager),
+[shantoaitools/muse-manager](https://github.com/shantoaitools/muse-manager),
 never from upstream.** Upstream is only an attribution credit and the sync
 source described below.
 
@@ -13,12 +13,12 @@ Every updater checks the same endpoint and only trusts download URLs under
 our repo (plus GitHub's asset CDN hosts, reached by redirect):
 
 ```
-GET https://api.github.com/repos/shantoaitoolsforsmartwork/muse-manager/releases/latest
+GET https://api.github.com/repos/shantoaitools/muse-manager/releases/latest
 ```
 
 | Platform | Code | Trusted download path | Asset picked from the release |
 | --- | --- | --- | --- |
-| Windows | `windows/src-tauri/src/updater.rs` | `github.com/shantoaitoolsforsmartwork/muse-manager/releases/download/…` | `*-Windows-x64-setup.exe` (NSIS), SHA-256 verified |
+| Windows | `windows/src-tauri/src/updater.rs` | `github.com/shantoaitools/muse-manager/releases/download/…` | `*-Windows-x64-setup.exe` (NSIS), SHA-256 verified |
 | macOS | `macos/Sources/Updater.swift` | same | `*-macOS-arm64.zip` for in-place update (`.dmg` fallback for manual install), SHA-256 verified |
 | Android | `android/…/data/WebDavSync.kt` + `UpdateInstaller.kt` | same | `*-Android.apk`, SHA-256 verified |
 | Mobile relay (PWA) | `src/mobile/main.ts` | n/a (link only) | GitHub link points to our repo; the PWA itself updates when the desktop host serves a new build |
@@ -154,7 +154,7 @@ release's tag; the tag must still match `package.json`.
   platforms cannot download.
 - **Never point updaters upstream.** If a merge reintroduces an upstream
   update endpoint, trusted-host path, or repo/issue link, repoint it to
-  `shantoaitoolsforsmartwork/muse-manager` before releasing (audit gate
+  `shantoaitools/muse-manager` before releasing (audit gate
   section 14 enforces this for the updaters).
 - **Keep signing continuity** (see limitations): changing the Android
   signing key or macOS bundle identity breaks in-place updates for

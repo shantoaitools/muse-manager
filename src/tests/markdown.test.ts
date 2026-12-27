@@ -7,7 +7,7 @@ test("renderReleaseNotesMarkdown formats headings, bullets, bold, inline code, a
     "## Release Notes",
     "",
     "### Core Features",
-    "- **Topbar Updates Hub**: supports `v1.9.8` upgrades, see [Release](https://github.com/shantoaitoolsforsmartwork/muse-manager/releases)",
+    "- **Topbar Updates Hub**: supports `v1.9.8` upgrades, see [Release](https://github.com/shantoaitools/muse-manager/releases)",
     "  - Sub-item *italic*",
     "",
     "> Tip: supports both platforms",
@@ -18,7 +18,7 @@ test("renderReleaseNotesMarkdown formats headings, bullets, bold, inline code, a
   assert.match(html, /<h4 class="rn-h3">Core Features<\/h4>/);
   assert.match(html, /<strong>Topbar Updates Hub<\/strong>/);
   assert.match(html, /<code class="rn-code">v1\.9\.8<\/code>/);
-  assert.match(html, /<a class="rn-link" href="#" data-open-url="https:\/\/github\.com\/shantoaitoolsforsmartwork\/muse-manager\/releases"/);
+  assert.match(html, /<a class="rn-link" href="#" data-open-url="https:\/\/github\.com\/shantoaitools\/muse-manager\/releases"/);
   assert.match(html, /<li class="rn-sub-item">Sub-item <em>italic<\/em><\/li>/);
   assert.match(html, /<blockquote class="rn-quote">Tip: supports both platforms<\/blockquote>/);
 });

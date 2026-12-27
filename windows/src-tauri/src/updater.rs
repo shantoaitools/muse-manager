@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::Duration;
 
 const GITHUB_RELEASE_API: &str =
-  "https://api.github.com/repos/shantoaitoolsforsmartwork/muse-manager/releases/latest";
+  "https://api.github.com/repos/shantoaitools/muse-manager/releases/latest";
 
 fn normalize_proxy_entry(raw: &str) -> Option<String> {
   let trimmed = raw.trim().trim_matches('"');
@@ -94,8 +94,8 @@ fn is_trusted_updater_hop(raw: &str) -> bool {
     return false;
   }
   match u.host_str() {
-    Some("api.github.com") => u.path().starts_with("/repos/shantoaitoolsforsmartwork/muse-manager/"),
-    Some("github.com") => u.path().starts_with("/shantoaitoolsforsmartwork/muse-manager/releases/download/"),
+    Some("api.github.com") => u.path().starts_with("/repos/shantoaitools/muse-manager/"),
+    Some("github.com") => u.path().starts_with("/shantoaitools/muse-manager/releases/download/"),
     Some("objects.githubusercontent.com" | "release-assets.githubusercontent.com") => true,
     _ => false,
   }
@@ -288,7 +288,7 @@ fn is_trusted_release_url(raw: &str) -> bool {
     return false;
   }
   match u.host_str() {
-    Some("github.com") => u.path().starts_with("/shantoaitoolsforsmartwork/muse-manager/releases/download/"),
+    Some("github.com") => u.path().starts_with("/shantoaitools/muse-manager/releases/download/"),
     Some("objects.githubusercontent.com" | "release-assets.githubusercontent.com") => true,
     _ => false,
   }
@@ -485,10 +485,10 @@ mod tests {
   #[test]
   fn trusted_urls_are_scoped_to_our_repo() {
     assert!(is_trusted_updater_hop(
-      "https://api.github.com/repos/shantoaitoolsforsmartwork/muse-manager/releases/latest"
+      "https://api.github.com/repos/shantoaitools/muse-manager/releases/latest"
     ));
     assert!(is_trusted_release_url(
-      "https://github.com/shantoaitoolsforsmartwork/muse-manager/releases/download/v1.9.9-custom.1/Muse-Switcher-1.9.9-custom.1-Windows-x64-setup.exe"
+      "https://github.com/shantoaitools/muse-manager/releases/download/v1.9.9-custom.1/Muse-Switcher-1.9.9-custom.1-Windows-x64-setup.exe"
     ));
     assert!(!is_trusted_release_url(
       "https://github.com/lucaisgrowing/muse-switcher/releases/download/v1.9.9/Muse-Switcher-1.9.9-Windows-x64-setup.exe"
