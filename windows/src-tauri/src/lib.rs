@@ -50,7 +50,30 @@ fn toggle_main_window(app: &AppHandle) {
   }
 }
 
+
+/// Pin an explicit AppUserModelID matching the bundle identifier so the
+/// Windows taskbar groups this window under Muse Manager and uses the
+/// embedded window icon instead of a stale pinned-shortcut icon.
+#[cfg(windows)]
+fn set_app_user_model_id() {
+  #[link(name = "shell32")]
+  extern "system" {
+    fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+  }
+  let id: Vec<u16> = "com.lucaisgrowing.muse-switcher"
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect();
+  unsafe {
+    let _ = SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
+  }
+}
+
+#[cfg(not(windows))]
+fn set_app_user_model_id() {}
+
 pub fn run() {
+  set_app_user_model_id();
   if !acquire_single_instance_or_wake_existing() {
     return;
   }

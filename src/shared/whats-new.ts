@@ -29,6 +29,19 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
+    version: "1.9.9-custom.8",
+    headline: "What's New in v1.9.9-custom.8",
+    items: [
+      {
+        id: "new-logo-no-wordmark",
+        badge: "BRANDING",
+        title: "Refreshed Muse Manager Logo",
+        desc: "The logo has been refreshed: the big blue M now fills the complete rounded frame with no wordmark, showing clearly at every size \u2014 taskbar, tray, shortcuts, installer, Android, macOS and mobile.",
+        actionLabel: "Nice",
+      },
+    ],
+  },
+  {
     version: "1.9.9-custom.7",
     headline: "What's New in v1.9.9-custom.7",
     items: [

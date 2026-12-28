@@ -3,8 +3,8 @@
 
 Usage: python3 tools/generate_icons.py [path-to-source-logo.png]
 
-The COMPLETE supplied logo (blue "M" mark + "Muse Manager" wordmark inside
-its rounded blue frame) is used at EVERY size, including 16/24/32 px
+The COMPLETE supplied logo (big blue "M" inside its rounded blue frame,
+no wordmark) is used at EVERY size, including 16/24/32 px
 taskbar/tray icons. The artwork is trimmed to its alpha bounds and centered
 with ~9% transparent safe padding on every side, so the rounded frame is
 never cropped by the canvas, a launcher mask, or the taskbar. Only the
@@ -29,7 +29,7 @@ from PIL import Image, ImageDraw
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_SRC = os.path.expanduser(
-    "~/workspace/user/media_library/image/Muse_Manager_Logo_4096px.png"
+    "~/workspace/muse-manager-logo/muse-manager-logo-master.png"
 )
 
 changed = []
@@ -83,8 +83,8 @@ def extract_glyph(src):
     """
     w, h = src.size
     # Interior-safe rect: clear of the blue frame on every side (frame
-    # fragments would otherwise be extracted), above the wordmark.
-    crop = src.crop((int(w * 0.220), int(h * 0.244), int(w * 0.781), int(h * 0.601)))
+    # fragments would otherwise be extracted). No wordmark in new logo.
+    crop = src.crop((int(w * 0.200), int(h * 0.290), int(w * 0.800), int(h * 0.690)))
     a = np.array(crop).astype(np.float32)
     r, g, b = a[:, :, 0], a[:, :, 1], a[:, :, 2]
     sat = b - np.minimum(r, g)
@@ -258,15 +258,23 @@ def main():
     # --- renderer UI ------------------------------------------------------------
     save(full_logo(src, 256), f"{ROOT}/src/renderer/logo-mark.png")
 
-    # --- NSIS installer wizard images (complete logo, never cropped) --------
+    # --- NSIS installer: OLD branding logo (with wordmark) by request ----
+    # App/taskbar/tray icons use the new mark-only logo; the installer
+    # keeps the previous full branding logo. Separate installer.ico so
+    # installerIcon never picks up the new app icon.
+    old_src = Image.open(os.path.expanduser(
+        "~/workspace/user/media_library/image/Muse_Manager_Logo_4096px.png"
+    )).convert("RGBA")
+    write_ico([(s, full_logo(old_src, s)) for s in (16, 24, 32, 48, 64, 128, 256)],
+              f"{win}/installer.ico")
     def bmp(img, path):
         img.convert("RGB").save(path, format="BMP")
         changed.append(rel(path))
     header = Image.new("RGBA", (150, 57), (255, 255, 255, 255))
-    header.alpha_composite(full_logo(src, 53), (94, 2))
+    header.alpha_composite(full_logo(old_src, 53), (94, 2))
     bmp(header, f"{win}/nsis-header.bmp")
     sidebar = Image.new("RGBA", (164, 314), (255, 255, 255, 255))
-    sidebar.alpha_composite(full_logo(src, 148), (8, 24))
+    sidebar.alpha_composite(full_logo(old_src, 148), (8, 24))
     bmp(sidebar, f"{win}/nsis-sidebar.bmp")
 
     # --- docs banner + OG card: embed the supplied artwork ----------------------
