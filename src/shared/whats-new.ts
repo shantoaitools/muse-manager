@@ -29,6 +29,14 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
+    version: "1.9.11-custom.1",
+    headline: "What's New in v1.9.11-custom.1",
+    items: [
+      { id: "upstream-1911", badge: "UPDATE", title: "Upstream v1.9.11 Merged", desc: "Slim avatar rail, Mobile Relay rich cards and voice dictation, unread reply dots, Android download progress and dark-mode fixes, and Windows GPU compatibility mode — with all Muse Manager customizations preserved and English only.", actionLabel: "Nice" },
+      { id: "taskbar-logo-refresh", badge: "BRANDING", title: "New Logo on the Taskbar", desc: "The Windows taskbar, pinned shortcut, Start Menu and Desktop shortcuts refresh to the new Muse Manager logo on update.", actionLabel: "Nice" },
+    ],
+  },
+  {
     version: "1.9.9-custom.9",
     headline: "What's New in v1.9.9-custom.9",
     items: [
@@ -216,6 +224,63 @@ export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
         desc: "Direct shortcuts now cover accounts 1–20 (⌘1–⌘0 and ⌥⌘1–⌥⌘0), and release notes render cleanly as Markdown.",
         targetSelector: "#btn-open-update-modal",
         actionLabel: "Got it",
+      },
+    ],
+  },
+  {
+    version: "1.9.11",
+    headline: "What's New in v1.9.11",
+    items: [
+      {
+        id: "rail-pulse-and-adaptive-dock",
+        badge: "POLISH",
+        title: "Warm Pulse Dot, Adaptive Rail & Reading Lock",
+        desc: "Pre-warmed accounts gently pulse green, the slim-rail footer adapts to your account count with a circular download ring, and scrolling up stays locked during streaming.",
+        targetSelector: "#btn-toggle-rail-mode",
+        fallbackSelector: '[data-nav="accounts"]',
+        actionLabel: "Got it",
+      },
+      {
+        id: "windows-and-cross-platform-fixes",
+        badge: "FIXES",
+        title: "Windows GPU Mode & Cross-Platform Fixes",
+        desc: "Added a Windows GPU / rendering compatibility mode for dual-GPU black screens, and fixed Windows per-account proxy routing, WebDAV first-sync folder creation, and Android dark-mode avatar colors.",
+        targetSelector: '[data-nav="settings"]',
+        action: "open_settings",
+        actionLabel: "Open Settings",
+      },
+      {
+        id: "unread-dot-and-approval-detection",
+        badge: "POLISH",
+        title: "Unread Reply Dot & Better Approval Detection",
+        desc: "Accounts with an unread background reply now show a dot and badge in the sidebar, and browser-use / review-banner approval cards are detected more reliably.",
+        targetSelector: "#btn-toggle-rail-mode",
+        fallbackSelector: '[data-nav="accounts"]',
+        actionLabel: "Got it",
+      },
+    ],
+  },
+  {
+    version: "1.9.10",
+    headline: "What's New in v1.9.10",
+    items: [
+      {
+        id: "avatar-rail-drawer",
+        badge: "NEW",
+        title: "Slim Avatar Rail Drawer",
+        desc: "Collapse the sidebar into a slim avatar rail with a smooth hover-intent drawer expansion and spotlight focus.",
+        targetSelector: "#btn-toggle-rail-mode",
+        fallbackSelector: '[data-nav="accounts"]',
+        actionLabel: "Got it",
+      },
+      {
+        id: "relay-rich-media-and-voice",
+        badge: "RELAY",
+        title: "Mobile Relay Rich Media, Audio & Voice Input",
+        desc: "View images, audio clips, Space cards, and clickable options on Mobile Relay, with built-in voice dictation.",
+        targetSelector: '[data-nav="settings"]',
+        action: "open_relay",
+        actionLabel: "Open Relay",
       },
     ],
   },

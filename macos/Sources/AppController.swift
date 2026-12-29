@@ -657,6 +657,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private var activeGroupId: String?
   private var modalOpen: Bool = false
   private var sidebarCollapsed: Bool = false
+  private var measuredSidebarWidth: CGFloat? = nil
+  private var railHoverExpanded: Bool = false
+  private var lastRailCollapsePingAt: TimeInterval = 0
+  private var relayMediaDataUrlCache: [String: String] = [:]
   private var miniMode: Bool = false
   private var preMiniFrame: NSRect?
   private var splitSecondaryAccountId: String? = nil
@@ -1475,6 +1479,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       window.orderOut(nil)
     } else {
       NSApp.activate(ignoringOtherApps: true)
+      window.acceptsMouseMovedEvents = true
       window.makeKeyAndOrderFront(nil)
     }
   }
@@ -1523,13 +1528,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       uiWebView.loadFileURL(indexUrl, allowingReadAccessTo: uiDir)
     }
 
+    window.acceptsMouseMovedEvents = true
     window.makeKeyAndOrderFront(nil)
     positionTrafficLights()
     NSApp.activate(ignoringOtherApps: true)
 
-    mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-      if event.window == self?.window {
-        self?.lastWindowMouseDown = event
+    mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .mouseMoved]) { [weak self] event in
+      guard let self, event.window == self.window else { return event }
+      if event.type == .leftMouseDown {
+        self.lastWindowMouseDown = event
+      }
+      if self.railHoverExpanded,
+         !self.sidebarCollapsed,
+         !self.miniMode,
+         !self.modalOpen,
+         self.activeSection == "accounts",
+         let w = self.measuredSidebarWidth,
+         w > 120.0 {
+        let loc = event.locationInWindow
+        if loc.x > w + 4.0 {
+          let now = ProcessInfo.processInfo.systemUptime
+          if now - self.lastRailCollapsePingAt > 0.12 {
+            self.lastRailCollapsePingAt = now
+            self.uiWebView?.evaluateJavaScript(
+              "window.__museCollapseRailIfHoverExpanded && window.__museCollapseRailIfHoverExpanded()",
+              completionHandler: nil
+            )
+          }
+        }
       }
       return event
     }
@@ -1539,7 +1565,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     guard let bounds = containerView?.bounds else {
       return NSRect(x: SIDEBAR_WIDTH, y: 0, width: 1000, height: 760)
     }
-    let leftW: CGFloat = (sidebarCollapsed || miniMode) ? 0 : SIDEBAR_WIDTH
+    let effectiveSidebarW = measuredSidebarWidth ?? SIDEBAR_WIDTH
+    let leftW: CGFloat = (sidebarCollapsed || miniMode) ? 0 : effectiveSidebarW
     let topInset: CGFloat = miniMode ? TOP_BAR_HEIGHT : (TOP_BAR_HEIGHT + ACCOUNT_SUBBAR_HEIGHT)
     let w = max(200, bounds.width - leftW)
     let h = max(200, bounds.height - topInset)
@@ -2118,7 +2145,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     return true
   }
 
-  func layoutWebViews() {
+  func layoutWebViews(animated: Bool = false) {
     guard containerView != nil, uiWebView != nil else { return }
     let showStage = activeSection == "accounts" && !modalOpen && activeAccountId != nil
     let baseFrame = currentStageFrame()
@@ -2138,14 +2165,44 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       rightFrame = baseFrame
     }
 
-    for (accId, entry) in warmPool {
+    let frameUpdates: [(WKWebView, NSRect, Bool)] = warmPool.compactMap { (accId, entry) in
       let isPrimary = showStage && accId == activeAccountId
       let isSecondary = splitActive && accId == splitSecondaryAccountId
       let shouldShow = isPrimary || isSecondary
       let targetFrame = isSecondary ? rightFrame : leftFrame
       if (shouldShow || !entry.hasPaintedOnce) && entry.webView.frame != targetFrame {
-        entry.webView.frame = targetFrame
+        return (entry.webView, targetFrame, shouldShow && entry.isForeground)
       }
+      return nil
+    }
+    let animatedUpdates = frameUpdates.filter { $0.2 }
+    let immediateUpdates = frameUpdates.filter { !$0.2 }
+    for (wv, frame, _) in immediateUpdates {
+      wv.frame = frame
+    }
+    if animated && !animatedUpdates.isEmpty {
+      NSAnimationContext.runAnimationGroup { ctx in
+        ctx.duration = 0.22
+        ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        ctx.allowsImplicitAnimation = true
+        for (wv, frame, _) in animatedUpdates {
+          wv.animator().frame = frame
+        }
+      }
+    } else if !animatedUpdates.isEmpty {
+      NSAnimationContext.runAnimationGroup { ctx in
+        ctx.duration = 0
+        ctx.allowsImplicitAnimation = false
+        for (wv, frame, _) in animatedUpdates {
+          wv.animator().frame = frame
+        }
+      }
+    }
+
+    for (accId, entry) in warmPool {
+      let isPrimary = showStage && accId == activeAccountId
+      let isSecondary = splitActive && accId == splitSecondaryAccountId
+      let shouldShow = isPrimary || isSecondary
       let becameForeground = shouldShow && !entry.isForeground
       if shouldShow {
         if entry.webView.isHidden {
@@ -5161,7 +5218,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return true
 
     case "reportStageLayout":
-      // WKWebView layout already follows the window; nothing to reconcile.
+      if let dict = args.first as? [String: Any] {
+        if let expanded = dict["railHoverExpanded"] as? Bool {
+          railHoverExpanded = expanded
+        }
+        let rawW = (dict["sidebarWidth"] as? Double) ?? (dict["sidebarWidth"] as? NSNumber)?.doubleValue
+        let nextW: CGFloat? = rawW.map { CGFloat(min(max($0, 56.0), 420.0)) }
+        let changed: Bool = {
+          switch (measuredSidebarWidth, nextW) {
+          case (nil, nil): return false
+          case let (a?, b?): return abs(a - b) >= 1.0
+          default: return true
+          }
+        }()
+        if changed {
+          measuredSidebarWidth = nextW
+          layoutWebViews(animated: true)
+        }
+      }
       return true
 
     case "startWindowDrag":
@@ -6988,6 +7062,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let cfg = try decodeArg(args.first, as: WebDavConfig.self)
       store.settings.webdav = cfg
       StorePersistence.saveAtomic(store, to: storeUrl)
+      emitSnapshot()
       return try toJsonObj(try await testWebDavConnection(cfg))
 
     case "pushWebDav":
@@ -6995,6 +7070,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let pass = (args.count > 1 ? args[1] as? String : nil) ?? ""
       store.settings.webdav = cfg
       StorePersistence.saveAtomic(store, to: storeUrl)
+      emitSnapshot()
       let res = try await pushEncryptedWebDav(cfg, payload: await buildBackupPayload(), passphrase: pass)
       notice = "Encrypted and uploaded \(res.accountCount) accounts to WebDAV"
       emitSnapshot()
@@ -7005,6 +7081,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let pass = (args.count > 1 ? args[1] as? String : nil) ?? ""
       store.settings.webdav = cfg
       StorePersistence.saveAtomic(store, to: storeUrl)
+      emitSnapshot()
       let payload = try await pullEncryptedWebDav(cfg, passphrase: pass)
       let summary = await mergeBackupPayload(payload)
       notice = "WebDAV download and merge complete: added \(summary.addedAccounts) accounts"
@@ -8497,6 +8574,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private func triggerGlobalQuickSend() {
     NSApp.activate(ignoringOtherApps: true)
     if window.isMiniaturized { window.deminiaturize(nil) }
+    window.acceptsMouseMovedEvents = true
     window.makeKeyAndOrderFront(nil)
     uiWebView?.evaluateJavaScript("window.__museOpenQuickSend && window.__museOpenQuickSend();", completionHandler: nil)
   }
@@ -8967,6 +9045,257 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     return ("data:image/jpeg;base64,\(finalData.base64EncodedString())", hash)
   }
 
+  private final class RelayMediaChunkedFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let maxBytes: Int
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<(Data, HTTPURLResponse)?, Never>?
+    private var response: HTTPURLResponse?
+    private var buffer = Data()
+    private var aborted = false
+    private var session: URLSession?
+
+    init(maxBytes: Int) {
+      self.maxBytes = maxBytes
+    }
+
+    private func finish(_ result: (Data, HTTPURLResponse)?) {
+      lock.lock()
+      let cont = continuation
+      continuation = nil
+      let sess = session
+      session = nil
+      lock.unlock()
+      sess?.finishTasksAndInvalidate()
+      cont?.resume(returning: result)
+    }
+
+    func fetch(_ request: URLRequest) async -> (Data, HTTPURLResponse)? {
+      await withCheckedContinuation { cont in
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.timeoutIntervalForRequest = 2.5
+        cfg.timeoutIntervalForResource = 5.0
+        let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        lock.lock()
+        self.continuation = cont
+        self.session = sess
+        lock.unlock()
+        sess.dataTask(with: request).resume()
+      }
+    }
+
+    func urlSession(
+      _ session: URLSession,
+      task: URLSessionTask,
+      willPerformHTTPRedirection response: HTTPURLResponse,
+      newRequest request: URLRequest,
+      completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+      // Block redirects so SSRF and cross-host Cookie forwarding cannot happen via 3xx
+      completionHandler(nil)
+    }
+
+    func urlSession(
+      _ session: URLSession,
+      dataTask: URLSessionDataTask,
+      didReceive response: URLResponse,
+      completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+      guard let http = response as? HTTPURLResponse,
+            (200...299).contains(http.statusCode),
+            http.expectedContentLength <= Int64(maxBytes) else {
+        lock.lock()
+        aborted = true
+        lock.unlock()
+        completionHandler(.cancel)
+        return
+      }
+      lock.lock()
+      self.response = http
+      if http.expectedContentLength > 0 {
+        buffer.reserveCapacity(min(256 * 1024, Int(http.expectedContentLength)))
+      }
+      lock.unlock()
+      completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+      lock.lock()
+      if aborted || buffer.count + data.count > maxBytes {
+        aborted = true
+        lock.unlock()
+        dataTask.cancel()
+        return
+      }
+      buffer.append(data)
+      lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+      lock.lock()
+      let ok = error == nil && !aborted && !buffer.isEmpty
+      let http = response
+      let data = ok ? buffer : Data()
+      lock.unlock()
+      if ok, let http {
+        finish((data, http))
+      } else {
+        finish(nil)
+      }
+    }
+  }
+
+  private nonisolated static func fetchRelayMediaOffMainActor(request: URLRequest, maxBytes: Int) async -> (Data, HTTPURLResponse)? {
+    let fetcher = RelayMediaChunkedFetch(maxBytes: maxBytes)
+    return await fetcher.fetch(request)
+  }
+
+  private static func isPrivateOrReservedIpLiteral(_ rawHost: String) -> Bool {
+    let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    var ipv4 = in_addr()
+    if inet_pton(AF_INET, host, &ipv4) == 1 {
+      let ip = UInt32(bigEndian: ipv4.s_addr)
+      let o1 = (ip >> 24) & 0xff
+      let o2 = (ip >> 16) & 0xff
+      if o1 == 0 || o1 == 10 || o1 == 127 || o1 >= 224 { return true }
+      if o1 == 169 && o2 == 254 { return true }
+      if o1 == 172 && (o2 >= 16 && o2 <= 31) { return true }
+      if o1 == 192 && o2 == 168 { return true }
+      if o1 == 100 && (o2 >= 64 && o2 <= 127) { return true }
+      return false
+    }
+    var ipv6 = in6_addr()
+    if inet_pton(AF_INET6, host, &ipv6) == 1 {
+      let bytes: [UInt8] = withUnsafeBytes(of: &ipv6) { Array($0) }
+      let isAllZero = bytes.allSatisfy { $0 == 0 }
+      let isLoopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
+      let isUniqueLocal = (bytes[0] & 0xfe) == 0xfc // fc00::/7
+      let isLinkLocal = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 // fe80::/10
+      let isMulticast = bytes[0] == 0xff
+      let isV4Mapped = bytes.prefix(10).allSatisfy { $0 == 0 } && bytes[10] == 0xff && bytes[11] == 0xff
+      if isAllZero || isLoopback || isUniqueLocal || isLinkLocal || isMulticast || isV4Mapped {
+        return true
+      }
+      return false
+    }
+    return false
+  }
+
+  private static func isSafeRelayImageUrl(_ raw: String) -> URL? {
+    guard raw.hasPrefix("https://"), let url = URL(string: raw), let host = url.host?.lowercased(), !host.isEmpty else {
+      return nil
+    }
+    if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") || isPrivateOrReservedIpLiteral(host) {
+      return nil
+    }
+    return url
+  }
+
+  private func fetchRelayImageAsDataUrl(_ rawUrl: String, entry: WarmMuseView) async -> String? {
+    if let cached = relayMediaDataUrlCache[rawUrl] {
+      return cached
+    }
+    guard let url = Self.isSafeRelayImageUrl(rawUrl) else { return nil }
+    var req = URLRequest(url: url, timeoutInterval: 2.5)
+    req.setValue("https://muse.ai/", forHTTPHeaderField: "Referer")
+    let hostLower = url.host?.lowercased() ?? ""
+    if hostLower == "muse.ai" || hostLower.hasSuffix(".muse.ai") {
+      let cookies = await entry.webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+      let matching = cookies.filter { c in
+        let d = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return !d.isEmpty && (hostLower == d || hostLower.hasSuffix("." + d))
+      }
+      if !matching.isEmpty {
+        let header = matching.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        req.setValue(header, forHTTPHeaderField: "Cookie")
+      }
+    }
+    guard let (data, http) = await Self.fetchRelayMediaOffMainActor(request: req, maxBytes: 4 * 1024 * 1024) else {
+      return nil
+    }
+    let mime = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+    var outData: Data? = nil
+    var outMime = "image/jpeg"
+    if data.count <= 160_000 && (mime.hasPrefix("image/jpeg") || mime.hasPrefix("image/png") || mime.hasPrefix("image/webp") || mime.hasPrefix("image/gif")) {
+      outData = data
+      outMime = mime.components(separatedBy: ";").first?.trimmingCharacters(in: .whitespaces) ?? "image/jpeg"
+    } else if let nsImg = NSImage(data: data) {
+      let orig = nsImg.size
+      if orig.width > 0 && orig.height > 0 {
+        let maxSide: CGFloat = 720
+        let scale = min(1.0, maxSide / max(orig.width, orig.height))
+        let targetW = max(1, Int(round(orig.width * scale)))
+        let targetH = max(1, Int(round(orig.height * scale)))
+        if let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: targetW, pixelsHigh: targetH, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) {
+          NSGraphicsContext.saveGraphicsState()
+          NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+          nsImg.draw(in: NSRect(x: 0, y: 0, width: targetW, height: targetH))
+          NSGraphicsContext.restoreGraphicsState()
+          if let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.78]), jpg.count <= 190_000 {
+            outData = jpg
+            outMime = "image/jpeg"
+          }
+        }
+      }
+    }
+    guard let finalBytes = outData else { return nil }
+    let dataUrl = "data:\(outMime);base64,\(finalBytes.base64EncodedString())"
+    if relayMediaDataUrlCache.count >= 60 {
+      relayMediaDataUrlCache.removeAll()
+    }
+    relayMediaDataUrlCache[rawUrl] = dataUrl
+    return dataUrl
+  }
+
+  private func inlineRelayMediaImages(_ obj: [String: Any], entry: WarmMuseView) async -> [String: Any] {
+    guard var msgs = obj["messages"] as? [[String: Any]], !msgs.isEmpty else { return obj }
+    var fetchedCount = 0
+    let startIdx = max(0, msgs.count - 12)
+    for i in stride(from: msgs.count - 1, through: startIdx, by: -1) {
+      if var imgs = msgs[i]["images"] as? [String] {
+        var changed = false
+        for j in 0..<imgs.count {
+          let u = imgs[j]
+          if u.hasPrefix("https://") {
+            if let cached = relayMediaDataUrlCache[u] {
+              imgs[j] = cached
+              changed = true
+            } else if fetchedCount < 6 {
+              fetchedCount += 1
+              if let inlined = await fetchRelayImageAsDataUrl(u, entry: entry) {
+                imgs[j] = inlined
+                changed = true
+              }
+            }
+          }
+        }
+        if changed { msgs[i]["images"] = imgs }
+      }
+      if var vids = msgs[i]["videos"] as? [[String: Any]] {
+        var changed = false
+        for j in 0..<vids.count {
+          if let poster = vids[j]["poster"] as? String, poster.hasPrefix("https://") {
+            if let cached = relayMediaDataUrlCache[poster] {
+              vids[j]["poster"] = cached
+              changed = true
+            } else if fetchedCount < 6 {
+              fetchedCount += 1
+              if let inlined = await fetchRelayImageAsDataUrl(poster, entry: entry) {
+                vids[j]["poster"] = inlined
+                changed = true
+              }
+            }
+          }
+        }
+        if changed { msgs[i]["videos"] = vids }
+      }
+    }
+    var next = obj
+    next["messages"] = msgs
+    return next
+  }
+
   private func readChatWithHydrationRetry(_ entry: WarmMuseView, maxAttempts: Int = 6) async -> [String: Any] {
     var lastObj: [String: Any] = [:]
     let tries = max(1, maxAttempts)
@@ -8984,7 +9313,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         try? await Task.sleep(nanoseconds: 450_000_000)
       }
     }
-    return lastObj
+    return await inlineRelayMediaImages(lastObj, entry: entry)
   }
 
   // MARK: - Mobile Relay Transfer & Skills
@@ -9600,6 +9929,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           "navTabs": (viewObj["navTabs"] as? [[String: Any]]) ?? [],
           "summaryText": (viewObj["summaryText"] as? String) ?? "",
         ], nil)
+
+      case "relay.clickOption":
+        guard let accId = params["accountId"] as? String,
+              store.accounts.contains(where: { $0.id == accId }) else {
+          return (false, nil, "Account does not exist")
+        }
+        let label = ((params["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty else { return (false, nil, "Missing option label") }
+        let entry = try await prepareAccountViewForRelay(accId)
+        let js = MuseScripts.buildRelayClickOptionJs(label: label)
+        let raw = (try? await entry.webView.evaluateJavaScript(js)) as? String ?? "{}"
+        let obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? [:]
+        if (obj["clicked"] as? Bool) == true {
+          accountBotStates[accId] = "working"
+          emitSnapshot()
+          return (true, ["clicked": true, "accountId": accId], nil)
+        }
+        // Fallback: send the option label text directly if button scrolled out
+        let host = entry.webView.url?.host ?? "muse.ai"
+        let adapter = resolveAdapterForHost(store.siteAdapterOverrides, host: host)
+        let jobId = "relay_opt_\(UUID().uuidString.prefix(8))"
+        let sendJs = MuseScripts.buildGroupSendJs(adapter: adapter, jobId: jobId, promptText: label, attachments: [])
+        let sendRaw = (try? await entry.webView.evaluateJavaScript(sendJs)) as? String ?? "{}"
+        let sendObj = (try? JSONSerialization.jsonObject(with: Data(sendRaw.utf8)) as? [String: Any]) ?? [:]
+        if (sendObj["ok"] as? Bool) == true {
+          accountBotStates[accId] = "working"
+          emitSnapshot()
+          return (true, ["clicked": false, "sent": true, "accountId": accId], nil)
+        }
+        return (false, nil, (sendObj["error"] as? String) ?? "Option click failed")
 
       case "relay.approvePending":
         guard let accId = params["accountId"] as? String,

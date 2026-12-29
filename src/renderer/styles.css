@@ -599,6 +599,214 @@ html, body, #app {
   pointer-events: none;
 }
 
+/* Slim Avatar Rail + Hover-Intent Drawer (Scheme A+) */
+.sidebar.rail-mode {
+  --ring-color: var(--primary);
+  --ring-pct: 0;
+  width: 68px;
+  min-width: 68px;
+  transition: width 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+              min-width 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+              box-shadow 0.22s ease;
+}
+.sidebar.rail-mode.rail-expanded {
+  width: var(--sidebar-w);
+  min-width: var(--sidebar-w);
+  box-shadow: 6px 0 22px rgba(15, 23, 42, 0.08);
+}
+.sidebar.rail-mode:not(.rail-expanded) .sidebar-top {
+  padding: 10px 0 6px;
+  justify-content: center;
+}
+.sidebar.rail-mode:not(.rail-expanded) .search-box,
+.sidebar.rail-mode:not(.rail-expanded) #btn-open-pipeline,
+.sidebar.rail-mode:not(.rail-expanded) #btn-refresh-all,
+.sidebar.rail-mode:not(.rail-expanded) .tag-filter-row,
+.sidebar.rail-mode:not(.rail-expanded) .sidebar-pipeline-pill,
+.sidebar.rail-mode:not(.rail-expanded) .auth-alert-banner,
+.sidebar.rail-mode:not(.rail-expanded) .notice-bar,
+.sidebar.rail-mode:not(.rail-expanded) .sidebar-dl-pill,
+.sidebar.rail-mode:not(.rail-expanded) .dl-pill.done,
+.sidebar.rail-mode:not(.rail-expanded) .sidebar-community-banner,
+.sidebar.rail-mode:not(.rail-expanded) .sidebar-foot span,
+.sidebar.rail-mode:not(.rail-expanded) .rail-hide-label {
+  display: none !important;
+}
+.dl-pill-rail-ring {
+  display: none;
+}
+/* Active download circular progress ring in collapsed slim rail */
+.sidebar.rail-mode:not(.rail-expanded) .dl-pill.is-active {
+  --dl-pct: 38;
+  width: 38px;
+  height: 38px;
+  min-height: 38px;
+  margin: 6px auto 2px;
+  padding: 2.5px;
+  border-radius: 50%;
+  border: none;
+  background: conic-gradient(var(--primary) calc(var(--dl-pct, 38) * 1%), var(--border) 0);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.18);
+}
+.sidebar.rail-mode:not(.rail-expanded) .dl-pill.is-active .dl-pill-count,
+.sidebar.rail-mode:not(.rail-expanded) .dl-pill.is-active .dl-pill-meta,
+.sidebar.rail-mode:not(.rail-expanded) .dl-pill.is-active .dl-pill-chev,
+.sidebar.rail-mode:not(.rail-expanded) .dl-pill.is-active .dl-pill-track {
+  display: none !important;
+}
+.sidebar.rail-mode:not(.rail-expanded) .dl-pill.is-active .dl-pill-rail-ring {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  background: var(--card-bg);
+  color: var(--primary);
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 1;
+}
+/* Adaptive bottom community dock in collapsed slim rail:
+   <=5 accounts: 3 stacked icons (Site / Group / Star)
+   6-8 accounts: 2 stacked icons (Site / Star)
+   >=9 accounts: 1 icon floor (Site/Community, Plan A minimum) */
+.sidebar.rail-mode:not(.rail-expanded) .gh-dock {
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  margin: 4px 8px 2px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+}
+.sidebar.rail-mode:not(.rail-expanded) .gh-dock-sep,
+.sidebar.rail-mode:not(.rail-expanded) .gh-dock-btn > span:not(.gh-dock-ico) {
+  display: none !important;
+}
+.sidebar.rail-mode:not(.rail-expanded) .gh-dock-btn {
+  width: 34px;
+  height: 30px;
+  padding: 0;
+  flex: none;
+  justify-content: center;
+  border-radius: 9px;
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+}
+.sidebar.rail-mode:not(.rail-expanded).rail-dock-2 .gh-dock-btn:nth-of-type(2) {
+  display: none !important;
+}
+.sidebar.rail-mode:not(.rail-expanded).rail-dock-1 .gh-dock-btn:nth-of-type(2),
+.sidebar.rail-mode:not(.rail-expanded).rail-dock-1 .gh-dock-btn:nth-of-type(3) {
+  display: none !important;
+}
+.sidebar.rail-mode:not(.rail-expanded) .sidebar-foot {
+  justify-content: center;
+  padding: 8px 6px;
+}
+.sidebar.rail-mode:not(.rail-expanded) .sidebar-body {
+  padding: 4px 8px 12px;
+  align-items: center;
+  gap: 8px;
+}
+.sidebar.rail-mode:not(.rail-expanded) .acc-card {
+  width: 50px;
+  height: 50px;
+  padding: 0;
+  border-radius: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  overflow: visible;
+}
+.sidebar.rail-mode:not(.rail-expanded) .acc-card.active::before {
+  content: "";
+  position: absolute;
+  left: -8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3.5px;
+  height: 22px;
+  border-radius: 0 4px 4px 0;
+  background: var(--primary);
+}
+.sidebar.rail-mode:not(.rail-expanded) .acc-card .acc-main,
+.sidebar.rail-mode:not(.rail-expanded) .acc-card .quota-box,
+.sidebar.rail-mode:not(.rail-expanded) .acc-card .acc-meta-row,
+.sidebar.rail-mode:not(.rail-expanded) .acc-card .acc-ops,
+.sidebar.rail-mode:not(.rail-expanded) .acc-card .acc-tag-row,
+.sidebar.rail-mode:not(.rail-expanded) .acc-card .msg-err {
+  display: none !important;
+}
+.sidebar.rail-mode:not(.rail-expanded) .acc-card .acc-head {
+  gap: 0;
+  justify-content: center;
+}
+.sidebar.rail-mode:not(.rail-expanded) .acc-avatar-wrap {
+  padding: 2.5px;
+  border-radius: 50%;
+  background: conic-gradient(var(--ring-color, var(--primary)) calc(var(--ring-pct, 0) * 1%), var(--border) 0);
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease;
+}
+.sidebar.rail-mode:not(.rail-expanded) .acc-avatar-wrap .acc-avatar,
+.sidebar.rail-mode:not(.rail-expanded) .acc-avatar-wrap .avatar,
+.sidebar.rail-mode:not(.rail-expanded) .acc-avatar-wrap img {
+  border-radius: 50% !important;
+}
+.sidebar.rail-mode:not(.rail-expanded) .acc-avatar-wrap .acc-avatar,
+.sidebar.rail-mode:not(.rail-expanded) .acc-avatar-wrap .avatar {
+  box-shadow: 0 0 0 1.5px var(--card-bg);
+}
+.sidebar.rail-mode:not(.rail-expanded) .acc-card:hover .acc-avatar-wrap {
+  transform: scale(1.12);
+  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.22);
+}
+.rail-kbd-mini {
+  display: none;
+}
+.sidebar.rail-mode:not(.rail-expanded) .rail-kbd-mini {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: absolute;
+  left: -4px;
+  top: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 700;
+  background: var(--card-bg);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+/* Spotlight focus effect when hovering accounts in the drawer */
+.accounts-sidebar .sidebar-body .acc-card {
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+              box-shadow 0.2s ease,
+              border-color 0.2s ease,
+              opacity 0.18s ease;
+}
+.accounts-sidebar.rail-expanded .sidebar-body:hover .acc-card:not(:hover):not(.active) {
+  opacity: 0.68;
+}
+.accounts-sidebar.rail-expanded .sidebar-body .acc-card:hover {
+  transform: translateX(2px);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.09);
+  opacity: 1;
+}
+.rail-hide-label {
+  font-style: normal;
+}
+
 .sidebar-top {
   padding: 10px 12px 8px;
   display: flex;
@@ -1253,12 +1461,39 @@ html, body, #app {
   50% { box-shadow: 0 0 0 5px rgba(217, 119, 6, 0); }
 }
 
+@keyframes warmPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.68); }
+  60% { box-shadow: 0 0 0 4.5px rgba(16, 185, 129, 0); }
+}
+
 .acc-status-ring.pulse {
   animation: statusPulse 1.5s ease-in-out infinite;
 }
 
 .acc-status-ring.warn.pulse {
   animation: warnPulse 1.4s ease-in-out infinite;
+}
+
+.acc-status-ring.ok.warm-pulse {
+  animation: warmPulse 2s ease-in-out infinite;
+}
+
+.acc-unread-dot {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #ef4444;
+  border: 2px solid var(--card-bg);
+  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.28);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.acc-card.has-unread {
+  border-color: rgba(239, 68, 68, 0.35);
 }
 
 .acc-card.needs-auth {
@@ -1454,6 +1689,11 @@ html, body, #app {
   gap: 3px 5px;
   margin-top: 3px;
   min-width: 0;
+}
+
+.compact-warm-pill.unread {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 /* ==================== Muse Power Features (v1.3.0) ==================== */

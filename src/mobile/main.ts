@@ -131,12 +131,29 @@ interface ChatLink {
   url: string;
 }
 
+interface ChatCard {
+  kind: "space" | "file" | "card";
+  title: string;
+  subtitle?: string;
+  badge?: string;
+  href?: string;
+}
+
+interface ChatAudio {
+  url?: string;
+  durationSec?: number;
+  isBlob?: boolean;
+}
+
 interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   images?: string[];
   videos?: ChatVideo[];
+  audios?: ChatAudio[];
   links?: ChatLink[];
+  cards?: ChatCard[];
+  options?: string[];
 }
 
 interface RelayChatData {
@@ -689,7 +706,12 @@ function buildAccountMessagesHtml(acc: MobileAccount): { html: string; fp: strin
   const isWorking = Boolean(chat?.isGenerating || acc.botState === "working");
   const needsApproval = Boolean(chat?.hasPendingApproval || acc.botState === "needs_auth");
   const approvalDetail = String(chat?.approvalDetail || "").trim();
-  const mediaSig = msgs.reduce((n, m) => n + (m.images?.length || 0) * 100 + (m.videos?.length || 0) * 10 + (m.links?.length || 0), 0);
+  const mediaSig = msgs
+    .map(
+      (m) =>
+        `${m.images?.length || 0}:${m.videos?.length || 0}:${m.audios?.length || 0}/${m.audios?.filter((a) => Boolean(a.url)).length || 0}:${m.cards?.length || 0}:${m.options?.length || 0}:${m.links?.length || 0}`
+    )
+    .join(",");
   const fp = `${acc.id}|${isWorking ? 1 : 0}|${needsApproval ? 1 : 0}|${approvalDetail.slice(0, 40)}|${msgs.length}|${mediaSig}|${msgs[msgs.length - 1]?.content.slice(-80) || ""}|${chat ? 1 : 0}`;
 
   if (!chat && msgs.length === 0) {
@@ -742,11 +764,50 @@ function buildAccountMessagesHtml(acc: MobileAccount): { html: string; fp: strin
                     })
                     .join("")}</div>`
                 : "";
+            const audiosHtml =
+              Array.isArray(m.audios) && m.audios.length > 0
+                ? `<div class="msg-audios">${m.audios
+                    .map((a) => {
+                      const aUrl =
+                        a.url &&
+                        (/^https?:\/\/[^\s"'<>]+$/i.test(a.url) ||
+                          /^data:audio\/[a-z0-9.+-]+(?:;[a-z0-9.=_-]+)*;base64,[A-Za-z0-9+/=]+$/i.test(a.url))
+                          ? a.url
+                          : "";
+                      const durLabel = a.durationSec && a.durationSec > 0 ? `${a.durationSec}"` : "";
+                      if (aUrl) {
+                        return `<div class="msg-audio-card"><audio class="msg-audio" controls preload="metadata" src="${esc(aUrl)}"></audio></div>`;
+                      }
+                      return `<div class="msg-audio-card fallback"><span class="msg-audio-wave">${VOICE_WAVE_SVG}</span><span>Voice message${durLabel ? ` · ${durLabel}` : ""} · Listen on desktop</span></div>`;
+                    })
+                    .join("")}</div>`
+                : "";
             const linksHtml =
               Array.isArray(m.links) && m.links.length > 0
                 ? `<div class="msg-links">${m.links
                     .filter((l) => l && typeof l.url === "string" && /^https?:\/\/[^\s"'<>]+$/i.test(l.url))
                     .map((l) => `<a class="msg-link-chip" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">🔗 ${esc(l.label || l.url)}</a>`)
+                    .join("")}</div>`
+                : "";
+            const cardsHtml =
+              Array.isArray(m.cards) && m.cards.length > 0
+                ? `<div class="msg-cards">${m.cards
+                    .map((c) => {
+                      const isSpace = c.kind === "space";
+                      const badge = esc(c.badge || (isSpace ? "Space" : "FILE"));
+                      const safeHref = c.href && /^https?:\/\/[^\s"'<>]+$/i.test(c.href) ? c.href : "";
+                      const sub = c.subtitle ? `<div class="msg-card-sub">${esc(c.subtitle)}</div>` : "";
+                      if (isSpace) {
+                        return `<button type="button" class="msg-rich-card is-space" data-relay-open-space-href="${esc(safeHref)}" data-relay-open-space-title="${esc(c.title)}"><span class="msg-card-badge space">${badge}</span><span class="msg-card-body"><span class="msg-card-title">${esc(c.title)}</span>${sub}</span><span class="msg-card-arrow">›</span></button>`;
+                      }
+                      return `<div class="msg-rich-card is-file"><span class="msg-card-badge file">${badge}</span><span class="msg-card-body"><span class="msg-card-title">${esc(c.title)}</span>${sub}</span></div>`;
+                    })
+                    .join("")}</div>`
+                : "";
+            const optionsHtml =
+              m.role === "assistant" && Array.isArray(m.options) && m.options.length > 0
+                ? `<div class="msg-options">${m.options
+                    .map((opt) => `<button type="button" class="msg-option-pill" data-relay-option="${esc(opt)}">${esc(opt)}</button>`)
                     .join("")}</div>`
                 : "";
             const textHtml = m.content ? renderMarkdownLite(m.content) : "";
@@ -762,7 +823,7 @@ function buildAccountMessagesHtml(acc: MobileAccount): { html: string; fp: strin
             return `
             <div class="msg-row ${roleCls}">
               ${senderHtml}
-              <div class="bubble">${textHtml}${imgsHtml}${videosHtml}${linksHtml}</div>
+              <div class="bubble">${textHtml}${imgsHtml}${videosHtml}${audiosHtml}${cardsHtml}${linksHtml}${optionsHtml}</div>
             </div>
           `;
           })
@@ -1371,6 +1432,9 @@ function renderAccountChatScreen(accountId: string | null): string {
       ${renderComposerAccountBtn()}
       <div class="composer-pill">
         <input type="file" id="chat-photo-input" accept="image/*" multiple hidden />
+        <button class="composer-inline-btn voice-wave-btn ${voiceListeningTarget === "chat-input" ? "listening" : ""}" id="btn-voice-chat" type="button" title="Voice to text" aria-label="Voice input">
+          ${VOICE_WAVE_SVG}
+        </button>
         <button class="composer-inline-btn" id="btn-pick-photo" type="button" title="Send image" aria-label="Send image">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
         </button>
@@ -2541,6 +2605,9 @@ function renderGroupChatScreen(groupId: string): string {
     <div class="composer-bar">
       ${renderComposerAccountBtn()}
       <div class="composer-pill">
+        <button class="composer-inline-btn voice-wave-btn ${voiceListeningTarget === "group-input" ? "listening" : ""}" id="btn-voice-group" type="button" title="Voice to text" aria-label="Voice input">
+          ${VOICE_WAVE_SVG}
+        </button>
         <textarea id="group-input" class="composer-input" rows="1" enterkeyhint="send" placeholder="Message the group; @mention members or @Muse…"></textarea>
         <button id="btn-send-group" class="send-btn" ${sending ? "disabled" : ""} aria-label="Send">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
@@ -2715,6 +2782,11 @@ function patchAccountChatInPlace(accountId: string): boolean {
 
   const built = buildAccountMessagesHtml(acc);
   if (built.fp === lastRenderedChatFp) return true;
+  // Avoid interrupting an actively playing <audio>/<video> element during background poll refreshes
+  const playingMedia = Array.from(scrollBox.querySelectorAll<HTMLMediaElement>("audio, video")).some(
+    (el) => !el.paused && !el.ended
+  );
+  if (playingMedia) return true;
   const nearBottom = scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight < 120;
   lastRenderedChatFp = built.fp;
   scrollBox.innerHTML = built.html;
@@ -2737,6 +2809,7 @@ function patchAccountChatInPlace(accountId: string): boolean {
   }
   document.getElementById("btn-stop-generation")?.addEventListener("click", () => void stopGenerationNow());
   bindChatImageLightbox(scrollBox);
+  bindChatRichInteractions(scrollBox);
   return true;
 }
 
@@ -2946,6 +3019,7 @@ async function initConnection(cfg: ConnectionConfig): Promise<void> {
 }
 
 function switchToAccount(id: string): void {
+  stopVoiceDictation();
   openAccountId = id;
   saveLastAccountId(id);
   switcherOpen = false;
@@ -3249,6 +3323,7 @@ async function fetchSectionView(
 }
 
 function navigateTab(tab: ViewMode): void {
+  stopVoiceDictation();
   switcherOpen = false;
   threadsDrawerOpen = false;
   transferPickerOpen = false;
@@ -3310,6 +3385,120 @@ function navigateTab(tab: ViewMode): void {
     void transport?.rpc("relay.navigateSection", { accountId: targetId, section: "chat" }).catch(() => {});
     void fetchAccountChat(targetId, true);
   }
+}
+
+const VOICE_WAVE_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><circle cx="8.2" cy="12" r="0.9" fill="currentColor" stroke="none"/><path d="M11 9.6a3.4 3.4 0 0 1 0 4.8"/><path d="M13.8 7.6a6.2 6.2 0 0 1 0 8.8"/></svg>`;
+
+let voiceRecognition: any = null;
+let voiceListeningTarget: string | null = null;
+
+function stopVoiceDictation(): void {
+  if (voiceRecognition) {
+    const prev = voiceRecognition;
+    voiceRecognition = null;
+    try {
+      prev.onresult = null;
+      prev.onerror = null;
+      prev.onend = null;
+      prev.stop();
+    } catch {}
+  }
+  voiceListeningTarget = null;
+  document.querySelectorAll(".voice-wave-btn.listening").forEach((el) => el.classList.remove("listening"));
+}
+
+function toggleVoiceDictation(inputId: string, btn: HTMLButtonElement): void {
+  if (voiceListeningTarget === inputId) {
+    stopVoiceDictation();
+    return;
+  }
+  stopVoiceDictation();
+  const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+  if (!SR) {
+    showToast("Voice recognition is not supported in this browser — use your keyboard's voice key instead", 2600);
+    return;
+  }
+  const inputEl = document.getElementById(inputId) as HTMLTextAreaElement | null;
+  if (!inputEl) return;
+  const baseText = inputEl.value;
+  try {
+    const rec = new SR();
+    rec.lang = navigator.language || "en-US";
+    rec.interimResults = true;
+    rec.continuous = false;
+    voiceRecognition = rec;
+    voiceListeningTarget = inputId;
+    btn.classList.add("listening");
+    showToast("Listening — please speak…", 1800);
+    rec.onresult = (ev: any) => {
+      if (voiceRecognition !== rec) return;
+      let transcript = "";
+      for (let i = 0; i < ev.results.length; i++) {
+        transcript += ev.results[i][0]?.transcript || "";
+      }
+      const cur = document.getElementById(inputId) as HTMLTextAreaElement | null;
+      if (cur && transcript) {
+        cur.value = baseText ? `${baseText}${baseText.endsWith(" ") ? "" : " "}${transcript}` : transcript;
+        cur.style.height = "auto";
+        cur.style.height = `${Math.min(cur.scrollHeight, 118)}px`;
+      }
+    };
+    rec.onerror = (ev: any) => {
+      if (voiceRecognition !== rec) return;
+      stopVoiceDictation();
+      if (ev?.error && ev.error !== "aborted" && ev.error !== "no-speech") {
+        showToast("Voice recognition was denied or failed — check microphone permission", 2400);
+      }
+    };
+    rec.onend = () => {
+      if (voiceRecognition !== rec) return;
+      stopVoiceDictation();
+    };
+    rec.start();
+  } catch {
+    stopVoiceDictation();
+    showToast("Could not start voice input — check browser microphone permission", 2400);
+  }
+}
+
+function bindChatRichInteractions(root: ParentNode): void {
+  root.querySelectorAll<HTMLButtonElement>("[data-relay-option]").forEach((btn) => {
+    if (btn.dataset.optBound === "1") return;
+    btn.dataset.optBound = "1";
+    btn.addEventListener("click", () => {
+      const label = (btn.dataset.relayOption || "").trim();
+      if (!label || !openAccountId || !transport) return;
+      const groupBtns = Array.from(
+        (btn.closest(".msg-options") || btn.parentElement || document).querySelectorAll<HTMLButtonElement>("[data-relay-option]")
+      );
+      groupBtns.forEach((b) => { b.disabled = true; });
+      btn.classList.add("picked");
+      const accId = openAccountId;
+      void (async () => {
+        try {
+          await transport.rpc("relay.clickOption", { accountId: accId, label });
+          showToast(`Selected: ${label}`);
+          window.setTimeout(() => openAccountId === accId && void fetchAccountChat(accId, true), 850);
+        } catch (err) {
+          groupBtns.forEach((b) => { b.disabled = false; });
+          btn.classList.remove("picked");
+          showToast(err instanceof Error ? err.message : "Option click failed", 2400);
+        }
+      })();
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-relay-open-space-title]").forEach((btn) => {
+    if (btn.dataset.spBound === "1") return;
+    btn.dataset.spBound = "1";
+    btn.addEventListener("click", () => {
+      const href = (btn.dataset.relayOpenSpaceHref || "").trim();
+      const title = (btn.dataset.relayOpenSpaceTitle || "Space").trim();
+      if (!openAccountId) return;
+      viewMode = "spaces";
+      render();
+      void openSpaceNow(href, title);
+    });
+  });
 }
 
 function bindChatImageLightbox(root: ParentNode): void {
@@ -5431,8 +5620,17 @@ function bindEvents(): void {
   document.getElementById("btn-approve-pending")?.addEventListener("click", () => void approvePendingNow("allow"));
   document.getElementById("btn-deny-pending")?.addEventListener("click", () => void approvePendingNow("deny"));
   document.getElementById("btn-stop-generation")?.addEventListener("click", () => void stopGenerationNow());
+  document.getElementById("btn-voice-chat")?.addEventListener("click", (e) => {
+    toggleVoiceDictation("chat-input", e.currentTarget as HTMLButtonElement);
+  });
+  document.getElementById("btn-voice-group")?.addEventListener("click", (e) => {
+    toggleVoiceDictation("group-input", e.currentTarget as HTMLButtonElement);
+  });
   const msgScrollEl = document.getElementById("chat-messages-scroll");
-  if (msgScrollEl) bindChatImageLightbox(msgScrollEl);
+  if (msgScrollEl) {
+    bindChatImageLightbox(msgScrollEl);
+    bindChatRichInteractions(msgScrollEl);
+  }
   document.getElementById("btn-close-lightbox")?.addEventListener("click", () => {
     lightboxImageSrc = null;
     render(false);
@@ -5512,6 +5710,7 @@ function bindEvents(): void {
   groupInput?.addEventListener("blur", () => window.setTimeout(() => setKb(false), 120));
 
   const sendChatNow = async () => {
+    stopVoiceDictation();
     const input = document.getElementById("chat-input") as HTMLTextAreaElement | null;
     if (!input || !openAccountId || !transport || sending) return;
     const text = input.value.trim();
@@ -5551,6 +5750,7 @@ function bindEvents(): void {
   });
 
   const sendGroupNow = async () => {
+    stopVoiceDictation();
     const input = document.getElementById("group-input") as HTMLTextAreaElement | null;
     if (!input || !openGroupId || !transport || sending) return;
     const text = input.value.trim();

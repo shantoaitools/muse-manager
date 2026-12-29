@@ -528,9 +528,12 @@ export interface LocalBridgeConfig {
 
 export type ProxyConflictAlertMode = "soft" | "strict" | "off";
 
+export type WindowsGpuMode = "auto" | "software" | "hardware";
+
 export interface AppSettings {
   theme: ThemeMode;
   language?: LanguageMode;
+  windowsGpuMode?: WindowsGpuMode;
   minimizeToTray: boolean;
   globalShortcut: string;
   quickSendHotkey?: string;

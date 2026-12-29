@@ -195,7 +195,28 @@ let toastTimer: number | null = null;
 let toastNeedsAnim = false;
 
 // Local UI state
+const SIDEBAR_RAIL_MODE_KEY = "muse_sidebar_rail_mode";
+function loadSidebarRailMode(): boolean {
+  try {
+    const v = localStorage.getItem(SIDEBAR_RAIL_MODE_KEY);
+    if (v === "0" || v === "pinned") return false;
+    if (v === "1" || v === "rail") return true;
+    return true;
+  } catch {
+    return true;
+  }
+}
+function saveSidebarRailMode(enabled: boolean): void {
+  try {
+    localStorage.setItem(SIDEBAR_RAIL_MODE_KEY, enabled ? "rail" : "pinned");
+  } catch {}
+}
+
 let sidebarCollapsed = false;
+let sidebarRailMode = loadSidebarRailMode();
+let railHoverExpanded = false;
+let railEnterTimer: number | null = null;
+let railLeaveTimer: number | null = null;
 let accountSearch = "";
 let selectedAccountTag = "";
 let skillsTab: "skills" | "plugins" | "sync_hub" = "skills";
@@ -640,6 +661,7 @@ function getGroupDraftVersion(groupId: string): number {
   return groupDraftVersionByGroup.get(groupId) || 0;
 }
 let syncPassphrase = "";
+let webdavDraft: { url: string; username: string; password: string; filename: string } | null = null;
 
 const AVATAR_GRADIENTS = [
   "linear-gradient(135deg, #0058d6, #2589ff)",
@@ -1036,7 +1058,11 @@ function applyTheme(): void {
 }
 
 async function openModal(next: ModalState): Promise<void> {
-  if (next) topbarToolsMenuOpen = false;
+  if (next) {
+    topbarToolsMenuOpen = false;
+    clearRailHoverTimers();
+    railHoverExpanded = false;
+  }
   modalNeedsAnim = Boolean(next) && (!modal || modal.kind !== next?.kind);
   modal = next;
   await api.setModalOpen(Boolean(next));
@@ -1044,10 +1070,44 @@ async function openModal(next: ModalState): Promise<void> {
 }
 
 async function toggleSidebar(): Promise<void> {
+  clearRailHoverTimers();
+  railHoverExpanded = false;
   sidebarCollapsed = !sidebarCollapsed;
   await api.setSidebarCollapsed(sidebarCollapsed);
   render();
 }
+
+function clearRailHoverTimers(): void {
+  if (railEnterTimer !== null) {
+    window.clearTimeout(railEnterTimer);
+    railEnterTimer = null;
+  }
+  if (railLeaveTimer !== null) {
+    window.clearTimeout(railLeaveTimer);
+    railLeaveTimer = null;
+  }
+}
+
+function collapseRailIfHoverExpanded(force = false): void {
+  clearRailHoverTimers();
+  if (!sidebarRailMode || sidebarCollapsed || !railHoverExpanded) return;
+  const liveSidebar = document.getElementById("accounts-sidebar");
+  if (!liveSidebar) {
+    railHoverExpanded = false;
+    return;
+  }
+  if (!force) {
+    const curActive = document.activeElement as HTMLElement | null;
+    if (curActive && liveSidebar.contains(curActive) && curActive.tagName === "INPUT") return;
+  }
+  railHoverExpanded = false;
+  liveSidebar.classList.remove("rail-expanded");
+  reportStageLayout({ sidebarWidth: 68 });
+}
+
+(window as unknown as Record<string, unknown>).__museCollapseRailIfHoverExpanded = () => {
+  collapseRailIfHoverExpanded(false);
+};
 
 const PROXY_CHECKS_STORAGE_KEY = "muse_proxy_checks_v1";
 const VIDEO_COOLDOWNS_STORAGE_KEY = "muse_video_cooldowns_v1";
@@ -2355,8 +2415,11 @@ function renderSidebarDownloadPill(): string {
   const summary = summarizeDownloads(snapshot?.downloads);
   if (summary.active.length > 0) {
     const label = `${summary.active.length} file(s)`;
+    const pctNum = summary.hasKnownTotal ? Math.max(0, Math.min(100, Math.round(summary.pct))) : 38;
+    const ringLabel = summary.hasKnownTotal ? `${pctNum}%` : "↓";
     return `
-      <button class="dl-pill" id="btn-open-downloads-modal" title="View downloads & files">
+      <button class="dl-pill is-active" id="btn-open-downloads-modal" style="--dl-pct:${pctNum}" title="View downloads & files">
+        <span class="dl-pill-rail-ring" data-dl-pill-ring="1">${ringLabel}</span>
         <span class="dl-pill-count">${esc(label)}</span>
         <span class="dl-pill-meta" data-dl-pill-meta="1">${esc(summary.metaText)}</span>
         <span class="dl-pill-chev" aria-hidden="true">
@@ -2616,12 +2679,33 @@ function renderAccountCard(
         : botState === "working"
           ? "working pulse"
           : acc.authState === "authenticated"
-            ? "ok"
+            ? isWarm
+              ? "ok warm-pulse"
+              : "ok"
             : "warn";
   const expiry = formatRemainingExpiry(acc.cookieExpiresAtMs, acc.cookieSessionOnly);
   const quotaHoverTip = buildQuotaHoverTooltip(acc);
   const initial = (acc.alias || "M").slice(0, 1).toUpperCase();
   const grad = avatarGradientFor(acc.id || acc.alias);
+  const railQuotaPct = (() => {
+    if (acc.authState === "logged_out" || pageErr) return 100;
+    const d = acc.quotaDetail;
+    if (!d) return 0;
+    const p = typeof d.planUsedPercent === "number" ? d.planUsedPercent : null;
+    const e = typeof d.extraUsedPercent === "number" ? d.extraUsedPercent : null;
+    if (p !== null && p >= 100 && e !== null) return Math.min(100, Math.max(0, e));
+    return p !== null ? Math.min(100, Math.max(0, p)) : 0;
+  })();
+  const railRingColor =
+    acc.authState === "logged_out" || pageErr || railQuotaPct >= 95
+      ? "#ef4444"
+      : railQuotaPct >= 80
+        ? "#f59e0b"
+        : railQuotaPct >= 55
+          ? "#3b82f6"
+          : "#10b981";
+  const railRingStyle = `--ring-pct:${railQuotaPct};--ring-color:${railRingColor}`;
+  const railShortcutNum = idx < 9 ? String(idx + 1) : idx === 9 ? "0" : "";
 
   let quotaHtml = "";
   if (acc.quotaDetail) {
@@ -2708,15 +2792,18 @@ function renderAccountCard(
         : "Signed Out";
 
     const needsAuth = botState === "needs_auth";
-    const compactTitle = `${acc.email || acc.alias}${needsAuth ? " · Awaiting approval — click to open" : isWarm ? " · Warm in background — click for instant switch" : ""}`;
+    const isUnread = !isActive && unreadAccountIds.has(acc.id);
+    const compactTitle = `${acc.email || acc.alias}${needsAuth ? " · Awaiting approval — click to open" : isUnread ? " · Unread reply — click to view" : isWarm ? " · Warm in background — click for instant switch" : ""}`;
     const warmPill =
       needsAuth
         ? `<span class="compact-warm-pill warn pulse-badge">Pending</span>`
         : botState === "working"
           ? `<span class="compact-warm-pill working">Working</span>`
-          : isWarm
-            ? `<span class="compact-warm-pill" title="Warm in background — click for instant switch">Instant</span>`
-            : "";
+          : isUnread
+            ? `<span class="compact-warm-pill unread" title="Unread background reply — click to view">Unread</span>`
+            : isWarm
+              ? `<span class="compact-warm-pill" title="Warm in background — click for instant switch">Instant</span>`
+              : "";
     const pinBadge = acc.pinned ? `<span class="acc-pin-badge" title="Pinned">${ICO.pin}</span>` : "";
     const vidCd = videoCooldowns[acc.id];
     const vidCdPill =
@@ -2729,13 +2816,15 @@ function renderAccountCard(
         : "";
 
     return `
-      <div class="acc-card compact ${isWarm ? "warm-ready" : ""} ${acc.pinned ? "pinned" : ""} ${needsAuth ? "needs-auth" : ""}" data-select-account="${esc(acc.id)}" draggable="true" title="${esc(compactTitle)}">
+      <div class="acc-card compact ${isWarm ? "warm-ready" : ""} ${acc.pinned ? "pinned" : ""} ${needsAuth ? "needs-auth" : ""} ${isUnread ? "has-unread" : ""}" data-select-account="${esc(acc.id)}" draggable="true" title="${esc(compactTitle)}">
         <div class="acc-head">
-          <div class="acc-avatar-wrap">
+          <div class="acc-avatar-wrap" style="${railRingStyle}">
             <div class="acc-avatar compact ${acc.avatarUrl ? "has-photo" : ""}" style="${acc.avatarUrl ? "" : `background:${grad}`}">
               ${acc.avatarUrl ? `<img src="${esc(acc.avatarUrl)}" alt="" draggable="false" />` : esc(initial)}
             </div>
             <span class="acc-status-ring ${statusCls}"></span>
+            ${isUnread && !needsAuth ? `<span class="acc-unread-dot" title="Unread reply"></span>` : ""}
+            ${railShortcutNum ? `<span class="rail-kbd-mini">${railShortcutNum}</span>` : ""}
           </div>
           <div class="acc-main">
             <div class="acc-name-row">
@@ -2772,11 +2861,12 @@ function renderAccountCard(
   return `
     <div class="acc-card ${isActive ? "active" : ""} ${acc.pinned ? "pinned" : ""} ${botState === "needs_auth" ? "needs-auth" : ""}" data-select-account="${esc(acc.id)}" draggable="true">
       <div class="acc-head">
-        <div class="acc-avatar-wrap">
+        <div class="acc-avatar-wrap" style="${railRingStyle}">
           <div class="acc-avatar ${acc.avatarUrl ? "has-photo" : ""}" style="${acc.avatarUrl ? "" : `background:${grad}`}">
             ${acc.avatarUrl ? `<img src="${esc(acc.avatarUrl)}" alt="" draggable="false" />` : esc(initial)}
           </div>
           <span class="acc-status-ring ${statusCls}" title="${esc(pageErr?.message || (botState === "working" ? "Muse Bot working" : botState === "needs_auth" ? "Awaiting approval" : acc.authState))}"></span>
+          ${railShortcutNum ? `<span class="rail-kbd-mini">${railShortcutNum}</span>` : ""}
         </div>
         <div class="acc-main">
           <div class="acc-name-row">
@@ -3641,8 +3731,19 @@ function renderSidebar(): string {
           </button>`
         : "";
 
+    const useRailMode = sidebarRailMode && snapshot.accounts.length > 0 && !sidebarCollapsed;
+    const railDockTier =
+      snapshot.accounts.length <= 5
+        ? "rail-dock-3"
+        : snapshot.accounts.length <= 8
+          ? "rail-dock-2"
+          : "rail-dock-1";
+    const railCls = useRailMode
+      ? `${railHoverExpanded ? "rail-mode rail-expanded" : "rail-mode"} ${railDockTier}`
+      : "";
+
     return `
-      <aside class="sidebar ${collapsedCls}">
+      <aside class="sidebar accounts-sidebar ${collapsedCls} ${railCls}" id="accounts-sidebar">
         <div class="sidebar-top">
           <div class="search-box">
             <span class="search-box-ico">${ICO.search}</span>
@@ -3650,6 +3751,7 @@ function renderSidebar(): string {
           </div>
           <button class="icon-op ${pipelineState.running ? "active" : ""}" id="btn-open-pipeline" title="Batch Production Pipeline (Multi-Account Queue)">${ICO.pipeline}</button>
           <button class="icon-op" id="btn-refresh-all" title="Refresh all account quotas">${ICO.refresh}</button>
+          <button class="icon-op ${!sidebarRailMode ? "active" : ""}" id="btn-toggle-rail-mode" title="${sidebarRailMode ? "Pin wide sidebar" : "Switch to slim hover rail"}">${ICO.pin}</button>
         </div>
         ${tagBarHtml}
         ${renderSidebarPipelinePill()}
@@ -3660,7 +3762,7 @@ function renderSidebar(): string {
         ${renderSidebarCommunityBanner()}
         <div class="sidebar-foot">
           <span>${snapshot.accounts.length} accounts · ${snapshot.warmAccountIds.length} warm</span>
-          <button class="sidebar-foot-link" data-nav="sync" title="Export encrypted backup of all accounts to migrate to another device">${ICO.sync} Backup</button>
+          <button class="sidebar-foot-link" data-nav="sync" title="Export encrypted backup of all accounts to migrate to another device">${ICO.sync} <em class="rail-hide-label">Backup</em></button>
         </div>
       </aside>
     `;
@@ -3778,7 +3880,7 @@ function renderAccountsStage(): string {
                 <button class="btn" id="btn-empty-legacy">${ICO.upload} Migrate Legacy Backup</button>
               </div>
               <div class="hint-text" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <span>Current version v${esc(snapshot?.appVersion || "1.9.9-custom.9")}</span>
+                <span>Current version v${esc(snapshot?.appVersion || "1.9.11-custom.1")}</span>
                 <span>·</span>
                 <button class="btn xs ghost" id="btn-empty-check-update" style="padding:1px 6px">Check for Updates</button>
                 <span>·</span>
@@ -5922,7 +6024,7 @@ function getEffectiveRelayVaultConfig(): RelayVaultConfig {
 
 function renderSyncStage(): string {
   if (!snapshot) return `<main class="stage"></main>`;
-  const wd = snapshot.settings.webdav;
+  const wd = webdavDraft ?? snapshot.settings.webdav;
   const noticeHtml = renderSubViewNotice();
   const rv = getEffectiveRelayVaultConfig();
   const rvStatus = snapshot.relayVaultStatus;
@@ -6593,6 +6695,21 @@ function renderSettingsStage(): string {
                 <option value="dark" ${st.theme === "dark" ? "selected" : ""}>${t("settingsThemeDark")}</option>
               </select>
             </div>
+            ${
+              typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent)
+                ? `<div class="toggle-row">
+                    <div>
+                      <strong>Windows GPU / Rendering Mode (Anti-Black-Screen)</strong>
+                      <small>If switching windows or accounts causes a black screen on dual-GPU PCs, switch to Compatibility Mode (Software) and restart.</small>
+                    </div>
+                    <select id="set-win-gpu-mode" class="select" style="width:210px">
+                      <option value="auto" ${(st.windowsGpuMode || "auto") === "auto" ? "selected" : ""}>Auto (Default)</option>
+                      <option value="software" ${st.windowsGpuMode === "software" ? "selected" : ""}>Compatibility (Disable GPU)</option>
+                      <option value="hardware" ${st.windowsGpuMode === "hardware" ? "selected" : ""}>Force Hardware (D3D11)</option>
+                    </select>
+                  </div>`
+                : ""
+            }
             <div class="toggle-row">
               <div>
                 <strong>Dynamic Avatar Accent (Optional)</strong>
@@ -8551,7 +8668,7 @@ function scheduleStageLayoutReport(): void {
     reportStageLayout();
   }, 260);
 }
-function reportStageLayout(): void {
+function reportStageLayout(opts?: { sidebarWidth?: number | null }): void {
   const sidebar = document.querySelector(".sidebar:not(.collapsed)");
   const topbar = document.querySelector(".topbar");
   const promptBar = document.querySelector(".prompt-bar");
@@ -8559,12 +8676,20 @@ function reportStageLayout(): void {
   const sidebarRect = rect(sidebar);
   const topbarRect = rect(topbar);
   const promptRect = rect(promptBar);
+  const explicitW = opts && typeof opts.sidebarWidth === "number" ? opts.sidebarWidth : null;
+  const resolvedSidebarW =
+    explicitW !== null
+      ? explicitW
+      : sidebarRect && sidebarRect.width > 40
+        ? sidebarRect.width
+        : null;
   const layout = {
-    sidebarWidth: sidebarRect && sidebarRect.width > 40 ? sidebarRect.width : null,
+    sidebarWidth: resolvedSidebarW,
     stageTop: promptRect && promptRect.bottom > 40 ? promptRect.bottom : null,
     topBarHeight: topbarRect && topbarRect.height > 10 ? topbarRect.height : null,
     viewportWidth: window.innerWidth,
     viewportHeight: window.innerHeight,
+    railHoverExpanded: Boolean(sidebarRailMode && !sidebarCollapsed && railHoverExpanded),
   };
   if (!layout.viewportWidth || !layout.viewportHeight) return;
   const key = JSON.stringify(layout);
@@ -8741,12 +8866,16 @@ function render(): void {
   lastRenderedShellHtml = nextHtml;
   lastRenderedGroupFeedHtml = hasFeedMarkers ? nextFeedHtml : "";
   lastRenderedGroupShellNoFeed = hasFeedMarkers ? nextShellNoFeed : "";
+  clearRailHoverTimers();
+  if (snapshot.activeSection !== "accounts" || sidebarCollapsed || !sidebarRailMode) {
+    railHoverExpanded = false;
+  }
   root.innerHTML = nextHtml;
   modalNeedsAnim = false;
   toastNeedsAnim = false;
 
   bindEvents();
-  requestAnimationFrame(reportStageLayout);
+  requestAnimationFrame(() => reportStageLayout());
   // The sidebar animates its width; measure again once it has settled.
   scheduleStageLayoutReport();
 
@@ -9258,6 +9387,8 @@ function bindEvents(): void {
   const lockAppNow = () => {
     if (!privacyPin) return;
     topbarToolsMenuOpen = false;
+    webdavDraft = null;
+    syncPassphrase = "";
     appLocked = true;
     lockError = "";
     void api.setModalOpen(true);
@@ -9406,11 +9537,13 @@ function bindEvents(): void {
     el.onclick = () => {
       const qp = snapshot?.quickPrompts?.find((p) => p.id === el.dataset.cmdPrompt);
       if (!qp) return;
+      const content = qp.content;
+      const label = qp.label;
       void (async () => {
         await openModal(null);
         await api.setSection("accounts");
-        await api.injectTextToActiveMuse(qp.content, false);
-        showToast(`Inserted '${qp.label}'`);
+        await api.injectTextToActiveMuse(content, false);
+        showToast(`Inserted '${label}'`);
       })();
     };
   });
@@ -9567,6 +9700,69 @@ function bindEvents(): void {
     }
     render();
   });
+
+  document.getElementById("btn-toggle-rail-mode")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    clearRailHoverTimers();
+    sidebarRailMode = !sidebarRailMode;
+    railHoverExpanded = false;
+    saveSidebarRailMode(sidebarRailMode);
+    render();
+    reportStageLayout({ sidebarWidth: sidebarRailMode ? 68 : 284 });
+  });
+
+  const accSidebar = document.getElementById("accounts-sidebar");
+  if (accSidebar && accSidebar.classList.contains("rail-mode")) {
+    const scheduleRailCollapse = (ignoreHoverCheck = false) => {
+      if (railEnterTimer !== null) { window.clearTimeout(railEnterTimer); railEnterTimer = null; }
+      if (!railHoverExpanded) return;
+      const curSidebar = document.getElementById("accounts-sidebar");
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (curSidebar && activeEl && curSidebar.contains(activeEl) && activeEl.tagName === "INPUT") return;
+      if (railLeaveTimer !== null) window.clearTimeout(railLeaveTimer);
+      railLeaveTimer = window.setTimeout(() => {
+        railLeaveTimer = null;
+        if (!sidebarRailMode || sidebarCollapsed) return;
+        const liveSidebar = document.getElementById("accounts-sidebar");
+        if (!liveSidebar) {
+          railHoverExpanded = false;
+          return;
+        }
+        const curActive = document.activeElement as HTMLElement | null;
+        if (curActive && liveSidebar.contains(curActive) && curActive.tagName === "INPUT") return;
+        // Note: on macOS/Windows dual-WebView, crossing directly into the sibling Muse WebView
+        // can leave WebKit's :hover stuck true — skip :hover check when triggered by leave/blur.
+        if (!ignoreHoverCheck && liveSidebar.matches(":hover")) return;
+        railHoverExpanded = false;
+        liveSidebar.classList.remove("rail-expanded");
+        reportStageLayout({ sidebarWidth: 68 });
+      }, 110);
+    };
+    accSidebar.addEventListener("mouseenter", () => {
+      if (railLeaveTimer !== null) { window.clearTimeout(railLeaveTimer); railLeaveTimer = null; }
+      if (railHoverExpanded) return;
+      if (railEnterTimer !== null) window.clearTimeout(railEnterTimer);
+      // 75ms hover-intent delay: snappy response while preventing accidental brush expansion
+      railEnterTimer = window.setTimeout(() => {
+        railEnterTimer = null;
+        if (!sidebarRailMode || sidebarCollapsed) return;
+        const liveSidebar = document.getElementById("accounts-sidebar");
+        if (!liveSidebar || !liveSidebar.matches(":hover")) return;
+        railHoverExpanded = true;
+        liveSidebar.classList.add("rail-expanded");
+        reportStageLayout({ sidebarWidth: 284 });
+      }, 75);
+    });
+    accSidebar.addEventListener("mouseleave", () => scheduleRailCollapse(true));
+    accSidebar.addEventListener("focusout", () => {
+      window.setTimeout(() => {
+        const liveSidebar = document.getElementById("accounts-sidebar");
+        if (!liveSidebar || !liveSidebar.matches(":hover")) {
+          scheduleRailCollapse(false);
+        }
+      }, 0);
+    });
+  }
 
   document.getElementById("btn-refresh-all")?.addEventListener("click", () => {
     void runAction(() => api.refreshAccountQuota());
@@ -9921,22 +10117,24 @@ function bindEvents(): void {
       const qp = (snapshot?.quickPrompts || []).find((p) => p.id === el.dataset.runPrompt);
       if (!qp) return;
       const autoSend = (e as MouseEvent).shiftKey;
+      const content = qp.content;
+      const label = qp.label;
       if (isSplitViewActive() && splitDualSend && snapshot?.activeAccountId && splitSecondaryAccountId) {
         const leftId = snapshot.activeAccountId;
         const rightId = splitSecondaryAccountId;
         void runAction(async () => {
           const [r1, r2] = await Promise.all([
-            api.injectTextToAccount(leftId, qp.content, autoSend),
-            api.injectTextToAccount(rightId, qp.content, autoSend),
+            api.injectTextToAccount(leftId, content, autoSend),
+            api.injectTextToAccount(rightId, content, autoSend),
           ]);
           if (!r1.ok && !r2.ok) throw new Error(r1.error || r2.error || "Injection failed");
-        }, autoSend ? `Sent "${qp.label}" to both split panes` : `Inserted "${qp.label}" into both split panes`);
+        }, autoSend ? `Sent "${label}" to both split panes` : `Inserted "${label}" into both split panes`);
         return;
       }
       void runAction(async () => {
-        const res = await api.injectTextToActiveMuse(qp.content, autoSend);
+        const res = await api.injectTextToActiveMuse(content, autoSend);
         if (!res.ok) throw new Error(res.error || "Injection failed");
-      }, autoSend ? `Sent "${qp.label}"` : `Inserted "${qp.label}" into composer`);
+      }, autoSend ? `Sent "${label}"` : `Inserted "${label}" into composer`);
     };
   });
   document.getElementById("btn-manage-prompts")?.addEventListener("click", () => {
@@ -9963,22 +10161,24 @@ function bindEvents(): void {
     const sk = snapshot?.skills.find((s) => s.id === sel.value);
     sel.value = "";
     if (!sk) return;
+    const content = sk.content;
+    const name = sk.name;
     if (isSplitViewActive() && splitDualSend && snapshot?.activeAccountId && splitSecondaryAccountId) {
       const leftId = snapshot.activeAccountId;
       const rightId = splitSecondaryAccountId;
       void runAction(async () => {
         const [r1, r2] = await Promise.all([
-          api.injectTextToAccount(leftId, sk.content, false),
-          api.injectTextToAccount(rightId, sk.content, false),
+          api.injectTextToAccount(leftId, content, false),
+          api.injectTextToAccount(rightId, content, false),
         ]);
         if (!r1.ok && !r2.ok) throw new Error(r1.error || r2.error || "Injection failed");
-      }, `Inserted skill "${sk.name}" into both split panes`);
+      }, `Inserted skill "${name}" into both split panes`);
       return;
     }
     void runAction(async () => {
-      const res = await api.injectTextToActiveMuse(sk.content, false);
+      const res = await api.injectTextToActiveMuse(content, false);
       if (!res.ok) throw new Error(res.error || "Injection failed");
-    }, `Inserted skill "${sk.name}" into composer`);
+    }, `Inserted skill "${name}" into composer`);
   });
 
   document.getElementById("btn-empty-group")?.addEventListener("click", () => void openCreateGroupModal());
@@ -10632,11 +10832,13 @@ function bindEvents(): void {
     el.onclick = () => {
       const sk = snapshot?.skills.find((s) => s.id === el.dataset.injectSkill);
       if (!sk) return;
+      const content = sk.content;
+      const name = sk.name;
       void runAction(async () => {
         await api.setSection("accounts");
-        const res = await api.injectTextToActiveMuse(sk.content, false);
+        const res = await api.injectTextToActiveMuse(content, false);
         if (!res.ok) throw new Error(res.error || "Select and open a Muse account first");
-      }, `Inserted "${sk.name}" into composer`);
+      }, `Inserted "${name}" into composer`);
     };
   });
 
@@ -10731,18 +10933,41 @@ function bindEvents(): void {
       syncPassphrase = syncPassInp.value;
     });
   }
-  const readWebDavForm = () => ({
-    url: (document.getElementById("wd-url") as HTMLInputElement)?.value || "",
-    username: (document.getElementById("wd-user") as HTMLInputElement)?.value || "",
-    password: (document.getElementById("wd-pass") as HTMLInputElement)?.value || "",
-    filename: (document.getElementById("wd-file") as HTMLInputElement)?.value || "muse-switcher-sync.musebackup",
+  const readSyncPassphrase = (): string => {
+    const inp = document.getElementById("sync-passphrase") as HTMLInputElement | null;
+    if (inp) syncPassphrase = inp.value;
+    return syncPassphrase;
+  };
+  const readWebDavForm = () => {
+    const form = {
+      url: ((document.getElementById("wd-url") as HTMLInputElement)?.value || "").trim(),
+      username: ((document.getElementById("wd-user") as HTMLInputElement)?.value || "").trim(),
+      password: (document.getElementById("wd-pass") as HTMLInputElement)?.value || "",
+      filename: ((document.getElementById("wd-file") as HTMLInputElement)?.value || "").trim() || "muse-switcher-sync.musebackup",
+    };
+    webdavDraft = { ...form };
+    return form;
+  };
+  ["wd-url", "wd-user", "wd-pass", "wd-file"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("input", () => {
+      webdavDraft = {
+        url: (document.getElementById("wd-url") as HTMLInputElement)?.value || "",
+        username: (document.getElementById("wd-user") as HTMLInputElement)?.value || "",
+        password: (document.getElementById("wd-pass") as HTMLInputElement)?.value || "",
+        filename: (document.getElementById("wd-file") as HTMLInputElement)?.value || "",
+      };
+    });
   });
 
   document.getElementById("btn-export-backup")?.addEventListener("click", () => {
-    void runAction(() => api.exportEncryptedBackup(syncPassphrase));
+    void runAction(() => api.exportEncryptedBackup(readSyncPassphrase()));
   });
   document.getElementById("btn-import-backup")?.addEventListener("click", () => {
-    void runAction(() => api.importEncryptedBackup(syncPassphrase));
+    void runAction(async () => {
+      const snap = await api.importEncryptedBackup(readSyncPassphrase());
+      webdavDraft = null;
+      return snap;
+    });
   });
   document.getElementById("btn-wd-test")?.addEventListener("click", () => {
     void runAction(async () => {
@@ -10751,10 +10976,18 @@ function bindEvents(): void {
     });
   });
   document.getElementById("btn-wd-push")?.addEventListener("click", () => {
-    void runAction(() => api.pushWebDav(readWebDavForm(), syncPassphrase));
+    void runAction(async () => {
+      const snap = await api.pushWebDav(readWebDavForm(), readSyncPassphrase());
+      webdavDraft = null;
+      return snap;
+    });
   });
   document.getElementById("btn-wd-pull")?.addEventListener("click", () => {
-    void runAction(() => api.pullWebDav(readWebDavForm(), syncPassphrase));
+    void runAction(async () => {
+      const snap = await api.pullWebDav(readWebDavForm(), readSyncPassphrase());
+      webdavDraft = null;
+      return snap;
+    });
   });
   document.getElementById("btn-import-legacy-chrome")?.addEventListener("click", () => {
     void runAction(() => api.importLegacyChromeExport());
@@ -11186,6 +11419,13 @@ function bindEvents(): void {
   document.getElementById("set-theme")?.addEventListener("change", (e) => {
     void runAction(() =>
       api.updateSettings({ theme: (e.target as HTMLSelectElement).value as "system" | "light" | "dark" })
+    );
+  });
+  document.getElementById("set-win-gpu-mode")?.addEventListener("change", (e) => {
+    const mode = (e.target as HTMLSelectElement).value as "auto" | "software" | "hardware";
+    void runAction(
+      () => api.updateSettings({ windowsGpuMode: mode }),
+      "Windows rendering mode saved — restart app to apply"
     );
   });
   document.getElementById("btn-pick-download-dir")?.addEventListener("click", () => {
@@ -13073,11 +13313,16 @@ function patchDownloadProgressInPlace(next: ManagerSnapshot): boolean {
   const summary = summarizeDownloads(nextDls);
   const metaEl = document.querySelector<HTMLElement>("[data-dl-pill-meta]");
   const barEl = document.querySelector<HTMLElement>("[data-dl-pill-bar]");
+  const ringEl = document.querySelector<HTMLElement>("[data-dl-pill-ring]");
+  const pillBtn = document.getElementById("btn-open-downloads-modal");
   if (metaEl) metaEl.textContent = summary.metaText;
   if (barEl) {
     barEl.classList.toggle("indeterminate", !summary.hasKnownTotal);
     barEl.style.width = `${summary.hasKnownTotal ? summary.pct.toFixed(1) : "38"}%`;
   }
+  const pctNum = summary.hasKnownTotal ? Math.max(0, Math.min(100, Math.round(summary.pct))) : 38;
+  if (pillBtn) pillBtn.style.setProperty("--dl-pct", String(pctNum));
+  if (ringEl) ringEl.textContent = summary.hasKnownTotal ? `${pctNum}%` : "↓";
 
   for (const d of nextDls) {
     if (d.status !== "downloading") continue;
@@ -13100,6 +13345,8 @@ function patchDownloadProgressInPlace(next: ManagerSnapshot): boolean {
 }
 
 let lastPendingAuthIds = new Set<string>();
+const unreadAccountIds = new Set<string>();
+const lastBotStatusByAccount = new Map<string, string>();
 let lastPendingChimeAt = 0;
 
 function playPendingAuthChime(): void {
@@ -13135,7 +13382,14 @@ function playPendingAuthChime(): void {
 
 async function init(): Promise<void> {
   setupNativeWindowInteractions();
-  window.addEventListener("resize", () => requestAnimationFrame(reportStageLayout));
+  window.addEventListener("resize", () => requestAnimationFrame(() => reportStageLayout()));
+  document.addEventListener("mouseleave", () => collapseRailIfHoverExpanded(false));
+  window.addEventListener("blur", () => collapseRailIfHoverExpanded(false));
+  document.addEventListener("mousemove", (ev) => {
+    if (railHoverExpanded && ev.clientX > 292) {
+      collapseRailIfHoverExpanded(false);
+    }
+  });
   api.onSnapshot((next) => {
     const nextPendingIds = new Set(
       (next.accountBotStates || []).filter((b) => b.status === "needs_auth").map((b) => b.accountId)
@@ -13150,6 +13404,32 @@ async function init(): Promise<void> {
     lastPendingAuthIds = nextPendingIds;
     if (hasNewlyPending) {
       playPendingAuthChime();
+    }
+
+    // Track per-account unread replies when a background account finishes working
+    const nextBotStatusMap = new Map<string, string>();
+    for (const b of next.accountBotStates || []) {
+      nextBotStatusMap.set(b.accountId, b.status);
+    }
+    const validAccIds = new Set(next.accounts.map((a) => a.id));
+    for (const id of Array.from(unreadAccountIds)) {
+      if (!validAccIds.has(id)) unreadAccountIds.delete(id);
+    }
+    for (const id of Array.from(lastBotStatusByAccount.keys())) {
+      if (!validAccIds.has(id)) lastBotStatusByAccount.delete(id);
+    }
+    for (const acc of next.accounts) {
+      const prevStatus = lastBotStatusByAccount.get(acc.id) || "idle";
+      const curStatus = nextBotStatusMap.get(acc.id) || "idle";
+      const isVisible =
+        next.activeSection === "accounts" &&
+        (next.activeAccountId === acc.id || splitSecondaryAccountId === acc.id);
+      if (isVisible) {
+        unreadAccountIds.delete(acc.id);
+      } else if (prevStatus === "working" && curStatus === "idle") {
+        unreadAccountIds.add(acc.id);
+      }
+      lastBotStatusByAccount.set(acc.id, curStatus);
     }
 
     const prevActiveId = snapshot?.activeAccountId ?? null;
