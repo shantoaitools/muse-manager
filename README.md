@@ -9,7 +9,7 @@
 **Every Muse account. One calm workspace.**
 
 A lightweight, native multi-account workstation for Meta Muse (`muse.ai`) and Muse Code —
-with Muse Network team projects, complete chat Transfer between accounts, and a Skills library
+with a Muse Network expert-team operations center, complete chat Transfer between accounts, and a Skills library
 you can attach to any chat. English-only, on computer and mobile, with no Electron.
 
 <p>
@@ -44,7 +44,7 @@ documentation, and release notes are **English-only**.
 
 | Feature | What it does |
 | :--- | :--- |
-| **Muse Network — team projects** | Organize several Muse accounts as one project team. Each account gets its own responsibility and tasks on a shared project board, with task dependencies, parallel dispatch, per-member skills, pause / retry / reassign, and one account integrating everyone's work into the final result. |
+| **Muse Network — expert-team operations** | Run several Muse accounts as a permanent expert team: Command overview, Chief of Staff, Team Directory with Active/Paused expert cards, global Task Board, Decisions inbox, Reports with completion % and date/business filters, Activity, Status/Healthy, scheduled recurring tasks, and project teams with dependencies, parallel dispatch, per-member skills, pause / retry / reassign, and an integrator assembling the final result. |
 | **Transfer — move a whole chat** | The **Transfer** button beside Handoff exports **only the current chat, in full** — transcript, files/attachments, progress so far, pending items, and next step — then moves that export into a **new chat in the target account** you choose, with an import prompt so the new chat reads it, understands how far the work got, and continues from there. |
 | **Skills — train Muse per chat** | Keep a library of `SKILL.md` skill files, then use the **Skills** button beside Handoff/Transfer to search, multi-select, or import a skill on the spot and attach it to the current chat as a file with a training prompt, so Muse learns it and keeps applying it. Falls back to inserting the skill content if file attachment is unavailable. |
 | **Reliable idle-account restore** | Accounts you haven't visited for a while come back cleanly instead of landing on a network error. The app remembers each account's last chat, health-checks the page when you switch back, detects the `Something went wrong` error page explicitly, and auto-recovers with bounded reload retries. |
@@ -69,10 +69,13 @@ documentation, and release notes are **English-only**.
 
 ### 1. Muse Network, Group Chat & team work
 
-- **Muse Network** sits at the top beside Workspace and Group Chat. Create a project, assign
-  each account a role/responsibility, break the goal into tasks with dependencies, dispatch them
-  in parallel, attach skills per member, and let the integrator account assemble the final output.
-  Pause, retry, or reassign any task without losing the board.
+- **Muse Network** sits at the top beside Workspace and Group Chat (toggleable in
+  Preferences → Visible topbar modules). It is a full operations center: Command, Chief of
+  Staff, Team Directory, Task Board, Decisions, Reports, Activity, Status, Updates and
+  Settings, with business + date filters, expert templates, Give Instruction, scheduled
+  recurring tasks, completion tracking and daily briefings. Project teams still work as
+  before: assign roles/responsibilities, break goals into dependent tasks, dispatch in
+  parallel, attach skills per member, and let the integrator assemble the final output.
 - **Group Chat** combines isolated Muse accounts, OpenAI-compatible APIs, and local CLIs
   (Claude Code / Codex CLI) in Commander Dispatch (Plan → Parallel Execute → Final Synthesis),
   Parallel, Review Pipeline, or A2A Relay modes, with ready-to-use templates, image upload,

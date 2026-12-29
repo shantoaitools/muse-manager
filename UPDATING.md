@@ -184,7 +184,6 @@ release's tag; the tag must still match `package.json`.
   cannot update in place to our build.
 - **Windows signing:** the NSIS installer is unsigned; SmartScreen may warn
   on first run ("More info" → "Run anyway").
-- **First custom release:** until `v1.9.9-custom.1` is published in our
-  repo, update checks return "no Release yet" (404 handled gracefully) and
-  website download buttons link to the releases page rather than direct
-  asset files.
+- **Version style:** releases are `<upstream core>.<n>` (e.g. `v1.9.11.1`,
+  then `v1.9.11.2`; a new upstream core restarts at `.1`). Legacy
+  `-custom.<n>` tags still parse for update comparison.
