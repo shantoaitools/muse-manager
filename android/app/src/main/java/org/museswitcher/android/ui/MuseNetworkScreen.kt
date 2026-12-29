@@ -248,6 +248,7 @@ private fun ProjectList(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        NetworkOpsSection(accounts = accounts, projects = projects)
         if (accounts.size < 2) {
             Surface(
                 color = AtelierWarn.copy(alpha = 0.14f),

@@ -269,19 +269,20 @@ object WebDavSync {
         }
     }
 
-    // Version scheme (see UPDATING.md): "<upstream core>-custom.<n>", e.g. 1.9.9-custom.1.
-    // The custom revision is a post-release revision of that core, so it sorts AFTER the
-    // plain core (1.9.9 < 1.9.9-custom.1 < 1.9.9-custom.2 < 1.9.10). Plain = revision 0.
+    // Version scheme (see UPDATING.md): "<upstream core>.<n>", e.g. 1.9.11.1, 1.9.11.2,
+    // then 1.9.12.1. Ordering: 1.9.11 < 1.9.11.1 < 1.9.11.2 < 1.9.12.1.
+    // Plain core = revision 0. Legacy "<core>-custom.<n>" still parses.
     // Mirrored in macOS Updater.swift, Windows updater.rs and src/shared/version.ts.
     fun parseVersionParts(raw: String): Pair<List<Int>, Int> {
         val cleaned = raw.trim().trimStart('v', 'V')
         val noBuild = cleaned.substringBefore('+')
-        val core = noBuild.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+        val nums = noBuild.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+        val core = nums.take(3)
         val suffix = noBuild.substringAfter('-', "").lowercase()
         val revision = if (suffix.startsWith("custom.")) {
             maxOf(0, suffix.removePrefix("custom.").toIntOrNull() ?: 0)
         } else {
-            0
+            nums.getOrElse(3) { 0 }
         }
         return core to revision
     }

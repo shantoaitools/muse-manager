@@ -34,40 +34,46 @@ updaters prefer GitHub's native asset `digest` and fall back to the
 ## Version scheme
 
 ```
-<upstream core>-custom.<n>        e.g. 1.9.9-custom.1, 1.9.9-custom.2
+<upstream core>.<n>        e.g. 1.9.11.1, 1.9.11.2, then 1.9.12.1
 ```
 
-- The core is the upstream release this build is based on; `custom.<n>` is
-  our revision of that core (custom features/fixes, or a re-release).
-- The custom revision sorts **after** the plain core — this is deliberately
-  not semver prerelease ordering:
+- The first three numbers are the upstream (Muse Switcher) release this
+  build is based on. When upstream releases a new version, that core goes
+  in first; the fourth number is our own release count on that core,
+  starting at 1 and incrementing (`.1`, `.2`, `.3`, …) for each of our
+  releases, resetting to `.1` on the next upstream core.
+- Ordering:
 
   ```
-  1.9.9 < 1.9.9-custom.1 < 1.9.9-custom.2 < 1.9.10 < 1.9.10-custom.1
+  1.9.11 < 1.9.11.1 < 1.9.11.2 < 1.9.12.1
   ```
 
-  A plain core counts as revision 0. The compare logic is implemented
+  A plain core counts as revision 0. Legacy `<core>-custom.<n>` versions
+  (releases up to `1.9.9-custom.9`) still parse as core + revision n in
+  every updater, so old installs are offered new-style updates
+  (`1.9.11.1` > `1.9.9-custom.8`). The compare logic is implemented
   identically in macOS (`compareSemver`), Windows (`compare_semver`),
   Android (`compareSemver`) and shared TypeScript
   (`src/shared/version.ts`, pinned by `src/tests/version.test.ts`).
-- Release tag = `v` + version, e.g. `v1.9.9-custom.1`. Workflows refuse to
+- Release tag = `v` + version, e.g. `v1.9.11.1`. Workflows refuse to
   attach assets when the tag does not match `package.json`.
 - Where the version lives:
-  - `package.json`, `windows/src-tauri/Cargo.toml`, `macos/Info.plist`
-    (`CFBundleShortVersionString`), Android `versionName` (via workflow /
-    Gradle property), `src/shared/whats-new.ts`, `UPSTREAM_BASE.json`:
-    the full `1.9.9-custom.1`.
-  - `windows/src-tauri/tauri.conf.json`: numeric core only (`1.9.9`),
-    because the NSIS installer version field is numeric-only. Windows
-    update checks read the Cargo version, so they still see the custom
-    revision. Do not "fix" this without verifying an NSIS build.
-  - macOS `CFBundleVersion` is a plain increasing build number (47 for
-    `1.9.9-custom.1`); bump it every release.
-  - Android `versionCode` = `((major*100 + minor)*100 + patch)*100 + customRevision`
-    (e.g. `1.9.9-custom.1` → `1090901`), computed by
-    `.github/workflows/build-android.yml`. It must increase every release,
-    including custom-only re-releases, or Android will refuse the update.
-    This assumes minor/patch/revision each stay below 100.
+  - `package.json`, `macos/Info.plist` (`CFBundleShortVersionString`),
+    Android `versionName` (via workflow / Gradle property),
+    `src/shared/whats-new.ts`, `UPSTREAM_BASE.json`, README/docs:
+    the full `1.9.11.1`.
+  - `windows/src-tauri/Cargo.toml` and `tauri.conf.json`: numeric core
+    only (`1.9.11`), because Cargo/NSIS version fields are semver/numeric.
+    The full version shown in the UI and used by the Windows updater is
+    the `app_version` constant in `windows/src-tauri/src/lib.rs` — bump
+    it with every release (audit gate checks it matches `package.json`).
+  - macOS `CFBundleVersion` is a plain increasing build number;
+    bump it every release.
+  - Android `versionCode` = `((major*100 + minor)*100 + patch)*100 + n`
+    (e.g. `1.9.11.1` → `1091101`), computed by
+    `.github/workflows/build-android.yml`. It must increase every release
+    or Android will refuse the update. This assumes minor/patch/n each
+    stay below 100.
 
 `UPSTREAM_BASE.json` records the upstream repo, the base version and commit
 we are synced to, our version, and the last sync date. Update it on every
@@ -93,8 +99,8 @@ before merging upstream** — the safety gate is verification, not approval.
    keep the app English-only; new upstream update endpoints/links are
    repointed to our repo (the audit gate fails if an updater points
    upstream again).
-3. **Bump.** Set the new version (`<new core>-custom.1`, or increment the
-   custom revision for a custom-only release) in every location listed
+3. **Bump.** Set the new version (`<new core>.1` for a new upstream core, or
+   increment the fourth number for our own release on the same core) in every location listed
    above, update `UPSTREAM_BASE.json` (base version/commit, our version,
    sync date), and add a `whats-new` entry.
 4. **Verify.** Run the audit gate, typecheck, and unit tests (TS, Rust,

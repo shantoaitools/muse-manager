@@ -54,6 +54,10 @@ class UpdateAndRoutingTest {
         assertTrue(WebDavSync.compareSemver("1.9.9-custom.1", "1.9.9-custom.1") == 0)
         assertTrue(WebDavSync.compareSemver("1.9.10-custom.1", "1.9.9-custom.9") > 0)
         assertTrue(WebDavSync.compareSemver("1.10.0", "1.9.9-custom.9") > 0)
+        assertTrue(WebDavSync.compareSemver("1.9.11.1", "1.9.11") > 0)
+        assertTrue(WebDavSync.compareSemver("1.9.11.2", "1.9.11.1") > 0)
+        assertTrue(WebDavSync.compareSemver("1.9.12.1", "1.9.11.2") > 0)
+        assertTrue(WebDavSync.compareSemver("1.9.11.1", "1.9.9-custom.8") > 0)
         assertTrue(
             WebDavSync.updateAssetRank("Muse-Manager-1.9.9-custom.1-Android.apk") <
                 WebDavSync.updateAssetRank("Muse-Switcher-1.9.9-Android.apk")
