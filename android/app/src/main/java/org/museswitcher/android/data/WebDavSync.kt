@@ -166,9 +166,8 @@ object WebDavSync {
         }
         if (code in 200..299) {
             "Encrypted backup uploaded to WebDAV (${cfg.filename.ifBlank { "muse-switcher-sync.musebackup" }})"
-            } else {
-                throw IllegalStateException("Upload failed (HTTP $code)")
-            }
+        } else {
+            throw IllegalStateException("Upload failed (HTTP $code)")
         }
     }
 
