@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing GitHub Release tag (e.g. v1.9.9-custom.1) to attach the macOS assets to"
+        description: "Optional existing GitHub Release tag (e.g. v1.9.11.1) to attach the macOS assets to"
         required: false
         default: ""
   push:

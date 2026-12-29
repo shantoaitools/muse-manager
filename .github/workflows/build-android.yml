@@ -36,11 +36,12 @@ jobs:
         id: ver
         run: |
           VER=$(node -p "require('./package.json').version" 2>/dev/null || echo "1.0.0")
-          IFS='.' read -r MAJ MIN PAT <<< "${VER%%-*}"
-          # Version scheme <core>-custom.<n> (UPDATING.md): versionCode must grow
-          # with the custom revision too: ((MAJ*100+MIN)*100+PAT)*100+REV.
-          REV=0
+          IFS='.' read -r MAJ MIN PAT REV <<< "${VER%%-*}"
+          # Version scheme <core>.<n> (UPDATING.md): versionCode must grow
+          # with our release number too: ((MAJ*100+MIN)*100+PAT)*100+REV.
+          # Legacy <core>-custom.<n> tags still parse.
           if [[ "$VER" =~ -custom\.([0-9]+) ]]; then REV="${BASH_REMATCH[1]}"; fi
+          REV="${REV:-0}"
           CODE=$(( ((${MAJ:-1} * 100 + ${MIN:-0}) * 100 + ${PAT:-0}) * 100 + REV ))
           echo "version_name=$VER" >> "$GITHUB_OUTPUT"
           echo "version_code=$CODE" >> "$GITHUB_OUTPUT"
