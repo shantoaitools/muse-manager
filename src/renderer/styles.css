@@ -5936,3 +5936,31 @@ textarea,
 .field label {
   line-height: 1.4;
 }
+
+/* Muse Network operations shell */
+.ops-sidebar-nav { display: flex; flex-direction: column; gap: 2px; margin-bottom: 10px; }
+.ops-sidebar-projects-head { font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--text-sub); margin: 8px 4px 6px; }
+.ops-topbar { gap: 6px; }
+.ops-topbar-row { align-items: center; gap: 8px; flex-wrap: wrap; }
+.ops-select { height: 28px; font-size: 12px; padding: 0 6px; margin-left: 6px; max-width: 240px; }
+.ops-num { height: 28px; width: 76px; margin-left: 6px; }
+.ops-badge-btn { border: 0; cursor: pointer; font: inherit; }
+.ops-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.ops-stats { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
+.ops-stat { gap: 2px; }
+.ops-stat-value { font-size: 24px; font-weight: 780; letter-spacing: -.02em; }
+.ops-stat-label { font-size: 12px; font-weight: 650; color: var(--text-sub); }
+.ops-list { display: flex; flex-direction: column; gap: 12px; }
+.ops-row { display: flex; align-items: center; gap: 10px; padding: 5px 0; flex-wrap: wrap; }
+.ops-empty { padding: 14px 8px; text-align: center; }
+.ops-progress { height: 7px; border-radius: 999px; background: var(--panel-subtle); border: 1px solid var(--border); overflow: hidden; min-width: 90px; }
+.ops-progress > span { display: block; height: 100%; background: var(--primary); border-radius: 999px; transition: width 200ms var(--ease-out, ease); }
+.ops-avatar { flex: 0 0 auto; width: 36px; height: 36px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-weight: 750; font-size: 13px; background: var(--primary-soft, var(--panel-subtle)); color: var(--primary); border: 1px solid var(--border); }
+.ops-board { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; align-items: start; }
+.ops-col-body { display: flex; flex-direction: column; gap: 10px; }
+.ops-pre { white-space: pre-wrap; word-break: break-word; font: inherit; font-size: 12.5px; line-height: 1.6; margin: 0; max-height: 360px; overflow-y: auto; }
+.net-project-editor { display: flex; flex-direction: column; gap: 18px; }
+@media (max-width: 720px) {
+  .ops-grid, .ops-board { grid-template-columns: 1fr; }
+  .ops-select { max-width: 100%; }
+}

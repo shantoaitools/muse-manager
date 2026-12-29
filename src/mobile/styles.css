@@ -2143,3 +2143,103 @@ textarea {
 .picker-foot .btn {
   flex-shrink: 0;
 }
+
+/* ---- Muse Network operations ---- */
+.ops-nav {
+  display: flex;
+  gap: 7px;
+  overflow-x: auto;
+  padding: 2px 2px 10px;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.ops-nav::-webkit-scrollbar { display: none; }
+.ops-chip {
+  flex: 0 0 auto;
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--surface);
+  color: var(--text-sub);
+  border-radius: 999px;
+  padding: 7px 13px;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.ops-chip.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+.ops-filters {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.ops-filter-select { width: auto; flex: 1 1 140px; }
+.ops-kill-banner {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-radius: 12px;
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 650;
+  margin-bottom: 12px;
+}
+.ops-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.ops-stat {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 12px;
+  box-shadow: var(--shadow-sm);
+}
+.ops-stat-value { font-size: 19px; font-weight: 800; overflow-wrap: anywhere; }
+.ops-stat-label { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+.ops-muted { font-size: 12.5px; color: var(--text-muted); overflow-wrap: anywhere; }
+.ops-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 11px;
+}
+.ops-bar {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+  margin: 9px 0 4px;
+}
+.ops-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--primary);
+  transition: width 0.25s ease;
+}
+.ops-input {
+  width: 100%;
+  border-radius: 13px;
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--surface-2);
+  color: var(--text);
+  padding: 10px 12px;
+  outline: none;
+  box-sizing: border-box;
+}
+.ops-input:focus { border-color: var(--primary); background: var(--surface); }
+.ops-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 13.5px;
+}
+.ops-row:last-child { border-bottom: none; }
+.ops-row-main { flex: 1; min-width: 0; overflow-wrap: anywhere; }

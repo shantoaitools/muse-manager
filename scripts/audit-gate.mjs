@@ -37,11 +37,13 @@ const tauriVer = String(tauriConf.version || "").trim();
 
 assert(Boolean(pkgVer), `package.json version present (${pkgVer})`);
 assert(plistVer === pkgVer, `macos/Info.plist version (${plistVer}) matches package.json (${pkgVer})`);
-assert(cargoVer === pkgVer, `windows/src-tauri/Cargo.toml version (${cargoVer}) matches package.json (${pkgVer})`);
-// tauri.conf.json stays at the numeric core (NSIS VIProductVersion is numeric-only);
-// the full "<core>-custom.<n>" version lives in package.json/Cargo.toml/Info.plist.
-// Windows update checks read CARGO_PKG_VERSION, so they still see the custom revision.
-const pkgCoreVer = pkgVer.split("-")[0];
+// Cargo/tauri stay at the numeric core (semver/NSIS fields); the full
+// "<core>.<n>" version lives in package.json/Info.plist and the app_version
+// constant in lib.rs, which the Windows UI + updater use.
+const pkgCoreVer = pkgVer.split("-")[0].split(".").slice(0, 3).join(".");
+assert(cargoVer === pkgCoreVer, `windows/src-tauri/Cargo.toml version (${cargoVer}) matches package.json core (${pkgCoreVer})`);
+assert(read("windows/src-tauri/src/lib.rs").includes(`let app_version = "${pkgVer}"`),
+  `windows lib.rs app_version matches package.json (${pkgVer})`);
 assert(tauriVer === pkgCoreVer, `windows/src-tauri/tauri.conf.json version (${tauriVer}) matches package.json core (${pkgCoreVer})`);
 
 if (process.env.GITHUB_REF_TYPE === "tag" && process.env.GITHUB_REF_NAME) {
@@ -258,11 +260,11 @@ assert(
   const docsEn = read("docs/index.html");
   const docsV2En = read("docs/v2/index.html");
   assert(
-    tauriConfRaw.includes(`"version": "${pkgVersion.split("-")[0]}"`) &&
-      cargoTomlRaw.includes(`version = "${pkgVersion}"`) &&
+    tauriConfRaw.includes(`"version": "${pkgVersion.split("-")[0].split(".").slice(0, 3).join(".")}"`) &&
+      cargoTomlRaw.includes(`version = "${pkgVersion.split("-")[0].split(".").slice(0, 3).join(".")}"`) &&
       (androidGradleRaw.includes(`versionName = "${pkgVersion}"`) ||
         androidGradleRaw.includes("versionName = appVersionName")),
-    `Platform manifests match package.json version (${pkgVersion}; tauri.conf core-only)`
+    `Platform manifests match package.json version (${pkgVersion}; tauri.conf/Cargo core-only)`
   );
   // Download buttons point at our repo's latest release (direct asset URLs
   // would 404 before the first custom release exists). Release assets are
@@ -316,8 +318,8 @@ for (const rel of ["docs/zh.html", "docs/v2/zh.html", "docs/guide-zh.html", "doc
   assert(base.upstreamRepo === "lucaisgrowing/muse-switcher", "UPSTREAM_BASE.json: upstreamRepo recorded");
   assert(base.ourVersion === pkgVer, `UPSTREAM_BASE.json ourVersion (${base.ourVersion}) matches package.json (${pkgVer})`);
   assert(
-    pkgVer === `${base.upstreamBaseVersion}-custom.${pkgVer.split("-custom.")[1] || ""}` || pkgVer === base.upstreamBaseVersion,
-    `Version scheme: package.json (${pkgVer}) is upstream base (${base.upstreamBaseVersion}) + custom revision`
+    new RegExp(`^${base.upstreamBaseVersion.replace(/\./g, "\\.")}\\.\\d+$`).test(pkgVer) || pkgVer === base.upstreamBaseVersion,
+    `Version scheme: package.json (${pkgVer}) is upstream base (${base.upstreamBaseVersion}) + our release number`
   );
 }
 

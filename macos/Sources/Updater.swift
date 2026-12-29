@@ -10,16 +10,17 @@ func cleanVersionString(_ raw: String) -> String {
   return s
 }
 
-// Version scheme (see UPDATING.md): "<upstream core>-custom.<n>", e.g. 1.9.9-custom.1.
-// The custom revision is a post-release revision of that core, so it sorts AFTER the
-// plain core (1.9.9 < 1.9.9-custom.1 < 1.9.9-custom.2 < 1.9.10). Plain = revision 0.
+// Version scheme (see UPDATING.md): "<upstream core>.<n>", e.g. 1.9.11.1, 1.9.11.2,
+// then 1.9.12.1. Ordering: 1.9.11 < 1.9.11.1 < 1.9.11.2 < 1.9.12.1.
+// Plain core = revision 0. Legacy "<core>-custom.<n>" still parses.
 // Mirrored in windows updater.rs, Android WebDavSync.kt and src/shared/version.ts.
 func parseVersionParts(_ raw: String) -> (core: [Int], customRevision: Int) {
   let cleaned = cleanVersionString(raw)
   let noBuild = cleaned.split(separator: "+", maxSplits: 1).first.map(String.init) ?? cleaned
   let halves = noBuild.split(separator: "-", maxSplits: 1).map(String.init)
-  let core = (halves.first ?? "0").split(separator: ".").map { Int($0) ?? 0 }
-  var revision = 0
+  let nums = (halves.first ?? "0").split(separator: ".").map { Int($0) ?? 0 }
+  let core = Array(nums.prefix(3))
+  var revision = nums.count > 3 ? nums[3] : 0
   if halves.count > 1 {
     let suffix = halves[1].lowercased()
     if suffix.hasPrefix("custom.") {

@@ -27,6 +27,7 @@ import {
   validateRelaySkillImport,
   type RelayTransferJob,
 } from "../shared/mobile-relay";
+import * as networkOpsApi from "../shared/network-ops";
 
 interface QuotaDetail {
   planLabel: string;
@@ -446,6 +447,13 @@ let networkSkillTarget: { kind: "member" | "task"; accountId?: string } | null =
 let networkSkillSelectedIds: string[] = [];
 let networkSkillQuery = "";
 let networkSkillsLoading = false;
+// Muse Network operations (localStorage muse.networkOps.v1)
+let opsTab: OpsTab = "projects";
+let opsState: OpsState | null = null;
+let opsBusinessFilter = "";
+let opsDatePreset = "all";
+let opsExpertQuery = "";
+let opsReportText = "";
 
 function esc(s: string): string {
   return String(s ?? "")
@@ -1929,6 +1937,7 @@ function isNetworkSheetOpen(): boolean {
 }
 
 function renderNetworkListScreen(): string {
+  if (opsTab !== "projects") return renderOpsScreen();
   const busy = networkListLoading;
   return `
     <header class="app-header">
@@ -1949,6 +1958,7 @@ function renderNetworkListScreen(): string {
       </div>
     </header>
     <main class="main-scroll">
+      ${renderOpsNav()}
       ${
         networkListLoading && !networkListLoaded
           ? `<div class="empty-state">Loading Muse Network projects from your computer…</div>`
@@ -1992,6 +2002,1927 @@ function renderNetworkListScreen(): string {
     ${renderNetworkProjectEditorSheet()}
     ${renderNetworkSkillPickerSheet()}
   `;
+}
+
+// ---- Muse Network operations (shared/network-ops + localStorage) ----
+// The shared module owns the canonical ops model/helpers; mobile keeps a
+// loose record view so older saved state and template shapes still render.
+// Every shared helper call is wrapped with a local fallback, so the ops
+// sections stay functional even if a helper returns an unexpected shape.
+type OpsTab =
+  | "projects" | "command" | "team" | "tasks" | "decisions" | "reports"
+  | "activity" | "status" | "updates" | "settings" | "chief" | "schedules";
+type OpsRecord = Record<string, any>;
+type OpsState = Record<string, any>;
+
+const OPS_STORAGE_KEY = "muse.networkOps.v1";
+const opsApi = networkOpsApi as unknown as Record<string, any>;
+const OPS_TABS: Array<{ id: OpsTab; label: string }> = [
+  { id: "projects", label: "Projects" },
+  { id: "command", label: "Command" },
+  { id: "team", label: "Team" },
+  { id: "tasks", label: "Tasks" },
+  { id: "decisions", label: "Decisions" },
+  { id: "schedules", label: "Schedules" },
+  { id: "chief", label: "Chief" },
+  { id: "reports", label: "Reports" },
+  { id: "updates", label: "Updates" },
+  { id: "activity", label: "Activity" },
+  { id: "status", label: "Status" },
+  { id: "settings", label: "Settings" },
+];
+const OPS_FALLBACK_EXPERT_TEMPLATES: OpsRecord[] = [
+  { id: "chief-of-staff", name: "Chief of Staff", title: "Chief of Staff", department: "Leadership", icon: "", role: "coordinator", responsibility: "Coordinate the team, track priorities, surface blockers and prepare decision briefs." },
+  { id: "marketing", name: "Marketing Expert", title: "Marketing Expert", department: "Marketing", icon: "", role: "worker", responsibility: "Plan campaigns, content calendars and growth experiments; report results." },
+  { id: "sales", name: "Sales Expert", title: "Sales Expert", department: "Sales", icon: "", role: "worker", responsibility: "Qualify leads, draft outreach and follow-ups, and keep the pipeline moving." },
+  { id: "support", name: "Support Expert", title: "Support Expert", department: "Support", icon: "", role: "worker", responsibility: "Draft customer replies, summarise recurring issues and escalate urgent cases." },
+  { id: "finance", name: "Finance Expert", title: "Finance Expert", department: "Finance", icon: "", role: "worker", responsibility: "Track income and expenses, flag unusual spend and prepare simple summaries." },
+  { id: "operations", name: "Operations Expert", title: "Operations Expert", department: "Operations", icon: "", role: "worker", responsibility: "Keep recurring processes on schedule and document standard operating procedures." },
+  { id: "content", name: "Content Expert", title: "Content Expert", department: "Content", icon: "", role: "worker", responsibility: "Research, outline and draft articles, scripts and social posts." },
+  { id: "research", name: "Research Expert", title: "Research Expert", department: "Research", icon: "", role: "worker", responsibility: "Gather sources, compare options and produce evidence-backed briefs." },
+];
+
+function opsTry<T>(fn: () => T): T | null {
+  try {
+    const value = fn();
+    return value === undefined ? null : value;
+  } catch {
+    return null;
+  }
+}
+
+function opsArr(value: unknown): OpsRecord[] {
+  if (Array.isArray(value)) {
+    return value.filter((v) => v && typeof v === "object") as OpsRecord[];
+  }
+  if (value && typeof value === "object") {
+    return Object.values(value as Record<string, unknown>).filter(
+      (v) => v && typeof v === "object"
+    ) as OpsRecord[];
+  }
+  return [];
+}
+
+function opsStr(value: unknown): string {
+  return value === null || value === undefined ? "" : String(value);
+}
+
+function opsMs(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "string" && value) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+function opsRecordMs(record: OpsRecord): number {
+  return (
+    opsMs(record.createdAtMs) || opsMs(record.atMs) || opsMs(record.updatedAtMs) ||
+    opsMs(record.decidedAtMs) || opsMs(record.createdAt) || opsMs(record.at) || 0
+  );
+}
+
+function opsDefaultState(): OpsState {
+  const created = opsTry(() => opsApi.createNetworkOpsState?.());
+  const base: OpsState =
+    created && typeof created === "object" ? { ...(created as OpsState) } : {};
+  return opsMergeDefaults(base);
+}
+
+function opsMergeDefaults(raw: OpsState): OpsState {
+  const state: OpsState = { ...raw };
+  for (const key of [
+    "businesses", "experts", "schedules", "decisions", "records", "kpis",
+    "updates", "workflows", "triggers", "audit",
+  ]) {
+    state[key] = opsArr(state[key]);
+  }
+  state.settings =
+    state.settings && typeof state.settings === "object" ? { ...state.settings } : {};
+  if (state.settings.killSwitch === undefined) state.settings.killSwitch = false;
+  if (!["off", "manual", "autopilot"].includes(opsStr(state.settings.autonomy))) state.settings.autonomy = "manual";
+  if (state.businesses.length === 0) {
+    state.businesses = [{ id: "main", name: "Main Business", logo: "", createdAtMs: Date.now() }];
+  }
+  return state;
+}
+
+function ensureOpsState(): OpsState {
+  if (opsState) return opsState;
+  let parsed: OpsState | null = null;
+  try {
+    const raw = localStorage.getItem(OPS_STORAGE_KEY);
+    if (raw) parsed = JSON.parse(raw) as OpsState;
+  } catch {
+    parsed = null;
+  }
+  if (parsed && typeof parsed === "object") {
+    const normalized = opsTry(() => opsApi.normalizeNetworkOpsState?.(parsed));
+    opsState = opsMergeDefaults(
+      normalized && typeof normalized === "object"
+        ? { ...parsed, ...(normalized as OpsState) }
+        : parsed
+    );
+  } else {
+    opsState = opsDefaultState();
+  }
+  return opsState;
+}
+
+function saveOps(auditMessage?: string, renderAfter = true): void {
+  const state = ensureOpsState();
+  if (auditMessage) {
+    const entry: OpsRecord = {
+      id: newNetworkId(),
+      atMs: Date.now(),
+      actor: "you",
+      action: auditMessage,
+      detail: "",
+    };
+    const before = opsArr(state.audit).length;
+    const result = opsTry(() =>
+      opsApi.addAudit?.(state, "you", auditMessage, "", Date.now())
+    );
+    if (result && typeof result === "object" && Array.isArray((result as OpsState).audit)) {
+      opsState = opsMergeDefaults({ ...state, ...(result as OpsState) });
+    } else if (opsArr(ensureOpsState().audit).length <= before) {
+      ensureOpsState().audit = [...opsArr(ensureOpsState().audit), entry].slice(-1000);
+    }
+  }
+  try {
+    localStorage.setItem(OPS_STORAGE_KEY, JSON.stringify(ensureOpsState()));
+  } catch {
+    showToast("Could not save operations data on this device.", 5000);
+  }
+  if (renderAfter && viewMode === "network") renderNetworkPreservingScroll();
+}
+
+function opsBusinessName(businessId: string): string {
+  const state = ensureOpsState();
+  return (
+    opsStr(state.businesses.find((b: OpsRecord) => opsStr(b.id) === businessId)?.name) ||
+    "Main Business"
+  );
+}
+
+function opsDefaultBusinessId(): string {
+  const state = ensureOpsState();
+  return opsBusinessFilter || opsStr(state.businesses[0]?.id) || "main";
+}
+
+function opsInBusiness(record: OpsRecord): boolean {
+  if (!opsBusinessFilter) return true;
+  if (record.shared === true) return true;
+  if (Array.isArray(record.businessIds)) {
+    const ids = record.businessIds.map((v: unknown) => opsStr(v)).filter(Boolean);
+    return ids.length === 0 || ids.includes(opsBusinessFilter);
+  }
+  const businessId = opsStr(record.businessId);
+  return !businessId || businessId === opsBusinessFilter;
+}
+
+function opsExpertBusinessLabel(expert: OpsRecord): string {
+  if (expert.shared === true) return "All businesses";
+  const ids = Array.isArray(expert.businessIds)
+    ? expert.businessIds.map((v: unknown) => opsStr(v)).filter(Boolean)
+    : [];
+  return ids.length ? ids.map(opsBusinessName).join(", ") : "Main Business";
+}
+
+function opsDateRange(): { fromMs: number; toMs: number } {
+  const now = Date.now();
+  const fromApi = opsTry(
+    () => opsApi.dateRangePreset?.(opsDatePreset, now) ?? opsApi.dateRangePreset?.(opsDatePreset)
+  ) as OpsRecord | null;
+  if (fromApi && typeof fromApi === "object") {
+    const fromMs =
+      opsMs(fromApi.fromMs) || opsMs(fromApi.startMs) || opsMs(fromApi.from) ||
+      opsMs(fromApi.start) || opsMs(fromApi.sinceMs);
+    const toMs =
+      opsMs(fromApi.toMs) || opsMs(fromApi.endMs) || opsMs(fromApi.to) ||
+      opsMs(fromApi.end) || opsMs(fromApi.untilMs) || now;
+    if (fromMs > 0 && toMs >= fromMs) return { fromMs, toMs };
+  }
+  const day = 24 * 60 * 60 * 1000;
+  switch (opsDatePreset) {
+    case "today": {
+      const start = new Date();
+      start.setHours(0, 0, 0, 0);
+      return { fromMs: start.getTime(), toMs: now };
+    }
+    case "7d": return { fromMs: now - 7 * day, toMs: now };
+    case "30d": return { fromMs: now - 30 * day, toMs: now };
+    case "90d": return { fromMs: now - 90 * day, toMs: now };
+    default: return { fromMs: 0, toMs: now };
+  }
+}
+
+function opsInDateRange(record: OpsRecord): boolean {
+  const ms = opsRecordMs(record);
+  if (!ms) return true;
+  const { fromMs, toMs } = opsDateRange();
+  return ms >= fromMs && ms <= toMs;
+}
+
+function opsFiltered(key: string, useDate = true): OpsRecord[] {
+  return opsArr(ensureOpsState()[key]).filter(
+    (record) => opsInBusiness(record) && (!useDate || opsInDateRange(record))
+  );
+}
+
+function opsExpertPaused(expert: OpsRecord): boolean {
+  return expert.paused === true || opsStr(expert.status) === "paused";
+}
+
+function opsExpertsFiltered(): OpsRecord[] {
+  const state = ensureOpsState();
+  const all = opsArr(state.experts);
+  const fromApi = opsTry(
+    () =>
+      opsApi.filterExperts?.(state, {
+        businessId: opsBusinessFilter || undefined,
+        query: opsExpertQuery || undefined,
+        search: opsExpertQuery || undefined,
+      }) ??
+      opsApi.filterExperts?.(all, {
+        businessId: opsBusinessFilter || undefined,
+        query: opsExpertQuery || undefined,
+      })
+  );
+  if (Array.isArray(fromApi) && fromApi.length <= all.length) {
+    const ids = new Set(all.map((e) => opsStr(e.id)));
+    const records = opsArr(fromApi).filter((e) => ids.has(opsStr(e.id)));
+    // Still apply the local business/search filter on top for consistency.
+    return records.filter((e) => opsInBusiness(e) && opsExpertMatchesQuery(e));
+  }
+  return all.filter((e) => opsInBusiness(e) && opsExpertMatchesQuery(e));
+}
+
+function opsExpertMatchesQuery(expert: OpsRecord): boolean {
+  const query = opsExpertQuery.trim().toLowerCase();
+  if (!query) return true;
+  return [expert.name, expert.role, expert.responsibility, expert.title, expert.department]
+    .map((v) => opsStr(v).toLowerCase())
+    .some((v) => v.includes(query));
+}
+
+function opsCompletionPercent(expert: OpsRecord): number {
+  const state = ensureOpsState();
+  const { fromMs, toMs } = opsDateRange();
+  const fromApi = opsTry(() =>
+    opsApi.completionForExpert?.(
+      state,
+      opsStr(expert.id),
+      networkProject ? [networkProject] : null,
+      fromMs,
+      toMs
+    )
+  ) as OpsRecord | null;
+  if (fromApi && typeof fromApi === "object" && fromApi.percent !== null && fromApi.percent !== undefined) {
+    const numeric = Number(fromApi.percent);
+    if (Number.isFinite(numeric)) return Math.max(0, Math.min(100, Math.round(numeric)));
+  }
+  const records = opsArr(state.records).filter(
+    (r) => opsStr(r.expertId) === opsStr(expert.id) && opsInDateRange(r)
+  );
+  if (!records.length) return 0;
+  const done = records.filter((r) => opsStr(r.status) === "done").length;
+  return Math.round((done / records.length) * 100);
+}
+
+function opsHealthInfo(): { score: number | null; label: string; reasons: string[] } {
+  const state = ensureOpsState();
+  const fromApi = opsTry(() =>
+    opsApi.opsHealth?.(state, snapshot?.accounts || [])
+  ) as OpsRecord | null;
+  if (fromApi && typeof fromApi === "object" && opsStr(fromApi.label)) {
+    return {
+      score: null,
+      label: opsStr(fromApi.label),
+      reasons: Array.isArray(fromApi.reasons)
+        ? fromApi.reasons.map((r: unknown) => opsStr(r)).filter(Boolean)
+        : [],
+    };
+  }
+  const pending = opsFiltered("decisions").filter((d) => opsStr(d.status) === "pending").length;
+  if (state.settings.killSwitch) {
+    return { score: null, label: "Paused by kill switch", reasons: ["Kill switch is on."] };
+  }
+  return pending
+    ? { score: null, label: "Needs attention", reasons: [`${pending} decision(s) waiting.`] }
+    : { score: null, label: "Healthy", reasons: [] };
+}
+
+function opsProjectTaskTotals(): Record<string, number> {
+  const totals: Record<string, number> = {
+    total: 0, pending: 0, running: 0, done: 0, failed: 0, blocked: 0,
+  };
+  for (const project of networkProjects) {
+    for (const key of Object.keys(totals)) {
+      totals[key] += project.taskCounts[key] || 0;
+    }
+  }
+  if (!totals.total) {
+    totals.total =
+      totals.pending + totals.running + totals.done + totals.failed + totals.blocked;
+  }
+  return totals;
+}
+
+function opsDueSchedules(): OpsRecord[] {
+  const state = ensureOpsState();
+  const now = Date.now();
+  const fromApi = opsTry(
+    () => opsApi.dueSchedules?.(state, now) ?? opsApi.dueSchedules?.(state)
+  );
+  if (Array.isArray(fromApi)) {
+    const ids = new Set(opsArr(fromApi).map((s) => opsStr(s.id)));
+    return opsArr(state.schedules).filter((s) => ids.has(opsStr(s.id)) && opsInBusiness(s));
+  }
+  return opsArr(state.schedules).filter(
+    (s) =>
+      opsInBusiness(s) &&
+      s.enabled !== false &&
+      opsMs(s.nextRunMs) > 0 &&
+      opsMs(s.nextRunMs) <= now
+  );
+}
+
+function opsComputeNextRun(schedule: OpsRecord): number {
+  const now = Date.now();
+  if (typeof opsApi.computeNextRun === "function") {
+    const result = opsTry(() =>
+      opsApi.computeNextRun(
+        {
+          cadence: opsStr(schedule.cadence || "weekly"),
+          time: opsStr(schedule.time || "09:00"),
+          weekday: typeof schedule.weekday === "number" ? schedule.weekday : null,
+          timezone: opsStr(schedule.timezone),
+          nextRunMs: typeof schedule.nextRunMs === "number" ? schedule.nextRunMs : null,
+        },
+        now
+      )
+    );
+    return opsMs(result); // 0 when a one-time schedule has passed
+  }
+  const day = 24 * 60 * 60 * 1000;
+  return now + (opsStr(schedule.cadence) === "daily" ? day : 7 * day);
+}
+
+function opsTemplates(kind: "expert" | "workflow"): OpsRecord[] {
+  const fromApi = opsArr(
+    kind === "expert" ? opsApi.EXPERT_TEMPLATES : opsApi.WORKFLOW_TEMPLATES
+  );
+  if (fromApi.length) return fromApi;
+  return kind === "expert" ? OPS_FALLBACK_EXPERT_TEMPLATES : [];
+}
+
+function opsTemplateName(template: OpsRecord): string {
+  return opsStr(template.name || template.title || template.role || "Template");
+}
+
+function opsAsk(label: string, initial = ""): string | null {
+  const value = window.prompt(label, initial);
+  if (value === null) return null;
+  return value.trim();
+}
+
+function opsDownload(filename: string, text: string, mime = "text/plain"): void {
+  try {
+    const blob = new Blob([text], { type: `${mime};charset=utf-8` });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  } catch {
+    showToast("Download is not available here; use Copy instead.", 5000);
+  }
+}
+
+async function opsCopy(text: string, label: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(`${label} copied.`, 4000);
+  } catch {
+    showToast("Copy failed on this device; use Download instead.", 5000);
+  }
+}
+
+function opsStat(label: string, value: string, sub = ""): string {
+  return `<div class="ops-stat"><div class="ops-stat-value">${esc(value)}</div>
+    <div class="ops-stat-label">${esc(label)}</div>
+    ${sub ? `<div class="ops-muted">${esc(sub)}</div>` : ""}</div>`;
+}
+
+function opsProgressBar(percent: number): string {
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  return `<div class="ops-bar" role="progressbar" aria-valuenow="${clamped}" aria-valuemin="0" aria-valuemax="100">
+    <div class="ops-bar-fill" style="width:${clamped}%"></div></div>`;
+}
+
+function renderOpsNav(): string {
+  const state = ensureOpsState();
+  const kill = state.settings.killSwitch === true;
+  return `
+    <div class="ops-nav" role="tablist" aria-label="Muse Network operations">
+      ${OPS_TABS.map(
+        (tab) => `<button type="button" role="tab" aria-selected="${opsTab === tab.id}"
+          class="ops-chip ${opsTab === tab.id ? "active" : ""}" data-ops-tab="${tab.id}">${esc(tab.label)}</button>`
+      ).join("")}
+    </div>
+    ${
+      opsTab !== "projects"
+        ? `<div class="ops-filters">
+            <select id="ops-business-filter" class="network-select ops-filter-select" aria-label="Business filter">
+              <option value="" ${opsBusinessFilter === "" ? "selected" : ""}>All businesses</option>
+              ${state.businesses
+                .map(
+                  (b: OpsRecord) => `<option value="${esc(opsStr(b.id))}" ${
+                    opsBusinessFilter === opsStr(b.id) ? "selected" : ""
+                  }>${esc(opsStr(b.name || "Business"))}</option>`
+                )
+                .join("")}
+            </select>
+            <select id="ops-date-preset" class="network-select ops-filter-select" aria-label="Date range">
+              ${[
+                ["all", "All time"], ["today", "Today"], ["7d", "Last 7 days"],
+                ["30d", "Last 30 days"], ["90d", "Last 90 days"],
+              ]
+                .map(
+                  ([value, label]) => `<option value="${value}" ${
+                    opsDatePreset === value ? "selected" : ""
+                  }>${label}</option>`
+                )
+                .join("")}
+            </select>
+            <button type="button" class="btn sm" id="btn-ops-add-business">+ Business</button>
+          </div>
+          ${kill ? `<div class="ops-kill-banner">Kill switch is ON — new instructions are blocked until you turn it off in Settings.</div>` : ""}`
+        : ""
+    }`;
+}
+
+function renderOpsScreen(): string {
+  return `
+    <header class="app-header">
+      ${renderBrandBar()}
+      <div class="header-main-row">
+        <div class="header-left">
+          <div>
+            <div class="header-title">Muse Network</div>
+            <div class="header-sub">Operations — ${esc(OPS_TABS.find((t) => t.id === opsTab)?.label || "")}</div>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button class="btn sm primary" id="btn-network-new">+ New Project</button>
+        </div>
+      </div>
+    </header>
+    <main class="main-scroll">
+      ${renderOpsNav()}
+      ${renderOpsSection()}
+    </main>
+    ${renderBottomTabBar()}
+    ${renderAccountSwitcherSheet()}
+    ${renderNetworkProjectEditorSheet()}
+    ${renderNetworkSkillPickerSheet()}
+  `;
+}
+
+function renderOpsSection(): string {
+  switch (opsTab) {
+    case "team": return renderOpsTeam();
+    case "tasks": return renderOpsTasks();
+    case "decisions": return renderOpsDecisions();
+    case "schedules": return renderOpsSchedules();
+    case "chief": return renderOpsChief();
+    case "reports": return renderOpsReports();
+    case "updates": return renderOpsUpdates();
+    case "activity": return renderOpsActivity();
+    case "status": return renderOpsStatus();
+    case "settings": return renderOpsSettings();
+    default: return renderOpsCommand();
+  }
+}
+
+function renderOpsCommand(): string {
+  const state = ensureOpsState();
+  const health = opsHealthInfo();
+  const totals = opsProjectTaskTotals();
+  const experts = opsExpertsFiltered();
+  const pending = opsFiltered("decisions").filter((d) => opsStr(d.status) === "pending");
+  const due = opsDueSchedules();
+  const recent = [...opsFiltered("audit")].sort((a, b) => opsRecordMs(b) - opsRecordMs(a)).slice(0, 6);
+  return `
+    <div class="ops-grid">
+      ${opsStat("Health", health.label, opsStr(state.settings.autonomy || "manual") + " autonomy")}
+      ${opsStat("Experts active", `${experts.filter((e) => !opsExpertPaused(e)).length}/${experts.length}`)}
+      ${opsStat("Tasks done", totals.total ? `${totals.done}/${totals.total}` : "0", totals.running ? `${totals.running} running` : "")}
+      ${opsStat("Decisions pending", String(pending.length))}
+      ${opsStat("Schedules due", String(due.length))}
+      ${opsStat("Projects", String(networkProjects.length), networkProjects.some((p) => p.status === "running") ? "one running" : "")}
+    </div>
+    <div class="card network-section">
+      <h2>Command</h2>
+      <p>Give an instruction to the Chief of Staff, clear pending decisions, or run due schedules. Operations data is saved on this device; instructions create a real Muse Network project on your computer when it is reachable.</p>
+      ${opsHealthInfo().reasons.length ? `<p>${opsHealthInfo().reasons.slice(0, 4).map((r) => esc(r)).join("<br>")}</p>` : ""}
+      <div class="ops-actions">
+        <button class="btn sm primary" data-ops-goto="chief">Chief of Staff</button>
+        <button class="btn sm" data-ops-goto="team">Give Instruction</button>
+        <button class="btn sm" data-ops-goto="decisions">Decisions (${pending.length})</button>
+        <button class="btn sm" data-ops-goto="schedules">Schedules (${due.length} due)</button>
+        <button class="btn sm ${state.settings.killSwitch ? "primary" : "danger"}" id="btn-ops-kill-toggle">
+          ${state.settings.killSwitch ? "Turn kill switch off" : "Kill switch"}
+        </button>
+      </div>
+    </div>
+    ${
+      pending.length
+        ? `<div class="card network-section"><h2>Needs your decision</h2>
+            ${pending.slice(0, 5).map((d) => renderOpsDecisionCard(d)).join("")}</div>`
+        : ""
+    }
+    ${
+      due.length
+        ? `<div class="card network-section"><h2>Due schedules</h2>
+            ${due.map((s) => renderOpsScheduleCard(s)).join("")}</div>`
+        : ""
+    }
+    <div class="card network-section">
+      <h2>Recent activity</h2>
+      ${recent.length ? recent.map((a) => renderOpsAuditRow(a)).join("") : `<p style="margin-bottom:0">No operations activity yet.</p>`}
+    </div>`;
+}
+
+function renderOpsExpertCard(expert: OpsRecord): string {
+  const paused = opsExpertPaused(expert);
+  const percent = opsCompletionPercent(expert);
+  const account = snapshot?.accounts.find((a) => a.id === opsStr(expert.accountId));
+  return `
+    <article class="network-task-card">
+      <div class="network-task-head">
+        <div class="network-task-title">${esc(opsStr(expert.name || expert.title || "Unnamed expert"))}</div>
+        <span class="badge ${paused ? "warn" : "ok"}">${paused ? "Paused" : "Active"}</span>
+      </div>
+      <div class="network-task-meta">
+        <span>${esc(opsStr(expert.title || expert.role || "Expert"))}</span>
+        ${expert.department ? `<span>${esc(opsStr(expert.department))}</span>` : ""}
+        <span>${esc(opsExpertBusinessLabel(expert))}</span>
+        <span>${account ? `Account: ${esc(account.alias)}` : "No account assigned"}</span>
+        <span>${percent}% complete</span>
+      </div>
+      ${opsProgressBar(percent)}
+      ${expert.responsibility ? `<div class="network-task-instructions">${esc(opsStr(expert.responsibility))}</div>` : ""}
+      ${paused && expert.pauseReason ? `<div class="ops-muted">Pause reason: ${esc(opsStr(expert.pauseReason))}</div>` : ""}
+      <div class="ops-actions">
+        <button class="btn sm primary" data-ops-instruct="${esc(opsStr(expert.id))}" ${paused ? "disabled" : ""}>Give Instruction</button>
+        <button class="btn sm" data-ops-expert-pause="${esc(opsStr(expert.id))}">${paused ? "Resume" : "Pause"}</button>
+        <button class="btn sm" data-ops-expert-edit="${esc(opsStr(expert.id))}">Edit</button>
+        <button class="btn sm danger" data-ops-expert-delete="${esc(opsStr(expert.id))}">Delete</button>
+      </div>
+    </article>`;
+}
+
+function renderOpsTeam(): string {
+  const experts = opsExpertsFiltered();
+  const templates = opsTemplates("expert");
+  return `
+    <div class="card network-section">
+      <h2>Team — Experts</h2>
+      <p>Add experts from templates or create your own, pause them, and give instructions that become Muse Network projects.</p>
+      <input id="ops-expert-search" class="ops-input" type="search" placeholder="Search experts"
+        value="${esc(opsExpertQuery)}" aria-label="Search experts" />
+      <div class="ops-actions" style="margin-top:10px">
+        <button class="btn sm primary" id="btn-ops-expert-new">+ Custom Expert</button>
+      </div>
+      <div class="network-editor-label" style="margin-top:12px">Expert templates</div>
+      <div class="ops-actions">
+        ${templates
+          .map(
+            (template, index) => `<button class="btn sm" data-ops-expert-template="${index}">+ ${esc(
+              opsStr(template.title || opsTemplateName(template))
+            )}</button>`
+          )
+          .join("")}
+      </div>
+    </div>
+    ${
+      experts.length
+        ? `<div class="network-task-list" style="margin-top:12px">${experts.map(renderOpsExpertCard).join("")}</div>`
+        : `<div class="empty-state" style="margin-top:12px">No experts match this business filter or search. Add one from a template above.</div>`
+    }`;
+}
+
+function renderOpsDecisionCard(decision: OpsRecord): string {
+  const status = opsStr(decision.status || "pending");
+  return `
+    <article class="network-task-card" style="margin-top:10px">
+      <div class="network-task-head">
+        <div class="network-task-title">${esc(opsStr(decision.title || "Untitled decision"))}</div>
+        <span class="badge ${status === "approved" ? "ok" : status === "rejected" ? "err" : "warn"}">${esc(status)}</span>
+      </div>
+      <div class="network-task-meta">
+        <span>${esc(opsBusinessName(opsStr(decision.businessId)))}</span>
+        ${opsRecordMs(decision) ? `<span>${esc(formatNetworkTime(opsRecordMs(decision)))}</span>` : ""}
+      </div>
+      ${decision.detail ? `<div class="network-task-instructions">${esc(opsStr(decision.detail))}</div>` : ""}
+      ${decision.recommendation ? `<div class="ops-muted">Recommended: ${esc(opsStr(decision.recommendation))}</div>` : ""}
+      ${decision.exactPreview ? `<div class="network-result">${esc(opsStr(decision.exactPreview))}</div>` : ""}
+      <div class="ops-actions">
+        ${status === "pending" ? `
+          <button class="btn sm primary" data-ops-decision-approve="${esc(opsStr(decision.id))}">Approve</button>
+          <button class="btn sm danger" data-ops-decision-reject="${esc(opsStr(decision.id))}">Reject</button>` : ""}
+        <button class="btn sm" data-ops-decision-delete="${esc(opsStr(decision.id))}">Delete</button>
+      </div>
+    </article>`;
+}
+
+function renderOpsDecisions(): string {
+  const decisions = [...opsFiltered("decisions")].sort(
+    (a, b) => opsRecordMs(b) - opsRecordMs(a)
+  );
+  const pending = decisions.filter((d) => opsStr(d.status) === "pending").length;
+  return `
+    <div class="card network-section">
+      <h2>Decisions</h2>
+      <p>${pending} pending · ${decisions.filter((d) => opsStr(d.status) === "approved").length} approved ·
+        ${decisions.filter((d) => opsStr(d.status) === "rejected").length} rejected in this view.</p>
+      <div class="ops-actions"><button class="btn sm primary" id="btn-ops-decision-new">+ New Decision</button></div>
+    </div>
+    ${decisions.length ? decisions.map(renderOpsDecisionCard).join("") :
+      `<div class="empty-state" style="margin-top:12px">No decisions in this business / date view.</div>`}`;
+}
+
+function renderOpsScheduleCard(schedule: OpsRecord): string {
+  const enabled = schedule.enabled !== false;
+  const nextRun = opsMs(schedule.nextRunMs);
+  const due = enabled && nextRun > 0 && nextRun <= Date.now();
+  const expert = ensureOpsState().experts.find(
+    (e: OpsRecord) => opsStr(e.id) === opsStr(schedule.expertId)
+  );
+  return `
+    <article class="network-task-card" style="margin-top:10px">
+      <div class="network-task-head">
+        <div class="network-task-title">${esc(opsStr(schedule.title || schedule.name || "Untitled schedule"))}</div>
+        <span class="badge ${due ? "warn" : enabled ? "ok" : ""}">${due ? "Due" : enabled ? "Active" : "Paused"}</span>
+      </div>
+      <div class="network-task-meta">
+        <span>${esc(opsStr(schedule.cadence || "weekly"))}${schedule.time ? ` at ${esc(opsStr(schedule.time))}` : ""}</span>
+        <span>${esc(opsBusinessName(opsStr(schedule.businessId)))}</span>
+        ${expert ? `<span>${esc(opsStr(expert.name))}</span>` : ""}
+        <span>Next: ${nextRun ? esc(formatNetworkTime(nextRun)) : "not set"}</span>
+      </div>
+      ${schedule.instructions ? `<div class="network-task-instructions">${esc(opsStr(schedule.instructions))}</div>` : ""}
+      <div class="ops-actions">
+        <button class="btn sm primary" data-ops-schedule-run="${esc(opsStr(schedule.id))}">Run Now</button>
+        <button class="btn sm" data-ops-schedule-toggle="${esc(opsStr(schedule.id))}">${enabled ? "Pause" : "Enable"}</button>
+        <button class="btn sm" data-ops-schedule-edit="${esc(opsStr(schedule.id))}">Edit</button>
+        <button class="btn sm danger" data-ops-schedule-delete="${esc(opsStr(schedule.id))}">Delete</button>
+      </div>
+    </article>`;
+}
+
+function renderOpsSchedules(): string {
+  const schedules = [...opsFiltered("schedules", false)].sort(
+    (a, b) => (opsMs(a.nextRunMs) || Infinity) - (opsMs(b.nextRunMs) || Infinity)
+  );
+  return `
+    <div class="card network-section">
+      <h2>Schedules</h2>
+      <p>Recurring operations work. “Run Now” records a run and advances the next run; schedules do not execute by themselves while the app is closed.</p>
+      <div class="ops-actions"><button class="btn sm primary" id="btn-ops-schedule-new">+ New Schedule</button></div>
+    </div>
+    ${schedules.length ? schedules.map(renderOpsScheduleCard).join("") :
+      `<div class="empty-state" style="margin-top:12px">No schedules for this business yet.</div>`}`;
+}
+
+function renderOpsTasks(): string {
+  const totals = opsProjectTaskTotals();
+  const records = [...opsFiltered("records")].sort((a, b) => opsRecordMs(b) - opsRecordMs(a));
+  const percent = totals.total ? Math.round((totals.done / totals.total) * 100) : 0;
+  return `
+    <div class="ops-grid">
+      ${opsStat("Pending", String(totals.pending))}
+      ${opsStat("Running", String(totals.running))}
+      ${opsStat("Done", String(totals.done), `${percent}% complete`)}
+      ${opsStat("Failed", String(totals.failed))}
+      ${opsStat("Blocked", String(totals.blocked))}
+      ${opsStat("Records", String(records.length))}
+    </div>
+    ${opsProgressBar(percent)}
+    <div class="card network-section">
+      <h2>Task Board</h2>
+      <p>Counts come from your Muse Network projects. Open Projects for the full board, or track standalone operations records here.</p>
+      <div class="ops-actions">
+        <button class="btn sm primary" data-ops-goto="projects">Open Projects</button>
+        <button class="btn sm" id="btn-ops-record-new">+ Add Record</button>
+      </div>
+      ${networkProjects.length ? networkProjects.map((project) => `
+        <div class="ops-row">
+          <span class="ops-row-main"><strong>${esc(project.name || "Untitled project")}</strong>
+            <span class="ops-muted"> · ${esc(networkTaskCountsText(project.taskCounts))}</span></span>
+          ${networkStatusChip(project.status)}
+        </div>`).join("") : `<p style="margin-bottom:0">No projects loaded yet. Open Projects and refresh.</p>`}
+    </div>
+    <div class="card network-section">
+      <h2>Operations Records</h2>
+      ${records.length ? records.slice(0, 40).map((record) => {
+        const status = opsStr(record.status || "open");
+        const done = ["done", "completed", "complete"].includes(status.toLowerCase());
+        return `<div class="ops-row">
+          <span class="ops-row-main"><strong>${esc(opsStr(record.title || record.name || "Record"))}</strong>
+            <span class="ops-muted"> · ${esc(status)}${opsRecordMs(record) ? ` · ${esc(formatNetworkTime(opsRecordMs(record)))}` : ""}</span></span>
+          ${done ? "" : `<button class="btn sm" data-ops-record-done="${esc(opsStr(record.id))}">Done</button>`}
+          <button class="btn sm danger" data-ops-record-delete="${esc(opsStr(record.id))}">Delete</button>
+        </div>`;
+      }).join("") : `<p style="margin-bottom:0">No records in this view. Instructions and schedule runs are recorded here.</p>`}
+    </div>`;
+}
+
+function opsChiefExpert(): OpsRecord | null {
+  const experts = opsArr(ensureOpsState().experts);
+  return (
+    experts.find((e) => /chief/i.test(`${opsStr(e.title)} ${opsStr(e.name)}`)) ||
+    null
+  );
+}
+
+function renderOpsChief(): string {
+  const chief = opsChiefExpert();
+  const pending = opsFiltered("decisions").filter((d) => opsStr(d.status) === "pending");
+  const due = opsDueSchedules();
+  const workflows = opsFiltered("workflows", false);
+  const triggers = opsFiltered("triggers", false);
+  const templates = opsTemplates("workflow");
+  return `
+    <div class="card network-section">
+      <h2>Chief of Staff</h2>
+      ${chief ? `
+        <p><strong>${esc(opsStr(chief.name))}</strong> · ${esc(opsStr(chief.title || "Chief of Staff"))} ·
+          ${opsExpertPaused(chief) ? "paused" : "active"} · ${opsCompletionPercent(chief)}% complete</p>
+        ${chief.responsibility ? `<p>${esc(opsStr(chief.responsibility))}</p>` : ""}
+        <div class="ops-actions">
+          <button class="btn sm primary" data-ops-instruct="${esc(opsStr(chief.id))}" ${opsExpertPaused(chief) ? "disabled" : ""}>Give Instruction</button>
+          <button class="btn sm" data-ops-expert-pause="${esc(opsStr(chief.id))}">${opsExpertPaused(chief) ? "Resume" : "Pause"}</button>
+        </div>` : `
+        <p>No Chief of Staff yet. Add one to coordinate the team and prepare decision briefs.</p>
+        <div class="ops-actions"><button class="btn sm primary" id="btn-ops-chief-add">+ Add Chief of Staff</button></div>`}
+      <p style="margin-top:12px">${pending.length} decision(s) pending · ${due.length} schedule(s) due ·
+        health ${esc(opsHealthInfo().label)}.</p>
+      <div class="ops-actions">
+        <button class="btn sm" data-ops-goto="decisions">Review Decisions</button>
+        <button class="btn sm" data-ops-goto="schedules">Review Schedules</button>
+        <button class="btn sm" data-ops-goto="reports">Reports</button>
+      </div>
+    </div>
+    <div class="card network-section">
+      <h2>Workflows</h2>
+      ${templates.length ? `
+        <div class="network-editor-label">Workflow templates</div>
+        <div class="ops-actions">${templates.map((template, index) =>
+          `<button class="btn sm" data-ops-workflow-template="${index}">+ ${esc(opsTemplateName(template))}</button>`
+        ).join("")}</div>` : `<p>No workflow templates are available in this build.</p>`}
+      <div class="ops-actions" style="margin-top:10px">
+        <button class="btn sm" id="btn-ops-workflow-new">+ Custom Workflow</button>
+      </div>
+      ${workflows.length ? workflows.map((workflow) => `
+        <div class="ops-row">
+          <span class="ops-row-main"><strong>${esc(opsStr(workflow.name || workflow.title || "Workflow"))}</strong>
+            <span class="ops-muted"> · ${Array.isArray(workflow.steps) ? workflow.steps.length : 0} step(s)${workflow.description ? ` · ${esc(opsStr(workflow.description))}` : ""}</span></span>
+          <button class="btn sm danger" data-ops-workflow-delete="${esc(opsStr(workflow.id))}">Delete</button>
+        </div>`).join("") : `<p style="margin-bottom:0">No workflows saved yet.</p>`}
+    </div>
+    <div class="card network-section">
+      <h2>Triggers</h2>
+      <p>Saved trigger rules for operations follow-ups. They are stored on this device and do not fire while the app is closed.</p>
+      <div class="ops-actions"><button class="btn sm" id="btn-ops-trigger-new">+ Add Trigger</button></div>
+      ${triggers.length ? triggers.map((trigger) => `
+        <div class="ops-row">
+          <span class="ops-row-main"><strong>${esc(opsStr(trigger.name || trigger.title || "Trigger"))}</strong>
+            <span class="ops-muted"> · ${esc(opsStr(trigger.event || ""))}${trigger.action ? ` → ${esc(opsStr(trigger.action))}` : ""} · ${trigger.enabled === false ? "disabled" : "enabled"}</span></span>
+          <button class="btn sm danger" data-ops-trigger-delete="${esc(opsStr(trigger.id))}">Delete</button>
+        </div>`).join("") : `<p style="margin-bottom:0">No triggers saved yet.</p>`}
+    </div>`;
+}
+
+function opsBuildLocalReport(): string {
+  const state = ensureOpsState();
+  const totals = opsProjectTaskTotals();
+  const decisions = opsFiltered("decisions");
+  const decided = decisions.filter((d) => opsStr(d.status) !== "pending");
+  const approval = decided.length
+    ? Math.round((decided.filter((d) => opsStr(d.status) === "approved").length / decided.length) * 100)
+    : 0;
+  const completion = totals.total ? Math.round((totals.done / totals.total) * 100) : 0;
+  const lines = [
+    "# Muse Network operations report",
+    "",
+    `Generated: ${new Date().toLocaleString()}`,
+    `Business: ${opsBusinessFilter ? opsBusinessName(opsBusinessFilter) : "All businesses"}`,
+    `Date range: ${opsDatePreset}`,
+    `Health: ${opsHealthInfo().label}`,
+    `Kill switch: ${state.settings.killSwitch ? "ON" : "off"} · Autonomy: ${opsStr(state.settings.autonomy)}`,
+    "",
+    `## Tasks`,
+    `${totals.done}/${totals.total} done (${completion}%) · ${totals.running} running · ${totals.failed} failed · ${totals.blocked} blocked`,
+    "",
+    "## Experts",
+    ...opsExpertsFiltered().map((e) =>
+      `- ${opsStr(e.name)} (${opsStr(e.role)}) — ${opsCompletionPercent(e)}%${opsExpertPaused(e) ? " [paused]" : ""}`
+    ),
+    "",
+    "## Decisions",
+    `${decisions.filter((d) => opsStr(d.status) === "pending").length} pending · approval ${approval}%`,
+    ...decisions.map((d) => `- [${opsStr(d.status)}] ${opsStr(d.title)}`),
+    "",
+    "## Schedules",
+    ...opsFiltered("schedules", false).map((s) =>
+      `- ${opsStr(s.title)} (${opsStr(s.cadence)}), next ${opsMs(s.nextRunMs) ? formatNetworkTime(opsMs(s.nextRunMs)) : "not set"}${s.enabled === false ? " [paused]" : ""}`
+    ),
+    "",
+    "## KPIs",
+    ...opsFiltered("kpis", false).map((k) =>
+      `- ${opsStr(k.name)}: ${opsStr(k.current)}${k.target !== undefined && k.target !== "" ? ` / ${opsStr(k.target)}` : ""}${k.unit ? ` ${opsStr(k.unit)}` : ""}`
+    ),
+  ];
+  return lines.join("\n");
+}
+
+function opsGenerateReport(): string {
+  const state = ensureOpsState();
+  const { fromMs, toMs } = opsDateRange();
+  const fromApi = opsTry(() => opsApi.exportOpsReport?.(state, fromMs, toMs, "md"));
+  if (typeof fromApi === "string" && fromApi.trim()) return fromApi;
+  return opsBuildLocalReport();
+}
+
+function renderOpsReports(): string {
+  const totals = opsProjectTaskTotals();
+  const completion = totals.total ? Math.round((totals.done / totals.total) * 100) : 0;
+  const decisions = opsFiltered("decisions");
+  const decided = decisions.filter((d) => opsStr(d.status) !== "pending");
+  const approval = decided.length
+    ? Math.round((decided.filter((d) => opsStr(d.status) === "approved").length / decided.length) * 100)
+    : 0;
+  const kpis = opsFiltered("kpis", false);
+  const experts = opsExpertsFiltered();
+  return `
+    <div class="ops-grid">
+      ${opsStat("Task completion", `${completion}%`, `${totals.done}/${totals.total} done`)}
+      ${opsStat("Decision approval", `${approval}%`, `${decided.length} decided`)}
+      ${opsStat("Health", opsHealthInfo().label)}
+      ${opsStat("Experts", String(experts.length), `${experts.filter((e) => opsExpertPaused(e)).length} paused`)}
+    </div>
+    ${opsProgressBar(completion)}
+    <div class="card network-section">
+      <h2>Reports</h2>
+      <p>Generate an operations report for the current business and date view, then download or copy it.</p>
+      <div class="ops-actions">
+        <button class="btn sm primary" id="btn-ops-report-generate">Generate Report</button>
+        <button class="btn sm" id="btn-ops-report-download" ${opsReportText ? "" : "disabled"}>Download</button>
+        <button class="btn sm" id="btn-ops-report-copy" ${opsReportText ? "" : "disabled"}>Copy</button>
+      </div>
+      ${opsReportText ? `<div class="network-result" style="margin-top:12px">${esc(opsReportText)}</div>` : ""}
+    </div>
+    <div class="card network-section">
+      <h2>KPIs</h2>
+      <div class="ops-actions"><button class="btn sm" id="btn-ops-kpi-new">+ Add KPI</button></div>
+      ${kpis.length ? kpis.map((kpi) => {
+        const value = Number(kpi.current) || 0;
+        const target = Number(kpi.target) || 0;
+        const percent = target > 0 ? Math.round((value / target) * 100) : 0;
+        return `<div class="ops-row">
+          <span class="ops-row-main"><strong>${esc(opsStr(kpi.name || "KPI"))}</strong>
+            <span class="ops-muted"> · ${esc(opsStr(kpi.current))}${target ? ` / ${esc(opsStr(kpi.target))} (${percent}%)` : ""}${kpi.unit ? ` ${esc(opsStr(kpi.unit))}` : ""}</span></span>
+          <button class="btn sm danger" data-ops-kpi-delete="${esc(opsStr(kpi.id))}">Delete</button>
+        </div>${target ? opsProgressBar(percent) : ""}`;
+      }).join("") : `<p style="margin-bottom:0">No KPIs yet for this business.</p>`}
+    </div>
+    <div class="card network-section">
+      <h2>Expert Completion</h2>
+      ${experts.length ? experts.map((expert) => `
+        <div class="ops-row"><span class="ops-row-main">${esc(opsStr(expert.name))}</span>
+          <span>${opsCompletionPercent(expert)}%</span></div>
+        ${opsProgressBar(opsCompletionPercent(expert))}`).join("") :
+        `<p style="margin-bottom:0">No experts in this view.</p>`}
+    </div>`;
+}
+
+function renderOpsUpdates(): string {
+  const updates = [...opsFiltered("updates")].sort((a, b) => opsRecordMs(b) - opsRecordMs(a));
+  return `
+    <div class="card network-section">
+      <h2>Updates</h2>
+      <p>Business updates and announcements for the team.</p>
+      <div class="ops-actions"><button class="btn sm primary" id="btn-ops-update-new">+ New Update</button></div>
+    </div>
+    ${updates.length ? updates.map((update) => `
+      <article class="network-task-card" style="margin-top:10px">
+        <div class="network-task-head">
+          <div class="network-task-title">${esc(opsStr(update.title || update.name || "Update"))}</div>
+          <span class="ops-muted">${opsRecordMs(update) ? esc(formatNetworkTime(opsRecordMs(update))) : ""}</span>
+        </div>
+        ${update.body || update.detail ? `<div class="network-task-instructions">${esc(opsStr(update.body || update.detail))}</div>` : ""}
+        <div class="ops-actions">
+          <button class="btn sm danger" data-ops-update-delete="${esc(opsStr(update.id))}">Delete</button>
+        </div>
+      </article>`).join("") :
+      `<div class="empty-state" style="margin-top:12px">No updates in this business / date view.</div>`}`;
+}
+
+function renderOpsAuditRow(entry: OpsRecord): string {
+  return `<div class="network-activity-row">
+    <span class="network-activity-time">${opsRecordMs(entry) ? esc(formatNetworkTime(opsRecordMs(entry))) : ""}</span>
+    <span>${esc(opsStr(entry.action || entry.message || "Activity"))}${entry.detail ? ` — ${esc(opsStr(entry.detail))}` : ""}${entry.actor ? ` <span class="ops-muted">(${esc(opsStr(entry.actor))})</span>` : ""}</span>
+  </div>`;
+}
+
+function renderOpsActivity(): string {
+  const audit = [...opsFiltered("audit")].sort((a, b) => opsRecordMs(b) - opsRecordMs(a));
+  return `
+    <div class="card network-section">
+      <h2>Activity</h2>
+      <p>Operations audit trail on this device, newest first.</p>
+      <div class="ops-actions"><button class="btn sm danger" id="btn-ops-audit-clear">Clear Activity</button></div>
+      <div class="network-activity-list" style="margin-top:12px">
+        ${audit.length ? audit.slice(0, 100).map(renderOpsAuditRow).join("") :
+          `<p style="margin-bottom:0">No activity in this date view.</p>`}
+      </div>
+    </div>`;
+}
+
+function renderOpsStatus(): string {
+  const state = ensureOpsState();
+  const accounts = snapshot?.accounts || [];
+  const totals = opsProjectTaskTotals();
+  return `
+    <div class="ops-grid">
+      ${opsStat("Health", opsHealthInfo().label)}
+      ${opsStat("Accounts signed in", `${accounts.filter((a) => a.authState === "authenticated").length}/${accounts.length}`)}
+      ${opsStat("Accounts working", String(accounts.filter((a) => a.botState === "working").length))}
+      ${opsStat("Projects running", String(networkProjects.filter((p) => p.status === "running").length))}
+      ${opsStat("Tasks running", String(totals.running))}
+      ${opsStat("Kill switch", state.settings.killSwitch ? "ON" : "Off", opsStr(state.settings.autonomy))}
+    </div>
+    <div class="card network-section">
+      <h2>Status</h2>
+      <div class="ops-row"><span class="ops-row-main">Computer connection</span>
+        <span>${transportStatus.connected ? (transportStatus.hostOnline ? "Online" : "Connected, host offline") : "Not connected"}</span></div>
+      <div class="ops-row"><span class="ops-row-main">Desktop</span>
+        <span>${esc(snapshot?.hostName || "-")}${snapshot?.appVersion ? ` · v${esc(snapshot.appVersion)}` : ""}</span></div>
+      <div class="ops-row"><span class="ops-row-main">Pending decisions</span>
+        <span>${opsFiltered("decisions").filter((d) => opsStr(d.status) === "pending").length}</span></div>
+      <div class="ops-row"><span class="ops-row-main">Due schedules</span><span>${opsDueSchedules().length}</span></div>
+      <div class="ops-row"><span class="ops-row-main">Operations storage</span><span>This device (${esc(OPS_STORAGE_KEY)})</span></div>
+      <div class="ops-actions" style="margin-top:12px">
+        <button class="btn sm" data-ops-goto="projects">Projects</button>
+        <button class="btn sm" data-ops-goto="settings">Settings</button>
+      </div>
+    </div>`;
+}
+
+function renderOpsSettings(): string {
+  const state = ensureOpsState();
+  const autonomy = opsStr(state.settings.autonomy || "manual");
+  return `
+    <div class="card network-section">
+      <h2>Settings</h2>
+      <div class="ops-row">
+        <span class="ops-row-main"><strong>Kill switch</strong>
+          <span class="ops-muted"> · blocks new instructions</span></span>
+        <button class="btn sm ${state.settings.killSwitch ? "primary" : "danger"}" id="btn-ops-kill-toggle">
+          ${state.settings.killSwitch ? "Turn Off" : "Turn On"}</button>
+      </div>
+      <div class="network-editor-label" style="margin-top:14px">Autonomy</div>
+      <div class="ops-actions">
+        ${["off", "manual", "autopilot"].map((level) => `
+          <button class="btn sm ${autonomy === level ? "primary" : ""}" data-ops-autonomy="${level}">
+            ${esc(level.charAt(0).toUpperCase() + level.slice(1))}</button>`).join("")}
+      </div>
+      <p style="margin-top:10px">Off saves instruction projects without running them. Manual asks before running. Autopilot runs them straight away. Permission approvals in Muse still need your tap.</p>
+      <div class="ops-row">
+        <span class="ops-row-main"><strong>Notifications</strong></span>
+        <button class="btn sm" id="btn-ops-notifications">${state.settings.notifications === false ? "Turn On" : "Turn Off"}</button>
+      </div>
+      <div class="network-editor-label" style="margin-top:14px">Missed schedules</div>
+      <div class="ops-actions">
+        ${["run", "skip"].map((policy) => `
+          <button class="btn sm ${opsStr(state.settings.missedPolicy || "skip") === policy ? "primary" : ""}" data-ops-missed="${policy}">
+            ${policy === "run" ? "Run when back" : "Skip missed"}</button>`).join("")}
+      </div>
+    </div>
+    <div class="card network-section">
+      <h2>Businesses</h2>
+      <div class="ops-actions"><button class="btn sm primary" id="btn-ops-add-business-2">+ Business</button></div>
+      ${state.businesses.map((business: OpsRecord) => `
+        <div class="ops-row">
+          <span class="ops-row-main"><strong>${esc(opsStr(business.name || "Business"))}</strong></span>
+          <button class="btn sm" data-ops-business-rename="${esc(opsStr(business.id))}">Rename</button>
+          <button class="btn sm danger" data-ops-business-delete="${esc(opsStr(business.id))}"
+            ${state.businesses.length <= 1 ? "disabled" : ""}>Delete</button>
+        </div>`).join("")}
+    </div>
+    <div class="card network-section">
+      <h2>Backup</h2>
+      <p>Export or import all operations data (businesses, experts, schedules, decisions, records, KPIs, updates, workflows, triggers, audit and settings) as JSON.</p>
+      <div class="ops-actions">
+        <button class="btn sm primary" id="btn-ops-backup-export">Export Backup</button>
+        <button class="btn sm" id="btn-ops-backup-copy">Copy Backup</button>
+        <button class="btn sm" id="btn-ops-backup-import-file">Import File</button>
+        <button class="btn sm" id="btn-ops-backup-import-paste">Import Paste</button>
+        <button class="btn sm danger" id="btn-ops-reset">Reset Operations</button>
+      </div>
+      <input id="ops-backup-file" type="file" accept="application/json,.json" hidden />
+    </div>`;
+}
+
+// ---- Operations actions ----
+function opsFind(key: string, id: string): OpsRecord | null {
+  return opsArr(ensureOpsState()[key]).find((r) => opsStr(r.id) === id) || null;
+}
+
+function opsRemove(key: string, id: string, audit: string): void {
+  const state = ensureOpsState();
+  state[key] = opsArr(state[key]).filter((r) => opsStr(r.id) !== id);
+  saveOps(audit);
+}
+
+function opsAddBusiness(): void {
+  const name = opsAsk("Business name");
+  if (!name) return;
+  const state = ensureOpsState();
+  const business: OpsRecord = {
+    id: newNetworkId(), name, logo: "", createdAtMs: Date.now(),
+  };
+  state.businesses = [...state.businesses, business];
+  opsBusinessFilter = opsStr(business.id);
+  saveOps(`Business added: ${name}`);
+  showToast(`Business “${name}” added.`, 4000);
+}
+
+function opsSignedInAccounts(): MobileAccount[] {
+  return (snapshot?.accounts || []).filter((a) => a.authState === "authenticated");
+}
+
+function opsPickAccountId(current: string): string | null {
+  const accounts = snapshot?.accounts || [];
+  if (!accounts.length) return current;
+  const list = accounts
+    .map((a, i) => `${i + 1}. ${a.alias}${a.authState === "authenticated" ? "" : " (signed out)"}`)
+    .join("\n");
+  const answer = opsAsk(
+    `Assign account (number, 0 = unassign, blank = keep current):\n${list}`,
+    ""
+  );
+  if (answer === null || answer === "") return current;
+  const index = Number(answer);
+  if (index === 0) return "";
+  if (Number.isInteger(index) && accounts[index - 1]) return accounts[index - 1].id;
+  const byAlias = accounts.find(
+    (a) => a.alias.toLowerCase() === answer.toLowerCase()
+  );
+  return byAlias ? byAlias.id : current;
+}
+
+function opsCreateExpertFromTemplate(template: OpsRecord): void {
+  const state = ensureOpsState();
+  const signedIn = opsSignedInAccounts();
+  const usedAccountIds = new Set(state.experts.map((e: OpsRecord) => opsStr(e.accountId)));
+  const account =
+    signedIn.find((a) => !usedAccountIds.has(a.id)) || signedIn[0] || null;
+  const expert: OpsRecord = {
+    id: newNetworkId(),
+    name: opsStr(template.name || template.title || "Expert"),
+    title: opsStr(template.title || template.name || "Expert"),
+    icon: opsStr(template.icon),
+    accountId: account?.id || "",
+    responsibility: opsStr(template.responsibility || template.description),
+    skillIds: [],
+    department: opsStr(template.department),
+    businessIds: [opsDefaultBusinessId()],
+    shared: false,
+    paused: false,
+    pauseReason: "",
+    pausedAtMs: null,
+    memory: "",
+    permissions: [],
+    role: ["worker", "integrator", "coordinator"].includes(opsStr(template.role))
+      ? opsStr(template.role)
+      : "worker",
+    createdAtMs: Date.now(),
+  };
+  state.experts = [...state.experts, expert];
+  saveOps(`Expert added: ${expert.name}`);
+  showToast(
+    account
+      ? `${expert.name} added and assigned to ${account.alias}.`
+      : `${expert.name} added. Assign an account with Edit.`,
+    5000
+  );
+}
+
+function opsCreateCustomExpert(): void {
+  const name = opsAsk("Expert name");
+  if (!name) return;
+  const title = opsAsk("Expert title / job", name);
+  if (title === null) return;
+  const responsibility = opsAsk("Responsibility", "");
+  if (responsibility === null) return;
+  const department = opsAsk("Department (optional)", "");
+  if (department === null) return;
+  opsCreateExpertFromTemplate({
+    name, title: title || name, responsibility, department, role: "worker",
+  });
+}
+
+function opsEditExpert(expertId: string): void {
+  const expert = opsFind("experts", expertId);
+  if (!expert) return;
+  const name = opsAsk("Expert name", opsStr(expert.name));
+  if (!name) return;
+  const title = opsAsk("Expert title / job", opsStr(expert.title || expert.name));
+  if (title === null) return;
+  const responsibility = opsAsk("Responsibility", opsStr(expert.responsibility));
+  if (responsibility === null) return;
+  const department = opsAsk("Department", opsStr(expert.department));
+  if (department === null) return;
+  const accountId = opsPickAccountId(opsStr(expert.accountId));
+  if (accountId === null) return;
+  const shared = window.confirm(
+    "Make this expert shared across all businesses?\nOK = shared, Cancel = only its current business."
+  );
+  Object.assign(expert, {
+    name, title: title || name, responsibility, department, accountId, shared,
+    businessIds: shared ? opsArr(expert.businessIds) : [opsDefaultBusinessId()],
+  });
+  saveOps(`Expert updated: ${name}`);
+}
+
+function opsToggleExpertPause(expertId: string): void {
+  const expert = opsFind("experts", expertId);
+  if (!expert) return;
+  if (opsExpertPaused(expert)) {
+    expert.paused = false;
+    expert.pauseReason = "";
+    expert.pausedAtMs = null;
+    saveOps(`Expert resumed: ${opsStr(expert.name)}`);
+  } else {
+    const reason = opsAsk(`Pause ${opsStr(expert.name)} — reason (optional)`, "");
+    if (reason === null) return;
+    expert.paused = true;
+    expert.pauseReason = reason;
+    expert.pausedAtMs = Date.now();
+    saveOps(`Expert paused: ${opsStr(expert.name)}${reason ? ` (${reason})` : ""}`);
+  }
+}
+
+async function opsGiveInstruction(
+  expertId: string,
+  presetInstruction = ""
+): Promise<void> {
+  const state = ensureOpsState();
+  const expert = opsFind("experts", expertId);
+  if (!expert) return;
+  if (state.settings.killSwitch) {
+    showToast("Kill switch is ON. Turn it off in Settings before giving instructions.", 6000);
+    return;
+  }
+  if (opsExpertPaused(expert)) {
+    showToast(`${opsStr(expert.name)} is paused. Resume them first.`, 5000);
+    return;
+  }
+  const instruction =
+    presetInstruction || opsAsk(`Instruction for ${opsStr(expert.name)}`);
+  if (!instruction) return;
+  const defaultTitle = instruction.split("\n")[0].slice(0, 80);
+  const title = presetInstruction
+    ? defaultTitle
+    : opsAsk("Project name", defaultTitle);
+  if (!title) return;
+
+  const signedIn = opsSignedInAccounts();
+  const expertAccount =
+    signedIn.find((a) => a.id === opsStr(expert.accountId)) || signedIn[0] || null;
+  const businessId =
+    (Array.isArray(expert.businessIds) ? opsStr(expert.businessIds[0]) : "") ||
+    opsDefaultBusinessId();
+  const record: OpsRecord = {
+    id: newNetworkId(),
+    taskId: "",
+    projectId: "",
+    title,
+    expertId: opsStr(expert.id),
+    accountId: expertAccount?.id || opsStr(expert.accountId),
+    businessId,
+    status: "pending",
+    createdAtMs: Date.now(),
+    completedAtMs: null,
+    priority: "normal",
+    dueAtMs: null,
+    acceptance: "",
+    attachments: [],
+    resultFile: "",
+  };
+  state.records = [...state.records, record];
+
+  if (!transport || !expertAccount) {
+    saveOps(`Instruction queued locally for ${opsStr(expert.name)}: ${title}`);
+    showToast(
+      !transport
+        ? "Saved locally. Connect to your computer to create and run the project."
+        : "Saved locally. Sign in an account first, then give the instruction again to run it.",
+      7000
+    );
+    return;
+  }
+  if (networkBusyAction) {
+    saveOps(`Instruction queued locally for ${opsStr(expert.name)}: ${title}`);
+    showToast("Another Network action is in progress; instruction saved locally.", 6000);
+    return;
+  }
+
+  const chief = opsChiefExpert();
+  const integratorAccount =
+    signedIn.find(
+      (a) => a.id !== expertAccount.id && chief && a.id === opsStr(chief.accountId)
+    ) ||
+    signedIn.find((a) => a.id !== expertAccount.id) ||
+    null;
+  const now = Date.now();
+  const mainTaskId = newNetworkId();
+  const members: NetworkMember[] = [
+    {
+      accountId: expertAccount.id,
+      alias: expertAccount.alias,
+      responsibility: `${opsStr(expert.name)} (${opsStr(expert.title || "Expert")}): ${opsStr(expert.responsibility)}`,
+      role: integratorAccount ? "worker" : "coordinator",
+      skillIds: Array.isArray(expert.skillIds) ? expert.skillIds.map(String) : [],
+    },
+  ];
+  const tasks: NetworkTask[] = [
+    {
+      id: mainTaskId,
+      title,
+      instructions:
+        `You are ${opsStr(expert.name)}, ${opsStr(expert.title || "expert")} for ${opsBusinessName(businessId)}.\n` +
+        `Responsibility: ${opsStr(expert.responsibility)}\n\nInstruction:\n${instruction}`,
+      assigneeAccountId: expertAccount.id,
+      dependsOn: [],
+      status: "pending",
+      result: "",
+      error: "",
+      skillIds: [],
+    },
+  ];
+  if (integratorAccount) {
+    members.push({
+      accountId: integratorAccount.id,
+      alias: integratorAccount.alias,
+      responsibility: chief && integratorAccount.id === opsStr(chief.accountId)
+        ? "Chief of Staff: integrate the expert's work into the final result."
+        : "Integrator: combine the expert's work into the final result.",
+      role: "integrator",
+      skillIds: [],
+    });
+    tasks.push({
+      id: newNetworkId(),
+      title: `Integrate: ${title}`,
+      instructions:
+        "Review the expert's completed work, fix gaps, and produce the final, ready-to-use result.",
+      assigneeAccountId: integratorAccount.id,
+      dependsOn: [mainTaskId],
+      status: "pending",
+      result: "",
+      error: "",
+      skillIds: [],
+    });
+  }
+  const project: NetworkProject = {
+    id: newNetworkId(),
+    name: title,
+    goal: instruction,
+    status: "draft",
+    members,
+    tasks,
+    finalResult: "",
+    activityLog: [],
+    createdAtMs: now,
+    updatedAtMs: now,
+  };
+
+  networkBusyAction = "save";
+  renderNetworkIfVisible();
+  try {
+    const data = await transport.rpc<unknown>(
+      "relay.networkSave",
+      { project },
+      30000
+    );
+    const saved = normalizeNetworkProject(data) || project;
+    record.projectId = saved.id;
+    record.taskId = mainTaskId;
+    applyNetworkProject(saved);
+    const autonomy = opsStr(state.settings.autonomy || "manual");
+    let shouldRun = autonomy === "autopilot";
+    if (autonomy === "manual") {
+      shouldRun = window.confirm(
+        `Project “${saved.name}” saved on your computer. Run it now?`
+      );
+    }
+    if (shouldRun) {
+      const runData = await transport.rpc<unknown>(
+        "relay.networkRun",
+        { projectId: saved.id },
+        60000
+      );
+      const running = normalizeNetworkProject(runData);
+      if (running) applyNetworkProject(running);
+      record.status = "running";
+      showToast(`Instruction sent — “${saved.name}” is running on your computer.`, 6000);
+    } else {
+      showToast(`Project “${saved.name}” saved. Open it and tap Run when ready.`, 6000);
+    }
+    saveOps(
+      `Instruction given to ${opsStr(expert.name)}: ${title}`,
+      false
+    );
+    viewMode = "network_project";
+    render(false);
+    syncNetworkPolling();
+    void fetchNetworkList(false);
+  } catch (e) {
+    record.status = "blocked";
+    saveOps(`Instruction failed to reach computer for ${opsStr(expert.name)}: ${title}`, false);
+    toastNetworkError(e, "Could not create the instruction project on your computer.");
+    renderNetworkIfVisible();
+  } finally {
+    if (networkBusyAction === "save") networkBusyAction = "";
+  }
+}
+
+function opsNewDecision(): void {
+  const title = opsAsk("Decision title");
+  if (!title) return;
+  const detail = opsAsk("Detail (optional)", "");
+  if (detail === null) return;
+  const recommendation = opsAsk("Recommendation (optional)", "");
+  if (recommendation === null) return;
+  const state = ensureOpsState();
+  state.decisions = [
+    ...state.decisions,
+    {
+      id: newNetworkId(), title, detail, options: [], recommendation,
+      expertId: "", businessId: opsDefaultBusinessId(), status: "pending",
+      exactPreview: "", createdAtMs: Date.now(), decidedAtMs: null,
+      expiresAtMs: null,
+    },
+  ];
+  saveOps(`Decision requested: ${title}`);
+}
+
+function opsDecide(decisionId: string, status: "approved" | "rejected"): void {
+  const decision = opsFind("decisions", decisionId);
+  if (!decision) return;
+  decision.status = status;
+  decision.decidedAtMs = Date.now();
+  saveOps(`Decision ${status}: ${opsStr(decision.title)}`);
+}
+
+function opsAskCadence(current = "weekly"): string | null {
+  const answer = opsAsk("Cadence: daily, weekly, or once", current);
+  if (answer === null) return null;
+  const cadence = answer.toLowerCase();
+  return ["daily", "weekly", "once"].includes(cadence) ? cadence : "weekly";
+}
+
+function opsNewSchedule(): void {
+  const title = opsAsk("Schedule title");
+  if (!title) return;
+  const instructions = opsAsk("Instructions (optional)", "");
+  if (instructions === null) return;
+  const cadence = opsAskCadence();
+  if (!cadence) return;
+  const time = opsAsk("Time of day (HH:MM, 24-hour)", "09:00");
+  if (time === null) return;
+  let weekday: number | null = null;
+  if (cadence === "weekly") {
+    const day = opsAsk("Weekday (0=Sunday … 6=Saturday)", String(new Date().getDay()));
+    if (day === null) return;
+    const parsed = Number(day);
+    weekday = Number.isInteger(parsed) && parsed >= 0 && parsed <= 6
+      ? parsed
+      : new Date().getDay();
+  }
+  const expertName = opsAsk("Expert name (optional, blank = none)", "");
+  if (expertName === null) return;
+  const state = ensureOpsState();
+  const expert = state.experts.find(
+    (e: OpsRecord) => opsStr(e.name).toLowerCase() === expertName.toLowerCase()
+  );
+  const schedule: OpsRecord = {
+    id: newNetworkId(), title, instructions,
+    expertId: expert ? opsStr(expert.id) : "",
+    businessId: opsDefaultBusinessId(), cadence,
+    time: /^\d{1,2}:\d{2}$/.test(time) ? time : "09:00",
+    weekday, timezone: "", enabled: true,
+    lastRunMs: null, nextRunMs: null, lastResult: "",
+    missedPolicy: opsStr(state.settings.missedPolicy || "skip"),
+  };
+  schedule.nextRunMs = opsComputeNextRun(schedule) || null;
+  state.schedules = [...state.schedules, schedule];
+  saveOps(`Schedule added: ${title} (${cadence})`);
+}
+
+function opsEditSchedule(scheduleId: string): void {
+  const schedule = opsFind("schedules", scheduleId);
+  if (!schedule) return;
+  const title = opsAsk("Schedule title", opsStr(schedule.title));
+  if (!title) return;
+  const instructions = opsAsk("Instructions", opsStr(schedule.instructions));
+  if (instructions === null) return;
+  const cadence = opsAskCadence(opsStr(schedule.cadence || "weekly"));
+  if (!cadence) return;
+  const time = opsAsk("Time of day (HH:MM, 24-hour)", opsStr(schedule.time || "09:00"));
+  if (time === null) return;
+  Object.assign(schedule, {
+    title, instructions, cadence,
+    time: /^\d{1,2}:\d{2}$/.test(time) ? time : "09:00",
+    weekday: cadence === "weekly"
+      ? (typeof schedule.weekday === "number" ? schedule.weekday : new Date().getDay())
+      : null,
+  });
+  if (schedule.enabled !== false) schedule.nextRunMs = opsComputeNextRun(schedule) || null;
+  saveOps(`Schedule updated: ${title}`);
+}
+
+function opsToggleSchedule(scheduleId: string): void {
+  const schedule = opsFind("schedules", scheduleId);
+  if (!schedule) return;
+  schedule.enabled = schedule.enabled === false;
+  if (schedule.enabled) schedule.nextRunMs = opsComputeNextRun(schedule) || null;
+  saveOps(
+    `Schedule ${schedule.enabled ? "enabled" : "paused"}: ${opsStr(schedule.title)}`
+  );
+}
+
+function opsRunSchedule(scheduleId: string): void {
+  const schedule = opsFind("schedules", scheduleId);
+  if (!schedule) return;
+  const state = ensureOpsState();
+  schedule.lastRunMs = Date.now();
+  const next = opsComputeNextRun({ ...schedule, nextRunMs: null });
+  schedule.nextRunMs = next > Date.now() ? next : null;
+  if (!schedule.nextRunMs) schedule.enabled = false;
+  state.records = [
+    ...state.records,
+    {
+      id: newNetworkId(), taskId: "", projectId: "",
+      title: opsStr(schedule.title),
+      expertId: opsStr(schedule.expertId), accountId: "",
+      businessId: opsStr(schedule.businessId) || opsDefaultBusinessId(),
+      status: "done", createdAtMs: Date.now(), completedAtMs: Date.now(),
+      priority: "normal", dueAtMs: null, acceptance: "",
+      attachments: [], resultFile: "",
+    },
+  ];
+  saveOps(`Schedule run recorded: ${opsStr(schedule.title)}`);
+  const expertId = opsStr(schedule.expertId);
+  const instructions = opsStr(schedule.instructions);
+  if (
+    expertId && instructions &&
+    window.confirm("Also give these schedule instructions to the assigned expert now?")
+  ) {
+    void opsGiveInstruction(expertId, instructions);
+  } else {
+    showToast("Schedule run recorded and next run advanced.", 4500);
+  }
+}
+
+function opsNewRecord(): void {
+  const title = opsAsk("Record title");
+  if (!title) return;
+  const state = ensureOpsState();
+  state.records = [
+    ...state.records,
+    {
+      id: newNetworkId(), taskId: "", projectId: "", title,
+      expertId: "", accountId: "", businessId: opsDefaultBusinessId(),
+      status: "pending", createdAtMs: Date.now(), completedAtMs: null,
+      priority: "normal", dueAtMs: null, acceptance: "",
+      attachments: [], resultFile: "",
+    },
+  ];
+  saveOps(`Record added: ${title}`);
+}
+
+function opsNewKpi(): void {
+  const name = opsAsk("KPI name");
+  if (!name) return;
+  const current = opsAsk("Current value", "0");
+  if (current === null) return;
+  const target = opsAsk("Target value", "100");
+  if (target === null) return;
+  const unit = opsAsk("Unit (optional, e.g. %, orders)", "");
+  if (unit === null) return;
+  const state = ensureOpsState();
+  state.kpis = [
+    ...state.kpis,
+    {
+      id: newNetworkId(), name,
+      current: Number(current) || 0, target: Number(target) || 0,
+      unit, businessId: opsDefaultBusinessId(),
+    },
+  ];
+  saveOps(`KPI added: ${name}`);
+}
+
+function opsNewUpdate(): void {
+  const title = opsAsk("Update title");
+  if (!title) return;
+  const body = opsAsk("Update body", "");
+  if (body === null) return;
+  const state = ensureOpsState();
+  state.updates = [
+    ...state.updates,
+    { id: newNetworkId(), title, body, atMs: Date.now() },
+  ];
+  saveOps(`Update posted: ${title}`);
+}
+
+function opsAddWorkflow(template: OpsRecord | null): void {
+  let workflow: OpsRecord;
+  if (template) {
+    workflow = {
+      id: newNetworkId(),
+      name: opsTemplateName(template),
+      description: opsStr(template.description),
+      steps: Array.isArray(template.steps) ? template.steps.map(String) : [],
+    };
+  } else {
+    const name = opsAsk("Workflow name");
+    if (!name) return;
+    const description = opsAsk("Description (optional)", "");
+    if (description === null) return;
+    const stepsText = opsAsk("Steps (separate with ; )", "");
+    if (stepsText === null) return;
+    workflow = {
+      id: newNetworkId(), name, description,
+      steps: stepsText.split(";").map((s) => s.trim()).filter(Boolean),
+    };
+  }
+  const state = ensureOpsState();
+  state.workflows = [...state.workflows, workflow];
+  saveOps(`Workflow added: ${opsStr(workflow.name)}`);
+}
+
+function opsNewTrigger(): void {
+  const name = opsAsk("Trigger name");
+  if (!name) return;
+  const event = opsAsk("Event (e.g. task failed, decision pending)", "");
+  if (event === null) return;
+  const action = opsAsk("Action (e.g. notify Chief of Staff)", "");
+  if (action === null) return;
+  const state = ensureOpsState();
+  state.triggers = [
+    ...state.triggers,
+    { id: newNetworkId(), name, event, action, enabled: true },
+  ];
+  saveOps(`Trigger added: ${name}`);
+}
+
+function opsImportBackupText(text: string): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    showToast("That backup is not valid JSON.", 6000);
+    return;
+  }
+  if (
+    !window.confirm(
+      "Import this operations backup? It replaces the operations data on this device."
+    )
+  ) {
+    return;
+  }
+  const normalized = opsTry(() => opsApi.normalizeNetworkOpsState?.(parsed));
+  opsState = opsMergeDefaults(
+    normalized && typeof normalized === "object"
+      ? (normalized as OpsState)
+      : (parsed as OpsState)
+  );
+  opsBusinessFilter = "";
+  saveOps("Operations backup imported");
+  showToast("Operations backup imported.", 5000);
+}
+
+function bindOpsEvents(): void {
+  document.querySelectorAll<HTMLElement>("[data-ops-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.opsTab as OpsTab | undefined;
+      if (!tab) return;
+      opsTab = tab;
+      render(false);
+      if (tab === "projects") void fetchNetworkList(false);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-goto]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.opsGoto as OpsTab | undefined;
+      if (!tab) return;
+      opsTab = tab;
+      render(false);
+      if (tab === "projects") void fetchNetworkList(false);
+    });
+  });
+  document
+    .getElementById("ops-business-filter")
+    ?.addEventListener("change", (ev) => {
+      opsBusinessFilter = (ev.target as HTMLSelectElement).value;
+      renderNetworkPreservingScroll();
+    });
+  document
+    .getElementById("ops-date-preset")
+    ?.addEventListener("change", (ev) => {
+      opsDatePreset = (ev.target as HTMLSelectElement).value;
+      renderNetworkPreservingScroll();
+    });
+  document.getElementById("btn-ops-add-business")?.addEventListener("click", opsAddBusiness);
+  document.getElementById("btn-ops-add-business-2")?.addEventListener("click", opsAddBusiness);
+
+  const search = document.getElementById("ops-expert-search") as HTMLInputElement | null;
+  search?.addEventListener("input", () => {
+    opsExpertQuery = search.value;
+    renderNetworkPreservingScroll();
+    const next = document.getElementById("ops-expert-search") as HTMLInputElement | null;
+    if (next) {
+      next.focus();
+      next.setSelectionRange(next.value.length, next.value.length);
+    }
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-ops-expert-template]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const template = opsTemplates("expert")[Number(btn.dataset.opsExpertTemplate)];
+      if (template) opsCreateExpertFromTemplate(template);
+    });
+  });
+  document.getElementById("btn-ops-expert-new")?.addEventListener("click", opsCreateCustomExpert);
+  document.getElementById("btn-ops-chief-add")?.addEventListener("click", () => {
+    const template =
+      opsTemplates("expert").find((t) => /chief/i.test(opsTemplateName(t))) ||
+      OPS_FALLBACK_EXPERT_TEMPLATES[0];
+    opsCreateExpertFromTemplate(template);
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-instruct]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsInstruct;
+      if (id) void opsGiveInstruction(id);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-expert-pause]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsExpertPause;
+      if (id) opsToggleExpertPause(id);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-expert-edit]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsExpertEdit;
+      if (id) opsEditExpert(id);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-expert-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsExpertDelete;
+      const expert = id ? opsFind("experts", id) : null;
+      if (id && expert && window.confirm(`Delete expert “${opsStr(expert.name)}”?`)) {
+        opsRemove("experts", id, `Expert removed: ${opsStr(expert.name)}`);
+      }
+    });
+  });
+
+  document.getElementById("btn-ops-decision-new")?.addEventListener("click", opsNewDecision);
+  document.querySelectorAll<HTMLElement>("[data-ops-decision-approve]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsDecisionApprove;
+      if (id) opsDecide(id, "approved");
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-decision-reject]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsDecisionReject;
+      if (id) opsDecide(id, "rejected");
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-decision-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsDecisionDelete;
+      if (id) opsRemove("decisions", id, "Decision deleted");
+    });
+  });
+
+  document.getElementById("btn-ops-schedule-new")?.addEventListener("click", opsNewSchedule);
+  document.querySelectorAll<HTMLElement>("[data-ops-schedule-run]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsScheduleRun;
+      if (id) opsRunSchedule(id);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-schedule-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsScheduleToggle;
+      if (id) opsToggleSchedule(id);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-schedule-edit]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsScheduleEdit;
+      if (id) opsEditSchedule(id);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-schedule-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsScheduleDelete;
+      if (id) opsRemove("schedules", id, "Schedule deleted");
+    });
+  });
+
+  document.getElementById("btn-ops-record-new")?.addEventListener("click", opsNewRecord);
+  document.querySelectorAll<HTMLElement>("[data-ops-record-done]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const record = btn.dataset.opsRecordDone
+        ? opsFind("records", btn.dataset.opsRecordDone)
+        : null;
+      if (record) {
+        record.status = "done";
+        record.completedAtMs = Date.now();
+        saveOps(`Record completed: ${opsStr(record.title)}`);
+      }
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-record-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsRecordDelete;
+      if (id) opsRemove("records", id, "Record deleted");
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-ops-workflow-template]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const template = opsTemplates("workflow")[Number(btn.dataset.opsWorkflowTemplate)];
+      if (template) opsAddWorkflow(template);
+    });
+  });
+  document.getElementById("btn-ops-workflow-new")?.addEventListener("click", () => opsAddWorkflow(null));
+  document.querySelectorAll<HTMLElement>("[data-ops-workflow-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsWorkflowDelete;
+      if (id) opsRemove("workflows", id, "Workflow deleted");
+    });
+  });
+  document.getElementById("btn-ops-trigger-new")?.addEventListener("click", opsNewTrigger);
+  document.querySelectorAll<HTMLElement>("[data-ops-trigger-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsTriggerDelete;
+      if (id) opsRemove("triggers", id, "Trigger deleted");
+    });
+  });
+
+  document.getElementById("btn-ops-kpi-new")?.addEventListener("click", opsNewKpi);
+  document.querySelectorAll<HTMLElement>("[data-ops-kpi-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsKpiDelete;
+      if (id) opsRemove("kpis", id, "KPI deleted");
+    });
+  });
+  document.getElementById("btn-ops-update-new")?.addEventListener("click", opsNewUpdate);
+  document.querySelectorAll<HTMLElement>("[data-ops-update-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsUpdateDelete;
+      if (id) opsRemove("updates", id, "Update deleted");
+    });
+  });
+
+  document.getElementById("btn-ops-report-generate")?.addEventListener("click", () => {
+    opsReportText = opsGenerateReport();
+    saveOps("Operations report generated");
+  });
+  document.getElementById("btn-ops-report-download")?.addEventListener("click", () => {
+    if (opsReportText) opsDownload("muse-network-ops-report.md", opsReportText, "text/markdown");
+  });
+  document.getElementById("btn-ops-report-copy")?.addEventListener("click", () => {
+    if (opsReportText) void opsCopy(opsReportText, "Report");
+  });
+
+  document.getElementById("btn-ops-audit-clear")?.addEventListener("click", () => {
+    if (!window.confirm("Clear the operations activity trail?")) return;
+    ensureOpsState().audit = [];
+    saveOps("Activity cleared");
+  });
+
+  document.getElementById("btn-ops-kill-toggle")?.addEventListener("click", () => {
+    const state = ensureOpsState();
+    state.settings.killSwitch = !state.settings.killSwitch;
+    saveOps(state.settings.killSwitch ? "Kill switch turned ON" : "Kill switch turned off");
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-autonomy]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const level = btn.dataset.opsAutonomy;
+      if (!level) return;
+      ensureOpsState().settings.autonomy = level;
+      saveOps(`Autonomy set to ${level}`);
+    });
+  });
+  document.getElementById("btn-ops-notifications")?.addEventListener("click", () => {
+    const state = ensureOpsState();
+    state.settings.notifications = state.settings.notifications === false;
+    saveOps(`Notifications ${state.settings.notifications ? "on" : "off"}`);
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-missed]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const policy = btn.dataset.opsMissed;
+      if (!policy) return;
+      ensureOpsState().settings.missedPolicy = policy;
+      saveOps(`Missed schedule policy set to ${policy}`);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-ops-business-rename]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const business = btn.dataset.opsBusinessRename
+        ? opsFind("businesses", btn.dataset.opsBusinessRename)
+        : null;
+      if (!business) return;
+      const name = opsAsk("Business name", opsStr(business.name));
+      if (!name) return;
+      business.name = name;
+      saveOps(`Business renamed: ${name}`);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-ops-business-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.opsBusinessDelete;
+      const state = ensureOpsState();
+      const business = id ? opsFind("businesses", id) : null;
+      if (!id || !business || state.businesses.length <= 1) return;
+      if (!window.confirm(`Delete business “${opsStr(business.name)}”? Experts and records are kept.`)) return;
+      state.businesses = state.businesses.filter((b: OpsRecord) => opsStr(b.id) !== id);
+      for (const expert of state.experts as OpsRecord[]) {
+        if (Array.isArray(expert.businessIds)) {
+          expert.businessIds = expert.businessIds.filter((b: unknown) => opsStr(b) !== id);
+        }
+      }
+      for (const key of ["schedules", "decisions", "records", "kpis"]) {
+        for (const record of opsArr(state[key])) {
+          if (opsStr(record.businessId) === id) record.businessId = "";
+        }
+      }
+      if (opsBusinessFilter === id) opsBusinessFilter = "";
+      saveOps(`Business deleted: ${opsStr(business.name)}`);
+    });
+  });
+
+  document.getElementById("btn-ops-backup-export")?.addEventListener("click", () => {
+    opsDownload(
+      "muse-network-ops-backup.json",
+      JSON.stringify(ensureOpsState(), null, 2),
+      "application/json"
+    );
+    saveOps("Operations backup exported");
+  });
+  document.getElementById("btn-ops-backup-copy")?.addEventListener("click", () => {
+    void opsCopy(JSON.stringify(ensureOpsState(), null, 2), "Backup");
+  });
+  const fileInput = document.getElementById("ops-backup-file") as HTMLInputElement | null;
+  document.getElementById("btn-ops-backup-import-file")?.addEventListener("click", () => {
+    fileInput?.click();
+  });
+  fileInput?.addEventListener("change", () => {
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    void file.text().then(opsImportBackupText).catch(() => {
+      showToast("Could not read that backup file.", 6000);
+    });
+    fileInput.value = "";
+  });
+  document.getElementById("btn-ops-backup-import-paste")?.addEventListener("click", () => {
+    const text = opsAsk("Paste operations backup JSON");
+    if (text) opsImportBackupText(text);
+  });
+  document.getElementById("btn-ops-reset")?.addEventListener("click", () => {
+    if (!window.confirm("Reset all operations data on this device? This cannot be undone.")) return;
+    opsState = opsDefaultState();
+    opsBusinessFilter = "";
+    opsReportText = "";
+    saveOps("Operations data reset");
+  });
 }
 
 function renderNetworkTaskCard(project: NetworkProject, task: NetworkTask): string {
@@ -4834,6 +6765,7 @@ function applyNetworkSkillPicker(): void {
 }
 
 function bindNetworkEvents(): void {
+  bindOpsEvents();
   document.getElementById("btn-network-new")?.addEventListener("click", openNewNetworkProject);
   document
     .getElementById("btn-network-new-empty")
