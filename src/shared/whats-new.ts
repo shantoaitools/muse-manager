@@ -29,8 +29,8 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
-    version: "1.9.11-custom.1",
-    headline: "What's New in v1.9.11-custom.1",
+    version: "1.9.11.1",
+    headline: "What's New in v1.9.11.1",
     items: [
       { id: "upstream-1911", badge: "UPDATE", title: "Upstream v1.9.11 Merged", desc: "Slim avatar rail, Mobile Relay rich cards and voice dictation, unread reply dots, Android download progress and dark-mode fixes, and Windows GPU compatibility mode — with all Muse Manager customizations preserved and English only.", actionLabel: "Nice" },
       { id: "taskbar-logo-refresh", badge: "BRANDING", title: "New Logo on the Taskbar", desc: "The Windows taskbar, pinned shortcut, Start Menu and Desktop shortcuts refresh to the new Muse Manager logo on update.", actionLabel: "Nice" },

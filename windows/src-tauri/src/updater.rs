@@ -127,9 +127,9 @@ fn build_updater_client(timeout_secs: u64, http1_only: bool, proxy_url: Option<&
   builder.build()
 }
 
-// Version scheme (see UPDATING.md): "<upstream core>-custom.<n>", e.g. 1.9.9-custom.1.
-// The custom revision is a post-release revision of that core, so it sorts AFTER the
-// plain core (1.9.9 < 1.9.9-custom.1 < 1.9.9-custom.2 < 1.9.10). Plain = revision 0.
+// Version scheme (see UPDATING.md): "<upstream core>.<n>", e.g. 1.9.11.1, 1.9.11.2,
+// then 1.9.12.1 on the next upstream core. Ordering: 1.9.11 < 1.9.11.1 < 1.9.11.2
+// < 1.9.12.1. Plain core = revision 0. Legacy "<core>-custom.<n>" still parses.
 // Mirrored in macOS Updater.swift, Android WebDavSync.kt and src/shared/version.ts.
 fn parse_version_parts(raw: &str) -> (Vec<u32>, u32) {
   let cleaned = raw.trim().trim_start_matches(['v', 'V']);
@@ -138,14 +138,15 @@ fn parse_version_parts(raw: &str) -> (Vec<u32>, u32) {
     Some((core, suffix)) => (core, Some(suffix)),
     None => (no_build, None),
   };
-  let core: Vec<u32> = core_str
+  let nums: Vec<u32> = core_str
     .split('.')
     .map(|p| p.trim().parse::<u32>().unwrap_or(0))
     .collect();
-  let revision = suffix
+  let core: Vec<u32> = nums.iter().take(3).copied().collect();
+  let legacy = suffix
     .and_then(|s| s.to_ascii_lowercase().strip_prefix("custom.").map(str::to_string))
-    .and_then(|n| n.parse::<u32>().ok())
-    .unwrap_or(0);
+    .and_then(|n| n.parse::<u32>().ok());
+  let revision = legacy.unwrap_or_else(|| nums.get(3).copied().unwrap_or(0));
   (core, revision)
 }
 
@@ -472,6 +473,11 @@ mod tests {
     assert_eq!(compare_semver("1.9.10-custom.1", "1.9.9-custom.9"), Ordering::Greater);
     assert_eq!(compare_semver("1.10.0", "1.9.9-custom.9"), Ordering::Greater);
     assert_eq!(compare_semver("1.9.9", "1.9.9"), Ordering::Equal);
+    // New style <core>.<n>, and old installs get offered it
+    assert_eq!(compare_semver("1.9.11.1", "1.9.11"), Ordering::Greater);
+    assert_eq!(compare_semver("1.9.11.2", "1.9.11.1"), Ordering::Greater);
+    assert_eq!(compare_semver("1.9.12.1", "1.9.11.2"), Ordering::Greater);
+    assert_eq!(compare_semver("1.9.11.1", "1.9.9-custom.8"), Ordering::Greater);
   }
 
   #[test]

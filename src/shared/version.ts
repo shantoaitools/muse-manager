@@ -1,15 +1,17 @@
 /**
  * Version scheme for this build (see UPDATING.md):
  *
- *   "<upstream core>-custom.<n>"   e.g. 1.9.9-custom.1
+ *   "<upstream core>.<n>"   e.g. 1.9.11.1, 1.9.11.2, then 1.9.12.1
  *
- * The core is the upstream release this build is based on; `custom.<n>` is our
- * post-release revision of that core. It sorts AFTER the plain core:
+ * The first three numbers are the upstream release this build is based on;
+ * the fourth is our release number on that core (reset to 1 on each new
+ * upstream core). Ordering:
  *
- *   1.9.9 < 1.9.9-custom.1 < 1.9.9-custom.2 < 1.9.10 < 1.9.10-custom.1
+ *   1.9.11 < 1.9.11.1 < 1.9.11.2 < 1.9.12.1
  *
- * A plain core counts as revision 0. This is intentionally NOT semver
- * prerelease ordering (where 1.9.9-custom.1 would sort before 1.9.9).
+ * A plain core counts as revision 0. Legacy "<core>-custom.<n>" versions
+ * (installed builds up to 1.9.9-custom.9) still parse as core + revision n,
+ * so old installs are offered the new-style update.
  *
  * The native updaters mirror this logic exactly:
  *   - macOS:   macos/Sources/Updater.swift        (compareSemver)
@@ -29,11 +31,12 @@ export function parseVersionParts(raw: string | null | undefined): VersionParts 
   const dash = noBuild.indexOf("-");
   const coreStr = dash >= 0 ? noBuild.slice(0, dash) : noBuild;
   const suffix = dash >= 0 ? noBuild.slice(dash + 1).toLowerCase() : "";
-  const core = coreStr.split(".").map((p) => {
+  const nums = coreStr.split(".").map((p) => {
     const n = Number.parseInt(p, 10);
     return Number.isFinite(n) && n > 0 ? n : 0;
   });
-  let customRevision = 0;
+  const core = nums.slice(0, 3);
+  let customRevision = nums.length > 3 ? nums[3] : 0;
   if (suffix.startsWith("custom.")) {
     const n = Number.parseInt(suffix.slice("custom.".length), 10);
     customRevision = Number.isFinite(n) && n > 0 ? n : 0;

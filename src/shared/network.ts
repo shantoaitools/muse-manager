@@ -51,7 +51,7 @@ export type {
 
 /** Dependency outputs longer than this (total chars) are attached as a file. */
 export const NETWORK_INLINE_DEP_LIMIT = 12_000;
-export const NETWORK_MAX_MEMBERS = 12;
+export const NETWORK_MAX_MEMBERS = 24;
 export const NETWORK_MAX_TASKS = 60;
 export const NETWORK_MAX_ACTIVITY = 200;
 export const NETWORK_MAX_SKILLS_PER_DISPATCH = 8;

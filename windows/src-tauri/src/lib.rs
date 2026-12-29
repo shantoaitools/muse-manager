@@ -94,7 +94,9 @@ pub fn run() {
   if !acquire_single_instance_or_wake_existing() {
     return;
   }
-  let app_version = env!("CARGO_PKG_VERSION").to_string();
+  // Full Muse Manager version: upstream core + our release number (UPDATING.md).
+  // Cargo/tauri stay at the numeric core; this is what UI + updater compare.
+  let app_version = "1.9.11.1".to_string();
   let mgr = Arc::new(AppManager::new(&app_version));
 
   tauri::Builder::default()

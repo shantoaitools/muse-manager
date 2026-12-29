@@ -16,6 +16,15 @@ test("custom revision sorts after the plain upstream core", () => {
 });
 
 test("core version dominates the custom revision", () => {
+  // New style: <upstream core>.<our release number>
+  assert.equal(compareVersions("1.9.11.1", "1.9.11"), 1);
+  assert.equal(compareVersions("1.9.11.2", "1.9.11.1"), 1);
+  assert.equal(compareVersions("1.9.12.1", "1.9.11.2"), 1);
+  assert.equal(compareVersions("v1.9.11.1", "1.9.11.1"), 0);
+  // Old installed builds are offered the new-style update
+  assert.equal(compareVersions("1.9.11.1", "1.9.9-custom.8"), 1);
+  assert.equal(compareVersions("1.9.11.1", "1.9.9-custom.9"), 1);
+  assert.deepEqual(parseVersionParts("1.9.11.1"), { core: [1, 9, 11], customRevision: 1 });
   assert.equal(compareVersions("1.9.10-custom.1", "1.9.9-custom.9"), 1);
   assert.equal(compareVersions("1.10.0", "1.9.9-custom.9"), 1);
   assert.equal(compareVersions("1.9.9-custom.9", "1.9.10"), -1);
