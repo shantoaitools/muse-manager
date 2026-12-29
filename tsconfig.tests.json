@@ -18,6 +18,7 @@
     "src/renderer/group-markdown.ts",
     "src/renderer/group-share-card.ts",
     "src/renderer/i18n-dom.ts",
+    "src/renderer/capability-sync.ts",
     "src/tests/**/*.ts"
   ]
 }

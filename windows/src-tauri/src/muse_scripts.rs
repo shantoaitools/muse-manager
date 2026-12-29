@@ -920,13 +920,13 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
         const DESTRUCTIVE_BTN_RE = /delete|remove|clear|reset|destroy|drop|erase|wipe|format|logout|sign out|pay|purchase|disconnect|revoke/i;
         const MODAL_DESTRUCTIVE_RE = /delete|remove|clear\s+(?:all|chat|history|data)|reset|disconnect|revoke|destroy|erase|wipe/i;
         const DESTRUCTIVE_CMD_RE = /\brm\s+-[a-z]*r[a-z]*f|\bdrop\s+(?:table|database)\b|\btruncate\s+table\b|\bmkfs\b|\bformat\s+[a-z]:|clear\s+all|permanently\s+delete|delete\s+all|reset\s+password|change\s+password/i;
-        const PROMPT_RE = /approve|approval|authorize|permission|(?:muse|assistant|agent)\s+(?:wants|would like)\s+to|needs approval|waiting for (?:your )?(?:approval|confirmation)|confirm\s+(?:tool|command|action|execution|permission|access)|allow\s+muse|allow\s+.{0,32}\bto\b|direct\s+connection|always\s+allow|access\s+(?:this\s+)?(?:website|site|url|page)|visit\s+(?:this\s+)?(?:website|site|url)|run\s+(?:command|tool|script)|execute\s+(?:command|tool)|tool\s+(?:call|permission|approval)|grant\s+access/i;
-        const SINGLE_APPROVE_BTN_RE = /^(?:allow(?!\s+always)(?:\s+(?:once|this\s+time|access|this\s+site|command|tool))?|approve(?:\s+once)?|authorize|grant|accept(?:\s+once)?|agree(?:\s+and\s+continue)?|confirm\s+(?:approval|authorization)|continue(?:\s+execution)?|run(?:\s+(?:once|command|tool))?)$/i;
+        const PROMPT_RE = /approve|approval|authorize|permission|(?:muse|assistant|agent)\s+(?:wants|would like)\s+to|needs (?:approval|review)|requires review|waiting for (?:your )?(?:approval|confirmation|review)|confirm\s+(?:tool|command|action|execution|permission|access)|allow\s+muse|allow\s+.{0,32}\bto\b|direct\s+connection|always\s+allow|access\s+(?:this\s+)?(?:website|site|url|page)|visit\s+(?:this\s+)?(?:website|site|url)|run\s+(?:command|tool|script)|execute\s+(?:command|tool)|tool\s+(?:call|permission|approval)|use\s+(?:the\s+)?browser|grant\s+access/i;
+        const SINGLE_APPROVE_BTN_RE = /^(?:allow(?!\s+always)(?:\s+(?:once|this\s+time|access|this\s+site|command|tool))?|approve(?:\s+once)?|authorize|grant|accept(?:\s+once)?|use\s+(?:browser|tool)|agree(?:\s+and\s+continue)?|confirm\s+(?:approval|authorization)|continue(?:\s+execution)?|run(?:\s+(?:once|command|tool))?)$/i;
         const ALWAYS_APPROVE_BTN_RE = /^(?:always\s+(?:allow|approve|permit|trust|run|accept)(?:\s+[\w\s'-]{1,24})?|(?:allow|approve)\s+(?:always|all)(?:\s+[\w\s'-]{1,24})?)$/i;
-        const APPROVE_BTN_RE = /^(?:allow|always\s+allow|allow\s+all|approve|always\s+approve|always\s+permit|always\s+trust|always\s+run|always\s+accept|authorize|grant|accept|agree|confirm|continue|run)(?:\s+[\w\s'-]{1,28})?$/i;
+        const APPROVE_BTN_RE = /^(?:allow|always\s+allow|allow\s+all|approve|always\s+approve|always\s+permit|always\s+trust|always\s+run|always\s+accept|authorize|grant|accept|agree|confirm|continue|use\s+browser|use\s+tool|run)(?:\s+[\w\s'-]{1,28})?$/i;
         const WEAK_APPROVE_BTN_RE = /^(?:confirm|run|accept)$/i;
-        const STRONG_REJECT_BTN_RE = /^(?:deny|decline|reject|don't allow|do not allow)$/i;
-        const REJECT_BTN_RE = /^(?:deny|decline|reject|don't allow|do not allow|skip|dismiss|block|cancel|never)$/i;
+        const STRONG_REJECT_BTN_RE = /^(?:deny|decline|reject|don't allow|do not allow|don't use|do not use)$/i;
+        const REJECT_BTN_RE = /^(?:deny|decline|reject|don't allow|do not allow|don't use|do not use|skip|dismiss|block|cancel|never)$/i;
         const getLbl = (b) => ((b.textContent || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
         const isApproveLbl = (lbl) => ALWAYS_APPROVE_BTN_RE.test(lbl) || SINGLE_APPROVE_BTN_RE.test(lbl) || APPROVE_BTN_RE.test(lbl);
         const isBtnDisabled = (b) => Boolean(b.disabled) || b.getAttribute?.('aria-disabled') === 'true';
@@ -1058,11 +1058,21 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           }
           const allBtns = Array.from(document.querySelectorAll('button, [role="button"]'));
           const tailBtns = allBtns.length > 80 ? allBtns.slice(-80) : allBtns;
+          const REVIEW_BANNER_BTN_RE = /^(?:review|review\s+now)$/i;
+          const REVIEW_BANNER_CTX_RE = /(?:needs\s+review|requires\s+review|task(?:s)?\s+need(?:s)?\s+review)/i;
           for (let idx = tailBtns.length - 1; idx >= 0; idx--) {
             const ab = tailBtns[idx];
             if (isBtnDisabled(ab) || !isNotHidden(ab) || ab.closest('header, nav, footer, pre, code, [contenteditable], form')) continue;
             const lbl = getLbl(ab);
-            if (!lbl || lbl.length > 36 || !isApproveLbl(lbl)) continue;
+            if (!lbl || lbl.length > 36) continue;
+            if (REVIEW_BANNER_BTN_RE.test(lbl)) {
+              const bParent = ab.parentElement?.parentElement || ab.parentElement;
+              const bTxt = (bParent?.textContent || '').trim();
+              if (bTxt.length > 0 && bTxt.length <= 400 && REVIEW_BANNER_CTX_RE.test(bTxt)) {
+                return true;
+              }
+            }
+            if (!isApproveLbl(lbl)) continue;
             let parent = ab.parentElement;
             for (let depth = 0; depth < 8 && parent && parent !== document.body; depth++) {
               const siblingBtns = Array.from(parent.querySelectorAll('button, [role="button"]')).filter((b) => !isBtnDisabled(b) && isNotHidden(b));
@@ -1430,17 +1440,31 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           window.__museScrollGuardInstalled = true;
           let userReadingHistory = false;
           let lockedScroller = null;
+          let prevLockedDist = null;
+          let draggingScrollbar = false;
           let lastUserScrollInputTs = 0;
-          let lastUserClickTs = 0;
+          let lastUserDownScrollTs = 0;
+          let lastUserScrollbarTs = 0;
+          let lastUserNavClickTs = 0;
+          let lastTouchY = null;
           let lastPath = location.pathname + location.search;
 
+          const scrollTopDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+          const origGetScrollTop = scrollTopDesc && typeof scrollTopDesc.get === 'function' ? scrollTopDesc.get : null;
+          const origSetScrollTop = scrollTopDesc && typeof scrollTopDesc.set === 'function' ? scrollTopDesc.set : null;
+          const getScrollTop = (el) => {
+            try { return origGetScrollTop ? origGetScrollTop.call(el) : (el.scrollTop || 0); } catch (_) { return 0; }
+          };
+          const isColRev = (el) => {
+            try { return getComputedStyle(el).flexDirection === 'column-reverse'; } catch (_) { return false; }
+          };
           const isMainFeedScroller = (el) => {
             if (!el || el.nodeType !== 1 || !el.isConnected) return false;
             if (el === document.body || el === document.documentElement) return false;
-            if (el.closest && el.closest('nav, aside, header, footer, form, [role="dialog"], [role="menu"], [contenteditable]')) return false;
+            if (el.closest && el.closest('nav, aside, header, footer, form, pre, code, [role="dialog"], [role="menu"], [contenteditable]')) return false;
             const ch = el.clientHeight || 0;
             const sh = el.scrollHeight || 0;
-            if (ch < 200 || sh <= ch + 80) return false;
+            if (ch < 200 || sh <= ch + 40) return false;
             try {
               const r = el.getBoundingClientRect();
               if (r.width < 240) return false;
@@ -1450,13 +1474,27 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
               return false;
             }
           };
-          const distFromBottom = (el) => Math.max(0, (el.scrollHeight || 0) - (el.scrollTop || 0) - (el.clientHeight || 0));
+          const distFromBottom = (el) => {
+            const st = getScrollTop(el);
+            if (st < 0 || isColRev(el)) return Math.abs(st);
+            return Math.max(0, (el.scrollHeight || 0) - st - (el.clientHeight || 0));
+          };
           const findFeedFromTarget = (node) => {
             let cur = node && node.nodeType === 1 ? node : node?.parentElement;
-            for (let d = 0; cur && d < 18; d++, cur = cur.parentElement) {
-              if (isMainFeedScroller(cur)) return cur;
+            let best = null;
+            for (let d = 0; cur && d < 24; d++, cur = cur.parentElement) {
+              if (isMainFeedScroller(cur)) best = cur;
             }
-            return null;
+            return best;
+          };
+          const lockFeed = (sc) => {
+            userReadingHistory = true;
+            lockedScroller = sc;
+            prevLockedDist = distFromBottom(sc);
+          };
+          const unlockFeed = () => {
+            userReadingHistory = false;
+            prevLockedDist = null;
           };
           const resetIfRouteChanged = () => {
             const curPath = location.pathname + location.search;
@@ -1464,49 +1502,102 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
               lastPath = curPath;
               userReadingHistory = false;
               lockedScroller = null;
+              prevLockedDist = null;
+              draggingScrollbar = false;
             }
           };
 
           document.addEventListener('wheel', (ev) => {
             resetIfRouteChanged();
-            lastUserScrollInputTs = Date.now();
+            if (ev.ctrlKey || Math.abs(ev.deltaX) > Math.abs(ev.deltaY)) return;
+            const now = Date.now();
+            lastUserScrollInputTs = now;
             const sc = findFeedFromTarget(ev.target);
             if (!sc) return;
-            if (ev.deltaY < 0) {
-              if (distFromBottom(sc) > 60) {
-                userReadingHistory = true;
-                lockedScroller = sc;
-              }
-            } else if (ev.deltaY > 0 && distFromBottom(sc) < 48) {
-              userReadingHistory = false;
+            if (ev.deltaY < -0.5) {
+              lockFeed(sc);
+            } else if (ev.deltaY > 0.5) {
+              lastUserDownScrollTs = now;
+              if (distFromBottom(sc) <= 24) unlockFeed();
             }
           }, { capture: true, passive: true });
 
-          document.addEventListener('touchmove', () => {
-            lastUserScrollInputTs = Date.now();
+          document.addEventListener('touchstart', (ev) => {
+            lastTouchY = ev.touches && ev.touches.length === 1 ? ev.touches[0].clientY : null;
           }, { capture: true, passive: true });
+
+          document.addEventListener('touchmove', (ev) => {
+            if (!ev.touches || ev.touches.length !== 1) {
+              lastTouchY = null;
+              return;
+            }
+            const now = Date.now();
+            lastUserScrollInputTs = now;
+            const sc = findFeedFromTarget(ev.target);
+            if (sc && lastTouchY !== null) {
+              const dy = ev.touches[0].clientY - lastTouchY;
+              lastTouchY = ev.touches[0].clientY;
+              if (dy > 2) {
+                lockFeed(sc);
+              } else if (dy < -2) {
+                lastUserDownScrollTs = now;
+                if (distFromBottom(sc) <= 24) unlockFeed();
+              }
+            }
+          }, { capture: true, passive: true });
+
+          const clearTouch = () => { lastTouchY = null; };
+          document.addEventListener('touchend', clearTouch, { capture: true, passive: true });
+          document.addEventListener('touchcancel', clearTouch, { capture: true, passive: true });
 
           document.addEventListener('pointerdown', (ev) => {
-            lastUserScrollInputTs = Date.now();
-            lastUserClickTs = Date.now();
-            const btn = ev.target && ev.target.closest ? ev.target.closest('button, [role="button"]') : null;
+            const now = Date.now();
+            lastUserScrollInputTs = now;
+            if (isMainFeedScroller(ev.target)) {
+              draggingScrollbar = true;
+              lastUserScrollbarTs = now;
+            }
+            const btn = ev.target && ev.target.closest ? ev.target.closest('button, [role="button"], a[href]') : null;
             if (btn) {
               const lbl = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '') + ' ' + (btn.textContent || '')).toLowerCase();
-              if (/send|submit|bottom|latest|back to bottom/.test(lbl)) {
-                userReadingHistory = false;
+              const isExplicitNav = /send|submit|bottom|latest|back to bottom/.test(lbl);
+              const insideLockedFeed = Boolean(lockedScroller && lockedScroller.isConnected && lockedScroller.contains(btn));
+              if (isExplicitNav) {
+                lastUserNavClickTs = now;
+                unlockFeed();
+              } else if (!insideLockedFeed) {
+                lastUserNavClickTs = now;
               }
             }
           }, { capture: true, passive: true });
+
+          const endScrollbarDrag = () => {
+            if (draggingScrollbar) {
+              draggingScrollbar = false;
+              lastUserScrollbarTs = Date.now();
+            }
+          };
+          window.addEventListener('pointerup', endScrollbarDrag, { capture: true, passive: true });
+          window.addEventListener('pointercancel', endScrollbarDrag, { capture: true, passive: true });
+          window.addEventListener('blur', endScrollbarDrag, { passive: true });
 
           document.addEventListener('keydown', (ev) => {
             const t = ev.target;
             const inInput = Boolean(t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable));
             if (inInput && ev.key === 'Enter' && !ev.shiftKey) {
-              userReadingHistory = false;
+              unlockFeed();
               return;
             }
-            if (!inInput && (ev.key === 'PageUp' || ev.key === 'ArrowUp' || ev.key === 'Home')) {
-              lastUserScrollInputTs = Date.now();
+            if (!inInput) {
+              const now = Date.now();
+              if (ev.key === 'PageUp' || ev.key === 'ArrowUp' || ev.key === 'Home') {
+                lastUserScrollInputTs = now;
+                const sc = lockedScroller && lockedScroller.isConnected ? lockedScroller : findFeedFromTarget(document.activeElement);
+                if (sc) lockFeed(sc);
+              } else if (ev.key === 'PageDown' || ev.key === 'ArrowDown' || ev.key === 'End') {
+                lastUserScrollInputTs = now;
+                lastUserDownScrollTs = now;
+              }
             }
           }, { capture: true, passive: true });
 
@@ -1515,47 +1606,87 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
             const sc = ev.target;
             if (!isMainFeedScroller(sc)) return;
             const d = distFromBottom(sc);
-            if (d < 48) {
-              userReadingHistory = false;
-            } else if (d > 140 && Date.now() - lastUserScrollInputTs < 450) {
-              userReadingHistory = true;
-              lockedScroller = sc;
+            const now = Date.now();
+            if (draggingScrollbar) lastUserScrollbarTs = now;
+            if (userReadingHistory && sc === lockedScroller) {
+              if (prevLockedDist !== null && d < prevLockedDist - 1 && now - lastUserDownScrollTs < 450) {
+                lastUserDownScrollTs = now;
+              }
+              prevLockedDist = d;
+              if (d <= 20 && (draggingScrollbar || now - lastUserDownScrollTs < 650 || now - lastUserScrollbarTs < 650 || now - lastUserNavClickTs < 450)) {
+                unlockFeed();
+              }
+            } else if (!userReadingHistory) {
+              if (d > 60 && (draggingScrollbar || now - lastUserScrollInputTs < 600)) {
+                lockFeed(sc);
+              }
             }
           }, { capture: true, passive: true });
 
-          const shouldBlockProgrammaticScroll = (targetEl, isDownward) => {
+          const shouldBlockProgrammaticScroll = (targetEl, isDownward, allowDescendant) => {
             resetIfRouteChanged();
             if (!userReadingHistory) return false;
-            if (Date.now() - lastUserClickTs < 240) return false;
+            if (Date.now() - lastUserNavClickTs < 300) return false;
             if (!lockedScroller || !lockedScroller.isConnected) {
-              userReadingHistory = false;
+              unlockFeed();
               lockedScroller = null;
               return false;
             }
-            if (distFromBottom(lockedScroller) < 60) {
-              userReadingHistory = false;
-              return false;
-            }
             if (!isDownward) return false;
-            return targetEl === lockedScroller || lockedScroller.contains(targetEl);
+            if (targetEl === lockedScroller) return true;
+            return Boolean(allowDescendant && targetEl instanceof Node && lockedScroller.contains(targetEl));
           };
+
+          if (origGetScrollTop && origSetScrollTop) {
+            try {
+              Object.defineProperty(Element.prototype, 'scrollTop', {
+                configurable: true,
+                enumerable: scrollTopDesc.enumerable,
+                get() {
+                  return origGetScrollTop.call(this);
+                },
+                set(val) {
+                  const cur = origGetScrollTop.call(this);
+                  const num = Number(val);
+                  const isDownward = Number.isFinite(num) && num > cur + 8;
+                  if (shouldBlockProgrammaticScroll(this, isDownward, false)) return;
+                  origSetScrollTop.call(this, val);
+                }
+              });
+            } catch (_) {}
+          }
 
           const origScrollIntoView = Element.prototype.scrollIntoView;
           if (typeof origScrollIntoView === 'function') {
             Element.prototype.scrollIntoView = function(...args) {
-              if (shouldBlockProgrammaticScroll(this, true)) return;
+              if (shouldBlockProgrammaticScroll(this, true, true)) return;
               return origScrollIntoView.apply(this, args);
             };
           }
-          const origScrollTo = Element.prototype.scrollTo;
-          if (typeof origScrollTo === 'function') {
-            Element.prototype.scrollTo = function(...args) {
-              let targetTop = null;
-              if (args.length >= 2 && typeof args[1] === 'number') targetTop = args[1];
-              else if (args[0] && typeof args[0] === 'object' && typeof args[0].top === 'number') targetTop = args[0].top;
-              const isDownward = targetTop !== null && targetTop > (this.scrollTop || 0) + 40;
-              if (shouldBlockProgrammaticScroll(this, isDownward)) return;
-              return origScrollTo.apply(this, args);
+
+          const wrapScrollTo = (origFn) => function(...args) {
+            let targetTop = null;
+            if (args.length >= 2 && typeof args[1] === 'number') targetTop = args[1];
+            else if (args[0] && typeof args[0] === 'object' && typeof args[0].top === 'number') targetTop = args[0].top;
+            const isDownward = targetTop !== null && targetTop > getScrollTop(this) + 8;
+            if (shouldBlockProgrammaticScroll(this, isDownward, false)) return;
+            return origFn.apply(this, args);
+          };
+          if (typeof Element.prototype.scrollTo === 'function') {
+            Element.prototype.scrollTo = wrapScrollTo(Element.prototype.scrollTo);
+          }
+          if (typeof Element.prototype.scroll === 'function') {
+            Element.prototype.scroll = wrapScrollTo(Element.prototype.scroll);
+          }
+
+          const origScrollBy = Element.prototype.scrollBy;
+          if (typeof origScrollBy === 'function') {
+            Element.prototype.scrollBy = function(...args) {
+              let dy = 0;
+              if (args.length >= 2 && typeof args[1] === 'number') dy = args[1];
+              else if (args[0] && typeof args[0] === 'object' && typeof args[0].top === 'number') dy = args[0].top;
+              if (shouldBlockProgrammaticScroll(this, dy > 8, false)) return;
+              return origScrollBy.apply(this, args);
             };
           }
         })();
@@ -4873,6 +5004,27 @@ pub const RELAY_READ_CHAT_JS: &str = r####"(() => {
       return vids;
     };
 
+    const extractAudios = (rootNode) => {
+      const audios = [];
+      const seen = new Set();
+      if (!rootNode || !rootNode.querySelectorAll) return audios;
+      const nodes = rootNode.tagName === 'AUDIO' ? [rootNode] : Array.from(rootNode.querySelectorAll('audio'));
+      for (const a of nodes) {
+        const sourceEl = a.querySelector('source[src]');
+        const rawSrc = a.currentSrc || a.src || (sourceEl && sourceEl.src) || '';
+        if (!rawSrc || seen.has(rawSrc)) continue;
+        const isHttps = rawSrc.startsWith('https://') || rawSrc.startsWith('http://');
+        const isData = rawSrc.startsWith('data:audio/');
+        const isBlob = rawSrc.startsWith('blob:');
+        if (!isHttps && !isData && !isBlob) continue;
+        seen.add(rawSrc);
+        const dur = Number.isFinite(a.duration) && a.duration > 0 ? Math.round(a.duration) : 0;
+        audios.push({ url: isHttps || isData ? rawSrc : '', durationSec: dur, isBlob });
+        if (audios.length >= 2) break;
+      }
+      return audios;
+    };
+
     const extractLinks = (rootNode) => {
       const links = [];
       const seen = new Set();
@@ -4895,6 +5047,84 @@ pub const RELAY_READ_CHAT_JS: &str = r####"(() => {
         if (links.length >= 6) break;
       }
       return links;
+    };
+
+    const FILE_EXT_RE = /\b([A-Za-z0-9_\-][A-Za-z0-9_\-\s.]{0,80}\.(ovpn|pdf|docx?|xlsx?|pptx?|csv|txt|md|json|yaml|yml|xml|html?|css|js|ts|py|sh|zip|tar|gz|lpx|conf|ini|sql|mp3|wav|m4a|mp4|mov|webm|png|jpe?g|webp|gif))\b/i;
+    const extractCards = (rootNode) => {
+      const cards = [];
+      const seen = new Set();
+      if (!rootNode || !rootNode.querySelectorAll) return cards;
+      for (const a of rootNode.querySelectorAll('a[href*="/spaces/"], a[href*="/s/"], [data-testid*="space" i], [class*="space-card" i]')) {
+        if (a.closest && a.closest('nav, aside, header, footer')) continue;
+        if (!isLayoutVisible(a, 48, 24)) continue;
+        let href = '';
+        const anchor = a.tagName === 'A' ? a : a.querySelector('a[href]');
+        if (anchor) {
+          try {
+            const u = new URL(anchor.getAttribute('href') || '', location.href);
+            if (u.protocol === 'https:' || u.protocol === 'http:') href = u.href;
+          } catch (_) {}
+        }
+        const lines = (a.innerText || a.getAttribute('aria-label') || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        const title = (lines[0] || 'Muse Space').slice(0, 72);
+        const subtitle = lines.slice(1).join(' · ').slice(0, 96);
+        const key = 'space:' + (href || title);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        cards.push({ kind: 'space', title, subtitle, badge: 'Space', href });
+        if (cards.length >= 6) return cards;
+      }
+      const fileSel = '[class*="presentation-file" i], [data-testid*="file" i], [data-testid*="document" i], [data-testid*="artifact" i], a[download], [role="button"], button, div';
+      for (const el of rootNode.querySelectorAll(fileSel)) {
+        if (el.closest && el.closest('nav, aside, header, footer, form, pre, code')) continue;
+        const isExplicit = el.matches('[class*="presentation-file" i], [data-testid*="file" i], [data-testid*="document" i], [data-testid*="artifact" i], a[download]');
+        if (!isExplicit) {
+          const r = el.getBoundingClientRect();
+          if (r.width < 110 || r.width > 560 || r.height < 34 || r.height > 150) continue;
+        }
+        if (!isLayoutVisible(el, 60, 28)) continue;
+        const rawTxt = (el.innerText || el.getAttribute('download') || '').trim();
+        if (!rawTxt || rawTxt.length > 260) continue;
+        const m = rawTxt.match(FILE_EXT_RE);
+        if (!m && !isExplicit) continue;
+        const title = (m ? m[1] : rawTxt.split(/\r?\n/)[0]).trim().slice(0, 80);
+        const badge = m ? m[2].toUpperCase() : 'FILE';
+        const key = 'file:' + title.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        let href = '';
+        const anchor = el.tagName === 'A' ? el : el.querySelector('a[href]');
+        if (anchor) {
+          const h = anchor.getAttribute('href') || '';
+          if (h.startsWith('https://') || h.startsWith('http://')) href = h;
+        }
+        cards.push({ kind: 'file', title, subtitle: badge + ' file · download on desktop to view', badge, href });
+        if (cards.length >= 6) break;
+      }
+      return cards;
+    };
+
+    const OPTION_IGNORE_RE = /^(?:copy|copy code|like|dislike|share|retry|regenerate|reply|edit|more|download|close|cancel|stop|play|pause|mute|fullscreen|allow|deny|approve|reject|always allow|allow once|show more|show less)$/i;
+    const extractOptions = (rootNode) => {
+      const opts = [];
+      const seen = new Set();
+      if (!rootNode || !rootNode.querySelectorAll) return opts;
+      for (const btn of rootNode.querySelectorAll('button, [role="button"]')) {
+        if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+        if (btn.closest && btn.closest('nav, aside, header, footer, form, pre, code, [class*="presentation-file" i], [data-testid*="file" i]')) continue;
+        if (!isLayoutVisible(btn, 36, 22)) continue;
+        const r = btn.getBoundingClientRect();
+        if (r.height > 76 || r.width < 36) continue;
+        const label = (btn.innerText || btn.textContent || '').replace(/\s+/g, ' ').trim();
+        if (label.length < 2 || label.length > 64) continue;
+        if (CHROME_LINE_RE.test(label) || OPTION_IGNORE_RE.test(label)) continue;
+        if (FILE_EXT_RE.test(label)) continue;
+        if (seen.has(label)) continue;
+        seen.add(label);
+        opts.push(label);
+        if (opts.length >= 6) break;
+      }
+      return opts;
     };
 
     const parseRgb = (bg) => {
@@ -5014,9 +5244,12 @@ pub const RELAY_READ_CHAT_JS: &str = r####"(() => {
       const txt = extractCleanText(n);
       const imgs = extractImages(n);
       const vids = extractVideos(n);
+      const audios = extractAudios(n);
       const links = extractLinks(n);
-      if (!txt && imgs.length === 0 && vids.length === 0 && links.length === 0) continue;
-      rawItems.push({ el: n, probe: n, rect: r, top: r.top, roleHint: detectRoleHint(n, n), content: txt, images: imgs, videos: vids, links });
+      const cards = extractCards(n);
+      const options = extractOptions(n);
+      if (!txt && imgs.length === 0 && vids.length === 0 && audios.length === 0 && links.length === 0 && cards.length === 0 && options.length === 0) continue;
+      rawItems.push({ el: n, probe: n, rect: r, top: r.top, roleHint: detectRoleHint(n, n), content: txt, images: imgs, videos: vids, audios, links, cards, options });
     }
 
     if (rawItems.length < 2) {
@@ -5045,10 +5278,13 @@ pub const RELAY_READ_CHAT_JS: &str = r####"(() => {
         const txt = extractCleanText(row);
         const imgs = extractImages(row);
         const vids = extractVideos(row);
+        const audios = extractAudios(row);
         const links = extractLinks(row);
-        if (!txt && imgs.length === 0 && vids.length === 0 && links.length === 0) continue;
+        const cards = extractCards(row);
+        const options = extractOptions(row);
+        if (!txt && imgs.length === 0 && vids.length === 0 && audios.length === 0 && links.length === 0 && cards.length === 0 && options.length === 0) continue;
         const pr = innerBubble.getBoundingClientRect();
-        rowItems.push({ el: row, probe: innerBubble, rect: pr, top: rr.top, roleHint: detectRoleHint(row, innerBubble), content: txt, images: imgs, videos: vids, links });
+        rowItems.push({ el: row, probe: innerBubble, rect: pr, top: rr.top, roleHint: detectRoleHint(row, innerBubble), content: txt, images: imgs, videos: vids, audios, links, cards, options });
       }
       if (rowItems.length > rawItems.length) {
         rawItems.length = 0;
@@ -5151,20 +5387,29 @@ pub const RELAY_READ_CHAT_JS: &str = r####"(() => {
       const content = (item.content || '').trim();
       const images = Array.isArray(item.images) ? item.images : [];
       const videos = Array.isArray(item.videos) ? item.videos : [];
+      const audios = Array.isArray(item.audios) ? item.audios : [];
       const links = Array.isArray(item.links) ? item.links : [];
-      if (!content && images.length === 0 && videos.length === 0 && links.length === 0) continue;
+      const cards = Array.isArray(item.cards) ? item.cards : [];
+      const options = item.role === 'assistant' && Array.isArray(item.options) ? item.options : [];
+      if (!content && images.length === 0 && videos.length === 0 && audios.length === 0 && links.length === 0 && cards.length === 0 && options.length === 0) continue;
       const prev = messages[messages.length - 1];
-      if (!content && prev && prev.role === item.role && (images.length > 0 || videos.length > 0)) {
+      if (!content && prev && prev.role === item.role && (images.length > 0 || videos.length > 0 || audios.length > 0 || cards.length > 0 || options.length > 0)) {
         if (images.length > 0) prev.images = Array.from(new Set([...(prev.images || []), ...images])).slice(0, 4);
         if (videos.length > 0) prev.videos = [...(prev.videos || []), ...videos].slice(0, 2);
+        if (audios.length > 0) prev.audios = [...(prev.audios || []), ...audios].slice(0, 2);
+        if (cards.length > 0) prev.cards = [...(prev.cards || []), ...cards].slice(0, 6);
+        if (options.length > 0) prev.options = Array.from(new Set([...(prev.options || []), ...options])).slice(0, 6);
         continue;
       }
-      if (prev && prev.role === item.role && prev.content === content && (prev.images || []).join(',') === images.join(',') && (prev.videos || []).length === videos.length) continue;
-      if (prev && prev.role === item.role && content && prev.content && prev.content.includes(content) && images.length === 0 && videos.length === 0 && links.length === 0) continue;
+      if (prev && prev.role === item.role && prev.content === content && (prev.images || []).join(',') === images.join(',') && (prev.videos || []).length === videos.length && (prev.audios || []).length === audios.length && (prev.cards || []).length === cards.length && (prev.options || []).length === options.length) continue;
+      if (prev && prev.role === item.role && content && prev.content && prev.content.includes(content) && images.length === 0 && videos.length === 0 && audios.length === 0 && links.length === 0 && cards.length === 0 && options.length === 0) continue;
       const msg = { role: item.role, content };
       if (images.length > 0) msg.images = images;
       if (videos.length > 0) msg.videos = videos;
+      if (audios.length > 0) msg.audios = audios;
       if (links.length > 0) msg.links = links;
+      if (cards.length > 0) msg.cards = cards;
+      if (options.length > 0) msg.options = options;
       messages.push(msg);
     }
 
@@ -5189,6 +5434,33 @@ pub const RELAY_READ_CHAT_JS: &str = r####"(() => {
     return JSON.stringify({ ok: false, error: String(err && (err.message || err)) });
   }
 })();"####;
+
+pub fn build_relay_click_option_js(label: &str) -> String {
+  let label_json = serde_json::to_string(label).unwrap_or_else(|_| "\"\"".into());
+  r####"(() => {
+  try {
+    const target = __LABEL__;
+    if (!target) return JSON.stringify({ ok: false, clicked: false });
+    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    const btns = Array.from(document.querySelectorAll('button, [role="button"]')).reverse();
+    for (const btn of btns) {
+      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+      if (btn.closest && btn.closest('nav, aside, header, footer, form')) continue;
+      const r = btn.getBoundingClientRect();
+      if (r.width < 24 || r.height < 18) continue;
+      if (norm(btn.innerText || btn.textContent) === norm(target)) {
+        btn.scrollIntoView({ block: 'center', behavior: 'instant' });
+        btn.click();
+        return JSON.stringify({ ok: true, clicked: true });
+      }
+    }
+    return JSON.stringify({ ok: true, clicked: false });
+  } catch (err) {
+    return JSON.stringify({ ok: false, clicked: false, error: String(err && (err.message || err)) });
+  }
+})();"####
+    .replace("__LABEL__", &label_json)
+}
 
 pub fn build_relay_approve_pending_js(decision: &str) -> String {
   let dec_json = serde_json::to_string(if decision.eq_ignore_ascii_case("deny") { "deny" } else { "allow" }).unwrap_or_else(|_| "\"allow\"".into());

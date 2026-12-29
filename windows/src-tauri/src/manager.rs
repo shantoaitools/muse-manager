@@ -392,6 +392,7 @@ pub struct AppManager {
   minimize_to_tray_flag: AtomicBool,
   download_dir_cache: std::sync::RwLock<String>,
   download_tracker: std::sync::Mutex<DownloadTracker>,
+  relay_media_cache: std::sync::Mutex<HashMap<String, String>>,
   layout_watchdog_seq: std::sync::atomic::AtomicU64,
 }
 
@@ -520,6 +521,7 @@ impl AppManager {
       minimize_to_tray_flag,
       download_dir_cache,
       download_tracker: std::sync::Mutex::new(DownloadTracker::default()),
+      relay_media_cache: std::sync::Mutex::new(HashMap::new()),
       layout_watchdog_seq: std::sync::atomic::AtomicU64::new(0),
       inner: Mutex::new(InnerState {
         user_data_dir: base,
@@ -852,7 +854,7 @@ impl AppManager {
     } else {
       measured
         .and_then(|m| m.sidebar_width)
-        .map(|v| (v * fx).clamp(120.0, (win_w - 200.0).max(120.0)))
+        .map(|v| (v * fx).clamp(56.0, (win_w - 200.0).max(56.0)))
         .unwrap_or(SIDEBAR_WIDTH)
     };
     let top_inset = if mini_mode {
@@ -1804,13 +1806,99 @@ impl AppManager {
     }
   }
 
+  /// Build the WebView2 `--proxy-server` argument so `additional_browser_args` does not override wry's `proxy_url` handling
+  fn format_webview2_proxy_server_arg(proxy: &Url) -> Option<String> {
+    let (scheme, default_port) = match proxy.scheme() {
+      "socks5" | "socks5h" => ("socks5", 1080u16),
+      "http" => ("http", 8080u16),
+      "https" => ("https", 443u16),
+      _ => return None,
+    };
+    let host = proxy.host_str()?.trim();
+    if host.is_empty()
+      || !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
+      return None;
+    }
+    let port = proxy.port_or_known_default().unwrap_or(default_port);
+    Some(format!("--proxy-server={scheme}://{host}:{port}"))
+  }
+
+  /// Resolve the effective Windows WebView2 GPU mode (CLI/env override the saved setting)
+  pub fn resolve_effective_gpu_mode(saved_mode: &str) -> &'static str {
+    let cli_disable_gpu = std::env::args().any(|a| a == "--disable-gpu" || a == "--software-gpu");
+    if cli_disable_gpu
+      || matches!(
+        std::env::var("MUSE_DISABLE_GPU").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes")
+      )
+    {
+      return "software";
+    }
+    if let Ok(env_mode) = std::env::var("MUSE_GPU_MODE") {
+      match env_mode.trim().to_ascii_lowercase().as_str() {
+        "software" | "disable" | "cpu" => return "software",
+        "hardware" | "d3d11" | "force" => return "hardware",
+        "auto" => return "auto",
+        _ => {}
+      }
+    }
+    match saved_mode.trim() {
+      "software" => "software",
+      "hardware" => "hardware",
+      _ => "auto",
+    }
+  }
+
+  /// WebView2 startup args for a GPU mode (shared by the manager and account webviews)
+  pub fn gpu_browser_args_for_mode(mode: &str) -> &'static str {
+    match mode {
+      "software" => "--disable-gpu --disable-gpu-compositing",
+      "hardware" => "--ignore-gpu-blocklist --use-angle=d3d11",
+      _ => "",
+    }
+  }
+
+  pub fn effective_gpu_mode_sync(&self) -> &'static str {
+    let saved = self
+      .inner
+      .try_lock()
+      .map(|st| st.store.settings.windows_gpu_mode.clone())
+      .unwrap_or_else(|_| "auto".to_string());
+    Self::resolve_effective_gpu_mode(&saved)
+  }
+
+  /// Compose account WebView2 startup args so proxy, GPU mode and the default disables all apply
+  fn build_account_browser_args_with_gpu(proxy: Option<&Url>, gpu_mode: &str) -> String {
+    let mut args = String::from(
+      "--disable-popup-blocking --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+    );
+    let gpu_args = Self::gpu_browser_args_for_mode(gpu_mode);
+    if !gpu_args.is_empty() {
+      args.push(' ');
+      args.push_str(gpu_args);
+    }
+    if let Some(proxy_arg) = proxy.and_then(Self::format_webview2_proxy_server_arg) {
+      args.push(' ');
+      args.push_str(&proxy_arg);
+    }
+    args
+  }
+
+  #[cfg_attr(not(test), allow(dead_code))]
+  fn build_account_browser_args(proxy: Option<&Url>) -> String {
+    Self::build_account_browser_args_with_gpu(proxy, "auto")
+  }
+
   async fn ensure_account_view(
     self: &Arc<Self>,
     app: &AppHandle,
     account_id: &str,
     foreground: bool,
   ) -> Result<String, String> {
-    let (existing_label, acc, profile_dir, sidebar_collapsed, mini_mode, measured_layout, remembered_url) = {
+    let (existing_label, acc, profile_dir, sidebar_collapsed, mini_mode, measured_layout, remembered_url, saved_gpu_mode) = {
       let mut st = self.inner.lock().await;
       let acc = st
         .store
@@ -1893,6 +1981,7 @@ impl AppManager {
         st.mini_mode,
         st.measured_layout,
         remembered_url,
+        st.store.settings.windows_gpu_mode.clone(),
       )
     };
     let _ = existing_label;
@@ -1904,38 +1993,13 @@ impl AppManager {
     let (left_w, top_inset, stage_w, stage_h) =
       Self::stage_bounds_for_window(app, sidebar_collapsed, mini_mode, measured_layout);
 
-    // Cold recreate (after idle eviction, warm-cap eviction, or a settings
-    // recreate) returns to the chat the user was in, not home.
-    let url = remembered_url
-      .as_deref()
-      .and_then(Self::validated_muse_url)
-      .and_then(|u| Url::parse(&u).ok())
-      .unwrap_or_else(|| Url::parse("https://muse.ai/").unwrap());
-    let mut builder = tauri::webview::WebviewBuilder::new(
-      label.clone(),
-      tauri::WebviewUrl::External(url),
-    )
-    .disable_drag_drop_handler()
-    .data_directory(profile_dir)
-    .focused(foreground)
-    .additional_browser_args("--disable-popup-blocking --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection")
-    .on_new_window(|url, _features| {
-      let scheme = url.scheme();
-      if scheme == "https" || scheme == "http" || scheme == "about" {
-        tauri::webview::NewWindowResponse::Allow
-      } else {
-        tauri::webview::NewWindowResponse::Deny
-      }
-    })
-    .initialization_script(muse_scripts::BACKGROUND_RAF_INIT_JS)
-    .initialization_script(muse_scripts::BACKGROUND_SUSPEND_INIT_JS)
-    .initialization_script(muse_scripts::NET_HOOK_INIT_JS)
-    .initialization_script(muse_scripts::RUNTIME_INIT_JS);
-
-    if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
-      builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
-    }
-    if let Some(px) = acc.proxy_url.as_deref().filter(|s| !s.trim().is_empty()) {
+    // Resolve and start/reuse the local proxy relay before creating the
+    // WebviewBuilder: wry v0.58 skips its automatic --proxy-server (from
+    // proxy_url) when additional_browser_args is passed explicitly, so the
+    // proxy is folded into the browser args below instead.
+    let resolved_proxy: Option<Url> = if let Some(px) =
+      acc.proxy_url.as_deref().filter(|s| !s.trim().is_empty())
+    {
       // Authenticated SOCKS5/HTTP proxies cannot be used by WebView2
       // directly; route them through a loopback no-auth relay that
       // performs upstream authentication (see proxy_relay.rs).
@@ -1975,11 +2039,44 @@ impl AppManager {
         }
         None => Some(px.trim().to_string()),
       };
-      if let Some(eff) = effective {
-        if let Ok(parsed_px) = Url::parse(&eff) {
-          builder = builder.proxy_url(parsed_px);
-        }
+      effective.and_then(|eff| Url::parse(&eff).ok())
+    } else {
+      None
+    };
+
+    let gpu_mode = Self::resolve_effective_gpu_mode(&saved_gpu_mode);
+    let browser_args = Self::build_account_browser_args_with_gpu(resolved_proxy.as_ref(), gpu_mode);
+
+    // Cold recreate (after idle eviction, warm-cap eviction, or a settings
+    // recreate) returns to the chat the user was in, not home.
+    let url = remembered_url
+      .as_deref()
+      .and_then(Self::validated_muse_url)
+      .and_then(|u| Url::parse(&u).ok())
+      .unwrap_or_else(|| Url::parse("https://muse.ai/").unwrap());
+    let mut builder = tauri::webview::WebviewBuilder::new(
+      label.clone(),
+      tauri::WebviewUrl::External(url),
+    )
+    .disable_drag_drop_handler()
+    .data_directory(profile_dir)
+    .focused(foreground)
+    .additional_browser_args(&browser_args)
+    .on_new_window(|url, _features| {
+      let scheme = url.scheme();
+      if scheme == "https" || scheme == "http" || scheme == "about" {
+        tauri::webview::NewWindowResponse::Allow
+      } else {
+        tauri::webview::NewWindowResponse::Deny
       }
+    })
+    .initialization_script(muse_scripts::BACKGROUND_RAF_INIT_JS)
+    .initialization_script(muse_scripts::BACKGROUND_SUSPEND_INIT_JS)
+    .initialization_script(muse_scripts::NET_HOOK_INIT_JS)
+    .initialization_script(muse_scripts::RUNTIME_INIT_JS);
+
+    if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
+      builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
     }
 
     let mgr_dl = Arc::clone(self);
@@ -2163,8 +2260,10 @@ impl AppManager {
           let mut last_size: i64 = 0;
           let mut last_mtime: Option<std::time::SystemTime> = None;
           let mut stable_ticks: u32 = 0;
+          let mut total_ticks: u32 = 0;
           loop {
             tokio::time::sleep(Duration::from_millis(180)).await;
+            total_ticks = total_ticks.saturating_add(1);
             let late_finished = mgr
               .download_tracker
               .lock()
@@ -2175,6 +2274,12 @@ impl AppManager {
               let mut st = mgr.inner.lock().await;
               if let Some(item) = st.downloads.iter_mut().find(|d| d.id == dl_id) {
                 if item.status != "downloading" {
+                  false
+                } else if total_ticks >= 1500 {
+                  // Safety cap (~4.5 min) so abandoned/unnotified downloads do not poll forever
+                  if let Ok(mut tracker) = mgr.download_tracker.lock() {
+                    tracker.pending.retain(|e| e.id != dl_id);
+                  }
                   false
                 } else if let Some((final_path, success)) = late_finished {
                   let final_size = fs::metadata(&final_path).map(|m| m.len() as i64).unwrap_or(0);
@@ -5714,6 +5819,11 @@ impl AppManager {
           if let Some(t) = arg0.get("theme").and_then(|v| v.as_str()) {
             st.store.settings.theme = t.into();
           }
+          if let Some(gm) = arg0.get("windowsGpuMode").and_then(|v| v.as_str()) {
+            if matches!(gm, "auto" | "software" | "hardware") {
+              st.store.settings.windows_gpu_mode = gm.to_string();
+            }
+          }
           if let Some(m) = arg0.get("minimizeToTray").and_then(|v| v.as_bool()) {
             st.store.settings.minimize_to_tray = m;
             self.minimize_to_tray_flag.store(m, Ordering::Relaxed);
@@ -5953,6 +6063,7 @@ impl AppManager {
           st.store.settings.webdav = cfg.clone();
           save_store_atomic(&st.store, &st.store_path);
         }
+        self.emit_snapshot(app).await;
         Ok(serde_json::to_value(test_webdav_connection(&cfg).await?).unwrap())
       }
 
@@ -5964,6 +6075,7 @@ impl AppManager {
           st.store.settings.webdav = cfg.clone();
           save_store_atomic(&st.store, &st.store_path);
         }
+        self.emit_snapshot(app).await;
         let payload = self.build_backup_payload(app).await;
         let res = push_encrypted_webdav(&cfg, &payload, pass).await?;
         {
@@ -5982,6 +6094,7 @@ impl AppManager {
           st.store.settings.webdav = cfg.clone();
           save_store_atomic(&st.store, &st.store_path);
         }
+        self.emit_snapshot(app).await;
         let payload = pull_encrypted_webdav(&cfg, pass).await?;
         let summary = self.merge_backup_payload(app, payload).await;
         let snap = self.persist_and_emit(app).await;
@@ -10282,6 +10395,179 @@ impl AppManager {
     Ok(result)
   }
 
+  fn is_private_or_reserved_ip_host(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+      return match ip {
+        std::net::IpAddr::V4(v4) => {
+          let o = v4.octets();
+          v4.is_private()
+            || v4.is_loopback()
+            || v4.is_link_local()
+            || v4.is_broadcast()
+            || v4.is_documentation()
+            || v4.is_unspecified()
+            || v4.is_multicast()
+            || o[0] == 0
+            || (o[0] == 100 && (64..=127).contains(&o[1]))
+            || o[0] >= 224
+        }
+        std::net::IpAddr::V6(v6) => {
+          let segs = v6.segments();
+          let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+          let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+          v6.is_loopback()
+            || v6.is_unspecified()
+            || v6.is_multicast()
+            || is_ula
+            || is_link_local
+            || v6.to_ipv4_mapped().is_some()
+        }
+      };
+    }
+    false
+  }
+
+  fn shared_relay_media_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+      .get_or_init(|| {
+        reqwest::Client::builder()
+          .timeout(Duration::from_millis(3000))
+          .redirect(reqwest::redirect::Policy::none())
+          .build()
+          .ok()
+      })
+      .as_ref()
+  }
+
+  async fn fetch_relay_image_as_data_url(&self, raw_url: &str) -> Option<String> {
+    if let Ok(cache) = self.relay_media_cache.lock() {
+      if let Some(hit) = cache.get(raw_url) {
+        return Some(hit.clone());
+      }
+    }
+    if !raw_url.starts_with("https://") {
+      return None;
+    }
+    let parsed = reqwest::Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.is_empty()
+      || host == "localhost"
+      || host.ends_with(".localhost")
+      || host.ends_with(".local")
+      || Self::is_private_or_reserved_ip_host(&host)
+    {
+      return None;
+    }
+    let client = Self::shared_relay_media_client()?;
+    let mut resp = client
+      .get(parsed)
+      .header("Referer", "https://muse.ai/")
+      .send()
+      .await
+      .ok()?;
+    if !resp.status().is_success() {
+      return None;
+    }
+    let mime = resp
+      .headers()
+      .get(reqwest::header::CONTENT_TYPE)
+      .and_then(|v| v.to_str().ok())
+      .unwrap_or("")
+      .split(';')
+      .next()
+      .unwrap_or("")
+      .trim()
+      .to_ascii_lowercase();
+    if !matches!(
+      mime.as_str(),
+      "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+    ) {
+      return None;
+    }
+    const MAX_BYTES: usize = 260_000;
+    if let Some(cl) = resp.content_length() {
+      if cl > MAX_BYTES as u64 {
+        return None;
+      }
+    }
+    let mut bytes = Vec::with_capacity(64 * 1024);
+    while let Some(chunk) = resp.chunk().await.ok()? {
+      if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
+        return None;
+      }
+      bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
+      return None;
+    }
+    use base64::Engine;
+    let data_url = format!(
+      "data:{mime};base64,{}",
+      base64::engine::general_purpose::STANDARD.encode(&bytes)
+    );
+    if let Ok(mut cache) = self.relay_media_cache.lock() {
+      if cache.len() >= 60 {
+        cache.clear();
+      }
+      cache.insert(raw_url.to_string(), data_url.clone());
+    }
+    Some(data_url)
+  }
+
+  async fn inline_relay_media_images(&self, messages_val: &mut Value) {
+    let Some(msgs) = messages_val.as_array_mut() else {
+      return;
+    };
+    let start = msgs.len().saturating_sub(12);
+    let mut fetched = 0usize;
+    for msg in msgs[start..].iter_mut().rev() {
+      if let Some(imgs) = msg.get_mut("images").and_then(|v| v.as_array_mut()) {
+        for slot in imgs.iter_mut() {
+          if let Some(u) = slot.as_str().map(String::from) {
+            if u.starts_with("https://") {
+              let cached = self
+                .relay_media_cache
+                .lock()
+                .ok()
+                .and_then(|c| c.get(&u).cloned());
+              if let Some(hit) = cached {
+                *slot = Value::String(hit);
+              } else if fetched < 6 {
+                fetched += 1;
+                if let Some(inlined) = self.fetch_relay_image_as_data_url(&u).await {
+                  *slot = Value::String(inlined);
+                }
+              }
+            }
+          }
+        }
+      }
+      if let Some(vids) = msg.get_mut("videos").and_then(|v| v.as_array_mut()) {
+        for v in vids.iter_mut() {
+          if let Some(poster) = v.get("poster").and_then(|p| p.as_str()).map(String::from) {
+            if poster.starts_with("https://") {
+              let cached = self
+                .relay_media_cache
+                .lock()
+                .ok()
+                .and_then(|c| c.get(&poster).cloned());
+              if let Some(hit) = cached {
+                v["poster"] = Value::String(hit);
+              } else if fetched < 6 {
+                fetched += 1;
+                if let Some(inlined) = self.fetch_relay_image_as_data_url(&poster).await {
+                  v["poster"] = Value::String(inlined);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   pub async fn handle_relay_rpc(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -10401,6 +10687,8 @@ impl AppManager {
           .cloned()
           .unwrap_or_else(|| "idle".into());
         let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
+        let mut messages_val = obj.get("messages").cloned().unwrap_or_else(|| json!([]));
+        self.inline_relay_media_images(&mut messages_val).await;
         Ok(json!({
           "accountId": acc_id,
           "title": obj.get("title").and_then(|v| v.as_str()).unwrap_or("Muse"),
@@ -10408,7 +10696,7 @@ impl AppManager {
           "isGenerating": obj.get("isGenerating").and_then(|v| v.as_bool()).unwrap_or(bot_state == "working"),
           "hasPendingApproval": obj.get("hasPendingApproval").and_then(|v| v.as_bool()).unwrap_or(bot_state == "needs_auth"),
           "approvalDetail": obj.get("approvalDetail").and_then(|v| v.as_str()).unwrap_or(""),
-          "messages": obj.get("messages").cloned().unwrap_or_else(|| json!([])),
+          "messages": messages_val,
         }))
       }
 
@@ -10431,6 +10719,8 @@ impl AppManager {
           .cloned()
           .unwrap_or_else(|| "idle".into());
         let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
+        let mut messages_val = obj.get("messages").cloned().unwrap_or_else(|| json!([]));
+        self.inline_relay_media_images(&mut messages_val).await;
         Ok(json!({
           "accountId": acc_id,
           "title": obj.get("title").and_then(|v| v.as_str()).unwrap_or("Muse"),
@@ -10438,7 +10728,7 @@ impl AppManager {
           "isGenerating": obj.get("isGenerating").and_then(|v| v.as_bool()).unwrap_or(bot_state == "working"),
           "hasPendingApproval": obj.get("hasPendingApproval").and_then(|v| v.as_bool()).unwrap_or(bot_state == "needs_auth"),
           "approvalDetail": obj.get("approvalDetail").and_then(|v| v.as_str()).unwrap_or(""),
-          "messages": obj.get("messages").cloned().unwrap_or_else(|| json!([])),
+          "messages": messages_val,
         }))
       }
 
@@ -10821,6 +11111,8 @@ impl AppManager {
           .unwrap_or_else(|| json!({}));
         let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
         let bot_state = self.inner.lock().await.account_bot_states.get(acc_id).cloned().unwrap_or_else(|| "idle".into());
+        let mut messages_val = obj.get("messages").cloned().unwrap_or_else(|| json!([]));
+        self.inline_relay_media_images(&mut messages_val).await;
         Ok(json!({
           "accountId": acc_id,
           "title": obj.get("title").and_then(|v| v.as_str()).unwrap_or("Muse"),
@@ -10828,7 +11120,7 @@ impl AppManager {
           "isGenerating": obj.get("isGenerating").and_then(|v| v.as_bool()).unwrap_or(bot_state == "working"),
           "hasPendingApproval": obj.get("hasPendingApproval").and_then(|v| v.as_bool()).unwrap_or(bot_state == "needs_auth"),
           "approvalDetail": obj.get("approvalDetail").and_then(|v| v.as_str()).unwrap_or(""),
-          "messages": obj.get("messages").cloned().unwrap_or_else(|| json!([])),
+          "messages": messages_val,
         }))
       }
 
@@ -10922,6 +11214,35 @@ impl AppManager {
           "navTabs": view_obj.get("navTabs").cloned().unwrap_or_else(|| json!([])),
           "summaryText": view_obj.get("summaryText").and_then(|v| v.as_str()).unwrap_or(""),
         }))
+      }
+
+      "relay.clickOption" => {
+        let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("Missing accountId")?;
+        let label = params.get("label").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if label.is_empty() {
+          return Err("Missing option label".into());
+        }
+        let wv_label = self.ensure_account_view(app, acc_id, false).await?;
+        let wv = app.get_webview(&wv_label).ok_or("Account view unavailable")?;
+        let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
+        let js = muse_scripts::build_relay_click_option_js(label);
+        let obj = Self::eval_json(&wv, &js)
+          .await
+          .unwrap_or_else(|| json!({ "ok": true, "clicked": false }));
+        if obj.get("clicked").and_then(|v| v.as_bool()) == Some(true) {
+          self.inner.lock().await.account_bot_states.insert(acc_id.to_string(), "working".into());
+          self.emit_snapshot(app).await;
+          return Ok(json!({ "clicked": true, "accountId": acc_id }));
+        }
+        let sent = self
+          .inject_text_to_account_internal(app, acc_id, label, true)
+          .await;
+        if sent {
+          self.inner.lock().await.account_bot_states.insert(acc_id.to_string(), "working".into());
+          self.emit_snapshot(app).await;
+          return Ok(json!({ "clicked": false, "sent": true, "accountId": acc_id }));
+        }
+        Err("Option click failed".into())
       }
 
       "relay.approvePending" => {
@@ -15512,5 +15833,50 @@ mod tests {
       error_boundary_decision(&working_chat, false, Some(0), 0, 10_000_000, true),
       ErrorBoundaryDecision::Protected
     );
+  }
+
+  #[test]
+  fn account_browser_args_includes_proxy_server_when_configured() {
+    let base = "--disable-popup-blocking --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+    assert_eq!(AppManager::build_account_browser_args(None), base);
+
+    let socks = Url::parse("socks5://127.0.0.1:12321").unwrap();
+    assert_eq!(
+      AppManager::build_account_browser_args(Some(&socks)),
+      format!("{base} --proxy-server=socks5://127.0.0.1:12321")
+    );
+
+    let socks5h = Url::parse("socks5h://127.0.0.1:10808").unwrap();
+    assert_eq!(
+      AppManager::build_account_browser_args(Some(&socks5h)),
+      format!("{base} --proxy-server=socks5://127.0.0.1:10808")
+    );
+
+    let http = Url::parse("http://127.0.0.1:7890").unwrap();
+    assert_eq!(
+      AppManager::build_account_browser_args(Some(&http)),
+      format!("{base} --proxy-server=http://127.0.0.1:7890")
+    );
+
+    let http_default = Url::parse("http://proxy.example.com:80").unwrap();
+    assert_eq!(
+      AppManager::build_account_browser_args(Some(&http_default)),
+      format!("{base} --proxy-server=http://proxy.example.com:80")
+    );
+
+    let https = Url::parse("https://proxy.example.com:8443").unwrap();
+    assert_eq!(
+      AppManager::build_account_browser_args(Some(&https)),
+      format!("{base} --proxy-server=https://proxy.example.com:8443")
+    );
+
+    let ipv6 = Url::parse("socks5://[::1]:1080").unwrap();
+    assert_eq!(
+      AppManager::build_account_browser_args(Some(&ipv6)),
+      format!("{base} --proxy-server=socks5://[::1]:1080")
+    );
+
+    let ftp = Url::parse("ftp://127.0.0.1:21").unwrap();
+    assert_eq!(AppManager::build_account_browser_args(Some(&ftp)), base);
   }
 }
