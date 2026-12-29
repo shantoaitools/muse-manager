@@ -14,6 +14,7 @@ export interface CompactNavPrefs {
   hideGroups: boolean;
   hideSkillsPlugins: boolean;
   hideMuseCode: boolean;
+  hideMuseNetwork: boolean;
 }
 
 export const DEFAULT_COMPACT_NAV_PREFS: CompactNavPrefs = {
@@ -21,6 +22,7 @@ export const DEFAULT_COMPACT_NAV_PREFS: CompactNavPrefs = {
   hideGroups: false,
   hideSkillsPlugins: false,
   hideMuseCode: false,
+  hideMuseNetwork: false,
 };
 
 export function normalizeCompactNavPrefs(raw: unknown): CompactNavPrefs {
@@ -31,17 +33,19 @@ export function normalizeCompactNavPrefs(raw: unknown): CompactNavPrefs {
     hideGroups: obj.hideGroups === true,
     hideSkillsPlugins: obj.hideSkillsPlugins === true,
     hideMuseCode: obj.hideMuseCode === true,
+    hideMuseNetwork: obj.hideMuseNetwork === true,
   };
 }
 
 export function isNavTabVisible(
-  tab: "groups" | "skills_plugins" | "muse_code",
+  tab: "groups" | "skills_plugins" | "muse_code" | "muse_network",
   prefs: CompactNavPrefs
 ): boolean {
   if (prefs.minimalMode) return false;
   if (tab === "groups") return !prefs.hideGroups;
   if (tab === "skills_plugins") return !prefs.hideSkillsPlugins;
   if (tab === "muse_code") return !prefs.hideMuseCode;
+  if (tab === "muse_network") return !prefs.hideMuseNetwork;
   return true;
 }
 

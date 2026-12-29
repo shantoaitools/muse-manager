@@ -70,11 +70,14 @@ test("compact nav prefs hide all optional tabs in minimalMode and individual tab
   assert.equal(isNavTabVisible("groups", minimal), false);
   assert.equal(isNavTabVisible("skills_plugins", minimal), false);
   assert.equal(isNavTabVisible("muse_code", minimal), false);
+  assert.equal(isNavTabVisible("muse_network", minimal), false);
 
-  const custom = normalizeCompactNavPrefs({ minimalMode: false, hideGroups: true, hideMuseCode: false });
+  const custom = normalizeCompactNavPrefs({ minimalMode: false, hideGroups: true, hideMuseCode: false, hideMuseNetwork: true });
   assert.equal(isNavTabVisible("groups", custom), false);
   assert.equal(isNavTabVisible("skills_plugins", custom), true);
   assert.equal(isNavTabVisible("muse_code", custom), true);
+  assert.equal(isNavTabVisible("muse_network", custom), false);
+  assert.equal(isNavTabVisible("muse_network", normalizeCompactNavPrefs({})), true);
 });
 
 test("isTimezoneMismatchedForCountry catches clear mismatches and allows matching regions", () => {

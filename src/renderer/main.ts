@@ -2562,11 +2562,15 @@ function renderTopBar(): string {
               </button>`
             : ""
         }
-        <button class="nav-pill ${sec === "network" ? "active" : ""}" data-nav="network">
-          ${ICO.globe}
-          <span>Muse Network</span>
-          ${(snapshot.networkProjects?.length ?? 0) > 0 ? `<span class="nav-count">${snapshot.networkProjects!.length}</span>` : ""}
-        </button>
+        ${
+          isNavTabVisible("muse_network", navPrefs)
+            ? `<button class="nav-pill ${sec === "network" ? "active" : ""}" data-nav="network">
+                ${ICO.globe}
+                <span>Muse Network</span>
+                ${(snapshot.networkProjects?.length ?? 0) > 0 ? `<span class="nav-count">${snapshot.networkProjects!.length}</span>` : ""}
+              </button>`
+            : ""
+        }
         ${
           isNavTabVisible("skills_plugins", navPrefs)
             ? `<button class="nav-pill ${sec === "skills_plugins" ? "active" : ""}" data-nav="skills_plugins">
@@ -6529,7 +6533,7 @@ function renderSettingsStage(): string {
                 <div class="toggle-row">
                   <div>
                     <strong>Minimal Mode (Accounts Only)</strong>
-                    <small>Hide Groups, Skills/Plugins, and Muse Code from the top bar for a distraction-free account view.</small>
+                    <small>Hide Groups, Muse Network, Skills/Plugins, and Muse Code from the top bar for a distraction-free account view.</small>
                   </div>
                   <input type="checkbox" class="switch" id="set-minimal-mode" ${navPrefs.minimalMode ? "checked" : ""} />
                 </div>
@@ -6538,6 +6542,7 @@ function renderSettingsStage(): string {
                     ? `<div class="compact-nav-checks">
                         <span class="compact-nav-label">Visible topbar modules:</span>
                         <label class="compact-nav-check"><input type="checkbox" id="set-show-groups" ${!navPrefs.hideGroups ? "checked" : ""} /> Groups</label>
+                        <label class="compact-nav-check"><input type="checkbox" id="set-show-muse-network" ${!navPrefs.hideMuseNetwork ? "checked" : ""} /> Muse Network</label>
                         <label class="compact-nav-check"><input type="checkbox" id="set-show-skills" ${!navPrefs.hideSkillsPlugins ? "checked" : ""} /> Skills & Plugins</label>
                         <label class="compact-nav-check"><input type="checkbox" id="set-show-muse-code" ${!navPrefs.hideMuseCode ? "checked" : ""} /> Muse Code</label>
                       </div>`
@@ -11315,6 +11320,10 @@ function bindEvents(): void {
   });
   document.getElementById("set-show-groups")?.addEventListener("change", (e) => {
     saveCompactNavPrefs({ hideGroups: !(e.target as HTMLInputElement).checked });
+    render();
+  });
+  document.getElementById("set-show-muse-network")?.addEventListener("change", (e) => {
+    saveCompactNavPrefs({ hideMuseNetwork: !(e.target as HTMLInputElement).checked });
     render();
   });
   document.getElementById("set-show-skills")?.addEventListener("change", (e) => {
