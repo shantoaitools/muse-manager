@@ -1,11 +1,11 @@
 {
-  "lastSyncDate": "2026-12-27",
-  "lastSyncNote": "Initial base snapshot imported from upstream v1.9.9; custom changes #1-#8 applied on top. Update upstreamBaseVersion/upstreamBaseCommit/ourVersion/lastSyncDate on every upstream sync (see UPDATING.md).",
+  "lastSyncDate": "2026-12-29",
+  "lastSyncNote": "Merged upstream v1.9.10+v1.9.11+post-release fixes (main 835eb4d) preserving all Muse Manager customizations; Russian/Vietnamese/Chinese/Korean dropped (English-only).",
   "ourRepo": "shantoaitools/muse-manager",
-  "ourVersion": "1.9.9-custom.9",
-  "releaseTag": "v1.9.9-custom.9",
-  "upstreamBaseCommit": "134357fbf3eccf98bdedcbe860242346d0ad8ae9",
-  "upstreamBaseVersion": "1.9.9",
+  "ourVersion": "1.9.11-custom.1",
+  "releaseTag": "v1.9.11-custom.1",
+  "upstreamBaseCommit": "835eb4d6acb1f831d7e814fc31369f2248300e21",
+  "upstreamBaseVersion": "1.9.11",
   "upstreamRepo": "lucaisgrowing/muse-switcher",
   "versionScheme": "<upstream core>-custom.<n>, e.g. 1.9.9-custom.1. The custom revision sorts after the plain core: 1.9.9 < 1.9.9-custom.1 < 1.9.9-custom.2 < 1.9.10. See UPDATING.md."
 }

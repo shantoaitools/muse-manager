@@ -45,7 +45,6 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Hub
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
@@ -91,6 +90,7 @@ import org.museswitcher.android.ui.theme.AtelierDanger
 import org.museswitcher.android.ui.theme.AtelierOnline
 import org.museswitcher.android.ui.theme.AtelierPrimaryLight
 import org.museswitcher.android.ui.theme.AtelierWarn
+import org.museswitcher.android.webview.DownloadProgressState
 
 @Composable
 fun MainScreen(
@@ -103,6 +103,8 @@ fun MainScreen(
     systemWebViewVersion: String,
     locale: UiLocale,
     updateInfo: ReleaseUpdateInfo?,
+    showBottomAccountBar: Boolean = false,
+    downloadProgress: DownloadProgressState? = null,
     webViewContainer: FrameLayout,
     onOpenDrawer: () -> Unit,
     onSelectAccount: (AccountRecord) -> Unit,
@@ -258,26 +260,16 @@ fun MainScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(54.dp)
-                                .padding(horizontal = 4.dp),
+                                .height(52.dp)
+                                .padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            IconButton(
-                                onClick = onOpenDrawer,
-                                modifier = Modifier.size(36.dp),
-                            ) {
-                                Icon(
-                                    Icons.Default.Menu,
-                                    contentDescription = "Accounts",
-                                )
-                            }
-
                             Box(
                                 modifier = Modifier
                                     .size(30.dp)
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(MaterialTheme.colorScheme.surface)
-                                    .border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                                    .border(0.6.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
                                     .clickable { onOpenDrawer() },
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -289,62 +281,72 @@ fun MainScreen(
                                         .graphicsLayer(scaleX = 1.55f, scaleY = 1.55f),
                                 )
                             }
-                            Spacer(Modifier.width(7.dp))
+                            Spacer(Modifier.width(8.dp))
 
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable { onOpenDrawer() },
-                            ) {
-                                Text(
-                                    text = "Muse Manager",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (activeAccount != null) {
-                                    val sub = buildAccountSubtitle(activeAccount, locale)
+                            if (activeAccount != null) {
+                                val remPct = AccountRouting.remainingQuotaPercent(activeAccount)
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onOpenDrawer() }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    Text(
+                                        text = "Muse Manager",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                    )
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                                     ) {
-                                        Row(
+                                        Box(
                                             modifier = Modifier
-                                                .widthIn(max = if (sub.isNotEmpty()) 116.dp else 190.dp)
-                                                .clip(RoundedCornerShape(99.dp))
-                                                .background(MaterialTheme.colorScheme.primaryContainer)
-                                                .padding(horizontal = 6.dp, vertical = 1.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(5.5.dp)
-                                                    .clip(CircleShape)
-                                                    .background(statusDotColor(activeAccount))
-                                            )
-                                            Spacer(Modifier.width(4.dp))
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(statusDotColor(activeAccount)),
+                                        )
+                                        Text(
+                                            text = activeAccount.alias,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.widthIn(max = 136.dp),
+                                        )
+                                        if (remPct != null) {
                                             Text(
-                                                text = activeAccount.alias,
+                                                text = "$remPct%",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.SemiBold,
-                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
+                                                color = when {
+                                                    remPct <= 15 -> AtelierDanger
+                                                    remPct >= 60 -> AtelierOnline
+                                                    else -> MaterialTheme.colorScheme.primary
+                                                },
                                             )
                                         }
-                                        if (sub.isNotEmpty()) {
-                                            Text(
-                                                text = sub,
-                                                modifier = Modifier.weight(1f, fill = false),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
+                                        Text(
+                                            text = if (sortedAccounts.size >= 2) "▾ ${sortedAccounts.size}" else "▾",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
                                 }
+                            } else {
+                                Text(
+                                    text = "Muse Manager",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable { onOpenDrawer() },
+                                )
                             }
 
                             if (sortedAccounts.size >= 2) {
@@ -513,14 +515,68 @@ fun MainScreen(
                                 }
                             }
                         }
+
+                        if (downloadProgress != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = "↓ ${downloadProgress.fileName}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        val progressLabel = if (downloadProgress.totalBytes > 0L) {
+                                            val pct = ((downloadProgress.receivedBytes * 100L) / downloadProgress.totalBytes).coerceIn(0L, 100L)
+                                            "${pct}% · ${formatCompactSize(downloadProgress.receivedBytes)} / ${formatCompactSize(downloadProgress.totalBytes)}"
+                                        } else {
+                                            formatCompactSize(downloadProgress.receivedBytes)
+                                        }
+                                        Text(
+                                            text = progressLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                    if (downloadProgress.totalBytes > 0L) {
+                                        val frac = (downloadProgress.receivedBytes.toFloat() / downloadProgress.totalBytes.toFloat()).coerceIn(0f, 1f)
+                                        LinearProgressIndicator(
+                                            progress = { frac },
+                                            modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(99.dp)),
+                                        )
+                                    } else {
+                                        LinearProgressIndicator(
+                                            modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(99.dp)),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             },
             bottomBar = {
-                if (sortedAccounts.size >= 2) {
+                if (showBottomAccountBar && sortedAccounts.size >= 2) {
                     Surface(
                         color = MaterialTheme.colorScheme.background,
-                        tonalElevation = 2.dp,
+                        tonalElevation = 1.dp,
                     ) {
                         Column(modifier = Modifier.navigationBarsPadding()) {
                             HorizontalDivider(thickness = 0.5.dp)
@@ -528,7 +584,7 @@ fun MainScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -556,8 +612,9 @@ fun MainScreen(
                                             .background(bg)
                                             .border(1.dp, borderCol, RoundedCornerShape(99.dp))
                                             .clickable { onSelectAccount(acc) }
-                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
                                         verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
                                         Box(
                                             modifier = Modifier
@@ -565,7 +622,6 @@ fun MainScreen(
                                                 .clip(CircleShape)
                                                 .background(statusDotColor(acc))
                                         )
-                                        Spacer(Modifier.width(6.dp))
                                         Text(
                                             text = acc.alias,
                                             style = MaterialTheme.typography.labelMedium,
@@ -576,9 +632,10 @@ fun MainScreen(
                                                 MaterialTheme.colorScheme.onSurface
                                             },
                                             maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.widthIn(max = 104.dp),
                                         )
                                         AccountRouting.remainingQuotaPercent(acc)?.let { rem ->
-                                            Spacer(Modifier.width(5.dp))
                                             Text(
                                                 text = "$rem%",
                                                 style = MaterialTheme.typography.labelSmall,
@@ -602,7 +659,7 @@ fun MainScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
-                    .then(if (sortedAccounts.size < 2) Modifier.navigationBarsPadding() else Modifier)
+                    .then(if (!(showBottomAccountBar && sortedAccounts.size >= 2)) Modifier.navigationBarsPadding() else Modifier)
                     .consumeWindowInsets(innerPadding)
                     .imePadding(),
             ) {
@@ -637,32 +694,51 @@ private fun DrawerAccountCard(
     onDelete: () -> Unit,
 ) {
     val bg = if (isActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surface
-    val border = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+    val border = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)
+    val remPct = AccountRouting.remainingQuotaPercent(account)
+    val usedFraction = remPct?.let { ((100 - it).coerceIn(0, 100)) / 100f }
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(bg)
-            .border(1.dp, border, RoundedCornerShape(12.dp))
+            .border(1.dp, border, RoundedCornerShape(14.dp))
             .clickable { onSelect() }
-            .padding(10.dp),
+            .padding(11.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             AccountAvatar(
                 alias = account.alias,
                 colorHex = account.avatarColor,
                 statusColor = statusDotColor(account),
-                sizeDp = 34,
+                sizeDp = 36,
             )
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = account.alias,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        text = account.alias,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (!account.proxyUrl.isNullOrBlank()) {
+                        Text(
+                            text = "Proxy",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                }
                 val sub = buildAccountSubtitle(account, locale)
                     .ifEmpty { account.email ?: "Tap to sign in" }
                 Text(
@@ -673,6 +749,23 @@ private fun DrawerAccountCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+
+        if (usedFraction != null) {
+            Spacer(Modifier.height(7.dp))
+            LinearProgressIndicator(
+                progress = { usedFraction },
+                color = when {
+                    remPct <= 15 -> AtelierDanger
+                    remPct >= 60 -> AtelierOnline
+                    else -> MaterialTheme.colorScheme.primary
+                },
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(99.dp)),
+            )
         }
 
         if (isActive) {
@@ -814,4 +907,13 @@ private fun buildAccountSubtitle(acc: AccountRecord, locale: UiLocale): String {
         parts.add(acc.email)
     }
     return parts.joinToString(" · ")
+}
+
+private fun formatCompactSize(bytes: Long): String {
+    if (bytes < 0L) return "0 B"
+    val kb = bytes / 1024.0
+    if (kb < 1.0) return "$bytes B"
+    val mb = kb / 1024.0
+    if (mb < 1.0) return String.format(java.util.Locale.US, "%.0f KB", kb)
+    return String.format(java.util.Locale.US, "%.1f MB", mb)
 }

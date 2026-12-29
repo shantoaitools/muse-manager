@@ -65,6 +65,7 @@ class ProfileWebViewPool(
     private val isTransferOrSkillsBusy: () -> Boolean = { false },
     /** False while the app is backgrounded; the watchdog stays idle then. */
     private val isAppForeground: () -> Boolean = { true },
+    private val onDownloadProgress: (DownloadProgressState?) -> Unit = {},
 ) {
     companion object {
         const val MUSE_HOME_URL = "https://muse.ai/"
@@ -354,7 +355,7 @@ class ProfileWebViewPool(
         WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
 
     private val proxyManager = AccountProxyManager()
-    private val downloadHelper = MediaDownloadHelper(context, proxyManager)
+    private val downloadHelper = MediaDownloadHelper(context, proxyManager, onDownloadProgress)
 
     private fun uiLocale(): UiLocale = AppLang.resolve(currentSettings.language)
 
@@ -1235,7 +1236,9 @@ class ProfileWebViewPool(
                     (host == "muse.ai" || host.endsWith(".muse.ai")) &&
                     !path.startsWith("/login") &&
                     !path.startsWith("/auth") &&
-                    !path.startsWith("/oauth")
+                    !path.startsWith("/oauth") &&
+                    !path.startsWith("/api/auth") &&
+                    !path.contains("/callback")
                 if (isMuseSpaceOrApp) {
                     hostWebView.loadUrl(uri.toString())
                     runCatching { dialog.dismiss() }

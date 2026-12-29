@@ -105,6 +105,7 @@ import org.museswitcher.android.ui.TransferTargetPickerDialog
 import org.museswitcher.android.ui.SettingsScreen
 import org.museswitcher.android.ui.UpdateAvailableDialog
 import org.museswitcher.android.ui.theme.MuseAtelierTheme
+import org.museswitcher.android.webview.DownloadProgressState
 import org.museswitcher.android.webview.ProfileWebViewPool
 import org.museswitcher.android.webview.TransferSkillsJs
 import java.io.File
@@ -124,6 +125,7 @@ class MainActivity : ComponentActivity() {
 
     private var appState by mutableStateOf(PersistedAppState())
     private var pageProgress by mutableIntStateOf(0)
+    private var fileDownloadProgress by mutableStateOf<DownloadProgressState?>(null)
     private var toastMessage by mutableStateOf<String?>(null)
     private var busyStatus by mutableStateOf<String?>(null)
     private var updateInfo by mutableStateOf<ReleaseUpdateInfo?>(null)
@@ -333,6 +335,9 @@ class MainActivity : ComponentActivity() {
             onToast = { showMessage(it) },
             isTransferOrSkillsBusy = { transferInProgress || skillsAttachInProgress },
             isAppForeground = { isAppForeground },
+            onDownloadProgress = { state ->
+                fileDownloadProgress = state
+            },
         )
         webViewPool.updateSettings(appState.settings)
         networkEngine = MuseNetworkEngine(
@@ -496,6 +501,8 @@ class MainActivity : ComponentActivity() {
                         systemWebViewVersion = webViewPool.systemWebViewVersion,
                         locale = locale,
                         updateInfo = updateInfo,
+                        showBottomAccountBar = appState.settings.showBottomAccountBar,
+                        downloadProgress = fileDownloadProgress,
                         webViewContainer = webViewPool.containerView(),
                         onOpenDrawer = { scope.launch { drawerState.open() } },
                         onSelectAccount = { acc ->

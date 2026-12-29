@@ -46,6 +46,13 @@ data class SavedMediaResult(
     val displayLocation: String,
 )
 
+data class DownloadProgressState(
+    val id: String,
+    val fileName: String,
+    val receivedBytes: Long,
+    val totalBytes: Long, // <= 0 means indeterminate
+)
+
 /**
  * Handles WebView downloads on Android:
  * - Supports `https://` via fail-closed proxied OkHttp with safe redirect handling (no cross-origin cookie leak, no HTTPS downgrade, no loopback/private redirect)
@@ -56,6 +63,7 @@ data class SavedMediaResult(
 class MediaDownloadHelper(
     private val context: Context,
     private val proxyManager: AccountProxyManager,
+    private val onProgressChanged: (DownloadProgressState?) -> Unit = {},
 ) {
     private data class BlobTransfer(
         val id: String,
@@ -90,6 +98,36 @@ class MediaDownloadHelper(
         Thread(r, "muse-dl-reaper").apply { isDaemon = true }
     }
     private val activeBlobTransfers = ConcurrentHashMap<String, BlobTransfer>()
+    private val activeDownloadStates = LinkedHashMap<String, DownloadProgressState>()
+
+    private fun publishProgress() {
+        if (destroyed.get()) return
+        // Read current map state inside mainHandler.post so out-of-order background threads
+        // can never deliver a stale non-null snapshot after completion clears it.
+        mainHandler.post {
+            if (destroyed.get()) return@post
+            val snapshot = synchronized(activeDownloadStates) {
+                activeDownloadStates.values.lastOrNull()
+            }
+            onProgressChanged(snapshot)
+        }
+    }
+
+    private fun updateDownloadProgress(id: String, fileName: String, receivedBytes: Long, totalBytes: Long) {
+        synchronized(activeDownloadStates) {
+            activeDownloadStates[id] = DownloadProgressState(id, fileName, receivedBytes, totalBytes)
+        }
+        publishProgress()
+    }
+
+    private fun clearDownloadProgress(id: String) {
+        val removed = synchronized(activeDownloadStates) {
+            activeDownloadStates.remove(id) != null
+        }
+        if (removed) {
+            publishProgress()
+        }
+    }
 
     init {
         // Prune orphaned temp files older than 1 hour from prior crashes
@@ -112,6 +150,7 @@ class MediaDownloadHelper(
             blobExecutor.execute {
                 for (t in expired) {
                     if (activeBlobTransfers.remove(t.id) != null) {
+                        clearDownloadProgress(t.id)
                         closeAndDelete(t)
                         if (t.captureDir != null) {
                             postCaptureFailed(t, "Save timed out, please retry")
@@ -180,8 +219,10 @@ class MediaDownloadHelper(
             }
             return
         }
+        val dlId = UUID.randomUUID().toString()
         val initialName = pickBestFileName(contentDisposition, null, url)
         if (captureDir == null) {
+            updateDownloadProgress(dlId, initialName, 0L, -1L)
             postToastSafe(
                 onToast,
                 "Download started: $initialName",
@@ -189,7 +230,10 @@ class MediaDownloadHelper(
         }
 
         httpExecutor.execute {
-            if (destroyed.get()) return@execute
+            if (destroyed.get()) {
+                clearDownloadProgress(dlId)
+                return@execute
+            }
             val tempFile = File(cacheDownloadDir(), "http_${UUID.randomUUID()}.tmp")
             try {
                 val originHost = url.toHttpUrlOrNull()?.host?.lowercase()
@@ -247,8 +291,13 @@ class MediaDownloadHelper(
                                 val serverMime = resp.header("Content-Type")?.substringBefore(';')?.trim()
                                 val bestName = pickBestFileName(serverCd, contentDisposition, currentUrl)
                                 val bestMime = serverMime?.takeIf { it.isNotBlank() } ?: declaredMime
+                                val expectedTotal = body.contentLength()
+                                if (captureDir == null) {
+                                    updateDownloadProgress(dlId, bestName, 0L, expectedTotal)
+                                }
 
                                 var total = 0L
+                                var lastEmitMs = System.currentTimeMillis()
                                 BufferedOutputStream(FileOutputStream(tempFile)).use { out ->
                                     body.byteStream().use { input ->
                                         val buf = ByteArray(32 * 1024)
@@ -271,9 +320,19 @@ class MediaDownloadHelper(
                                                 )
                                             }
                                             out.write(buf, 0, n)
+                                            if (captureDir == null) {
+                                                val nowMs = System.currentTimeMillis()
+                                                if (nowMs - lastEmitMs >= 120L) {
+                                                    lastEmitMs = nowMs
+                                                    updateDownloadProgress(dlId, bestName, total, expectedTotal)
+                                                }
+                                            }
                                         }
                                     }
                                     out.flush()
+                                }
+                                if (captureDir == null) {
+                                    updateDownloadProgress(dlId, bestName, total, expectedTotal)
                                 }
 
                                 if (total <= 0L) {
@@ -305,6 +364,8 @@ class MediaDownloadHelper(
                         "Download failed: ${e.message ?: "network error"}",
                     )
                 }
+            } finally {
+                clearDownloadProgress(dlId)
             }
         }
     }
@@ -323,6 +384,12 @@ class MediaDownloadHelper(
         onCaptured: ((File, String) -> Unit)? = null,
         onCaptureFailed: ((String) -> Unit)? = null,
     ): String {
+        if (destroyed.get()) {
+            if (captureDir != null) {
+                mainHandler.post { onCaptureFailed?.invoke("Download helper is unavailable") }
+            }
+            return ""
+        }
         val transferId = UUID.randomUUID().toString()
         activeBlobTransfers[transferId] = BlobTransfer(
             id = transferId,
@@ -337,6 +404,7 @@ class MediaDownloadHelper(
         )
         if (captureDir == null) {
             val display = suggestedFileName?.takeIf { it.isNotBlank() } ?: "media"
+            updateDownloadProgress(transferId, display, 0L, -1L)
             postToastSafe(
                 onToast,
                 "Saving: $display",
@@ -369,6 +437,14 @@ class MediaDownloadHelper(
                     BufferedOutputStream(FileOutputStream(f)).also { t.output = it }
                 }
                 out.write(bytes)
+                if (t.captureDir == null) {
+                    updateDownloadProgress(
+                        transferId,
+                        t.suggestedFileName?.takeIf { it.isNotBlank() } ?: "media",
+                        t.bytesWritten,
+                        -1L,
+                    )
+                }
             } catch (e: Exception) {
                 t.failureReason = e.message ?: "chunk write error"
                 closeAndDelete(t)
@@ -441,6 +517,8 @@ class MediaDownloadHelper(
                         "Save failed: ${e.message ?: "write error"}",
                     )
                 }
+            } finally {
+                clearDownloadProgress(transferId)
             }
         }
     }
@@ -455,6 +533,7 @@ class MediaDownloadHelper(
         blobExecutor.execute {
             // Only honor errors for valid, native-initiated transferIds (prevents toast spoofing)
             val t = activeBlobTransfers.remove(transferId) ?: return@execute
+            clearDownloadProgress(transferId)
             t.failureReason = reason ?: "failed"
             closeAndDelete(t)
             if (t.captureDir != null) {
@@ -470,6 +549,9 @@ class MediaDownloadHelper(
 
     fun cancelAll() {
         destroyed.set(true)
+        synchronized(activeDownloadStates) {
+            activeDownloadStates.clear()
+        }
         for (call in activeHttpCalls.toList()) {
             runCatching { call.cancel() }
         }

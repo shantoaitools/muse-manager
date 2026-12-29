@@ -405,11 +405,15 @@
 
   function maybeInterceptAnchorDownload(anchor) {
     if (!anchor || anchor.tagName !== "A") return false;
-    const rawHref = anchor.getAttribute("href") || anchor.href || "";
+    const rawHref = anchor.href || anchor.getAttribute("href") || "";
     if (!rawHref) return false;
     const dlName = (anchor.getAttribute("download") || anchor.download || "").trim();
-    const isBlobOrData = rawHref.startsWith("blob:") || rawHref.startsWith("data:");
-    if (isBlobOrData) {
+    if (rawHref.startsWith("blob:")) {
+      return requestNativeDownload(rawHref, dlName, "");
+    }
+    if (rawHref.startsWith("data:")) {
+      // Respect MuseJsBridge's 700,000-char WebMessage cap so oversized data: URLs fall back cleanly
+      if (rawHref.length > 680000) return false;
       return requestNativeDownload(rawHref, dlName, "");
     }
     if (anchor.hasAttribute("download") && rawHref.startsWith("https://")) {
@@ -505,15 +509,81 @@
     }
   };
 
-  function parseRgbLuminance(bg) {
+  function parseRgbColor(bg) {
     if (!bg || bg === "transparent" || bg === "rgba(0, 0, 0, 0)") return null;
     const m = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
     if (!m) return null;
     if (m[4] !== undefined && parseFloat(m[4]) < 0.1) return null;
-    const r = Number(m[1]) / 255;
-    const g = Number(m[2]) / 255;
-    const b = Number(m[3]) / 255;
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const r = Number(m[1]);
+    const g = Number(m[2]);
+    const b = Number(m[3]);
+    const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+    return { r, g, b, lum, chroma };
+  }
+
+  function hasLightChromaticSurface(el) {
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 5) {
+      if (cur.hasAttribute("data-muse-dark-bg")) return false;
+      const bg = parseRgbColor(getComputedStyle(cur).backgroundColor);
+      if (bg) {
+        return bg.lum > 0.65 && bg.chroma >= 42;
+      }
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return false;
+  }
+
+  let darkCheckedNodes = new WeakSet();
+
+  function clearDarkModeTags() {
+    darkCheckedNodes = new WeakSet();
+    document.querySelectorAll("[data-muse-dark-bg], [data-muse-dark-fg]").forEach((el) => {
+      el.removeAttribute("data-muse-dark-bg");
+      el.removeAttribute("data-muse-dark-fg");
+    });
+  }
+
+  function tagDarkModeSurfaces() {
+    try {
+      if (document.documentElement.getAttribute("data-muse-dark") !== "1") return;
+      const nodes = document.querySelectorAll(
+        "body, main, header, nav, aside, footer, section, article, div, form, textarea, input, button, ul, li, p, span, h1, h2, h3, h4, a, table, tr, td, th"
+      );
+      const limit = Math.min(nodes.length, 1500);
+      // Batch reads first, then writes, to avoid forced synchronous style recalculation thrashing
+      const toBg1 = [];
+      const toBg2 = [];
+      const toFg = [];
+      for (let i = 0; i < limit; i++) {
+        const el = nodes[i];
+        if (!el || el.nodeType !== 1 || darkCheckedNodes.has(el)) continue;
+        darkCheckedNodes.add(el);
+        const hasBgTag = el.hasAttribute("data-muse-dark-bg");
+        const hasFgTag = el.hasAttribute("data-muse-dark-fg");
+        if (hasBgTag && hasFgTag) continue;
+        const cs = getComputedStyle(el);
+        if (!hasBgTag) {
+          const bg = parseRgbColor(cs.backgroundColor);
+          if (bg && bg.lum > 0.72 && bg.chroma < 42) {
+            if (bg.lum > 0.92) toBg1.push(el);
+            else toBg2.push(el);
+          }
+        }
+        if (!hasFgTag) {
+          const fg = parseRgbColor(cs.color);
+          if (fg && fg.lum < 0.42 && fg.chroma < 45 && !hasLightChromaticSurface(el)) {
+            toFg.push(el);
+          }
+        }
+      }
+      for (let i = 0; i < toBg1.length; i++) toBg1[i].setAttribute("data-muse-dark-bg", "1");
+      for (let i = 0; i < toBg2.length; i++) toBg2[i].setAttribute("data-muse-dark-bg", "2");
+      for (let i = 0; i < toFg.length; i++) toFg[i].setAttribute("data-muse-dark-fg", "1");
+    } catch (_) {}
   }
 
   window.__museApplyDarkTheme = function (enabled) {
@@ -524,27 +594,37 @@
       if (!dark) {
         document.documentElement.removeAttribute("data-muse-dark");
         if (styleEl) styleEl.remove();
+        clearDarkModeTags();
         return;
       }
-      // Check if Muse natively switched to dark mode; only apply smart inversion if page is still white
+      // Check if Muse natively switched to dark mode; only apply non-destructive dark CSS if page is still light
       document.documentElement.removeAttribute("data-muse-dark");
-      const bodyLum = document.body ? parseRgbLuminance(getComputedStyle(document.body).backgroundColor) : null;
-      const htmlLum = parseRgbLuminance(getComputedStyle(document.documentElement).backgroundColor);
-      const effectiveLum = bodyLum !== null ? bodyLum : htmlLum;
+      const bodyC = document.body ? parseRgbColor(getComputedStyle(document.body).backgroundColor) : null;
+      const htmlC = parseRgbColor(getComputedStyle(document.documentElement).backgroundColor);
+      const effectiveLum = bodyC !== null ? bodyC.lum : (htmlC !== null ? htmlC.lum : null);
       if (effectiveLum !== null && effectiveLum < 0.35) {
         if (styleEl) styleEl.remove();
+        clearDarkModeTags();
         return;
       }
+      // Non-destructive CSS dark theming: NEVER use filter: invert/hue-rotate on html,
+      // because CSS hue-rotate(180deg) clamps saturated reds into pink even when double-inverted on <img>.
       if (!styleEl) {
         styleEl = document.createElement("style");
         styleEl.id = "muse-manager-dark-css";
         styleEl.textContent = [
-          'html[data-muse-dark="1"] { filter: invert(0.91) hue-rotate(180deg); background: #141518 !important; }',
-          'html[data-muse-dark="1"] img, html[data-muse-dark="1"] video, html[data-muse-dark="1"] picture, html[data-muse-dark="1"] canvas, html[data-muse-dark="1"] iframe, html[data-muse-dark="1"] [data-hatch-avatar-host] { filter: invert(1) hue-rotate(180deg); }',
+          'html[data-muse-dark="1"], html[data-muse-dark="1"] body { background-color: #141518 !important; color: #eceef2 !important; }',
+          'html[data-muse-dark="1"] [data-muse-dark-bg="1"] { background-color: #141518 !important; border-color: rgba(255,255,255,0.10) !important; }',
+          'html[data-muse-dark="1"] [data-muse-dark-bg="2"] { background-color: #1f2228 !important; border-color: rgba(255,255,255,0.12) !important; }',
+          'html[data-muse-dark="1"] [data-muse-dark-fg="1"] { color: #eceef2 !important; }',
+          'html[data-muse-dark="1"] textarea, html[data-muse-dark="1"] input { background-color: #1f2228 !important; color: #eceef2 !important; border-color: rgba(255,255,255,0.14) !important; }',
+          'html[data-muse-dark="1"] textarea::placeholder, html[data-muse-dark="1"] input::placeholder { color: #8c929e !important; }',
         ].join("\n");
         (document.head || document.documentElement).appendChild(styleEl);
       }
+      darkCheckedNodes = new WeakSet();
       document.documentElement.setAttribute("data-muse-dark", "1");
+      tagDarkModeSurfaces();
     } catch (_) {}
   };
 
@@ -552,6 +632,209 @@
     window.__museApplyDarkTheme(window.__museDarkModeEnabled);
   }
 
-  setInterval(scanPage, 1600);
+  // Reading-history scroll guard for mobile WebView: blocks unsolicited scroll-to-bottom yanks while reading older messages
+  (function () {
+    if (window.__museScrollGuardInstalled) return;
+    window.__museScrollGuardInstalled = true;
+    let userReadingHistory = false;
+    let lockedScroller = null;
+    let prevLockedDist = null;
+    let lastUserScrollInputTs = 0;
+    let lastUserDownScrollTs = 0;
+    let lastUserNavClickTs = 0;
+    let lastTouchY = null;
+    let lastPath = location.pathname + location.search;
+
+    const scrollTopDesc = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
+    const origGetScrollTop = scrollTopDesc && typeof scrollTopDesc.get === "function" ? scrollTopDesc.get : null;
+    const origSetScrollTop = scrollTopDesc && typeof scrollTopDesc.set === "function" ? scrollTopDesc.set : null;
+    const getScrollTop = (el) => {
+      try { return origGetScrollTop ? origGetScrollTop.call(el) : (el.scrollTop || 0); } catch (_) { return 0; }
+    };
+    const isColRev = (el) => {
+      try { return getComputedStyle(el).flexDirection === "column-reverse"; } catch (_) { return false; }
+    };
+    const isMainFeedScroller = (el) => {
+      if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+      if (el === document.body || el === document.documentElement) return false;
+      if (el.closest && el.closest('nav, aside, header, footer, form, pre, code, [role="dialog"], [role="menu"], [contenteditable]')) return false;
+      const ch = el.clientHeight || 0;
+      const sh = el.scrollHeight || 0;
+      if (ch < 180 || sh <= ch + 40) return false;
+      try {
+        const r = el.getBoundingClientRect();
+        if (r.width < 200) return false;
+        const st = getComputedStyle(el);
+        return /(auto|scroll|overlay)/.test(st.overflowY || st.overflow || "");
+      } catch (_) {
+        return false;
+      }
+    };
+    const distFromBottom = (el) => {
+      const st = getScrollTop(el);
+      if (st < 0 || isColRev(el)) return Math.abs(st);
+      return Math.max(0, (el.scrollHeight || 0) - st - (el.clientHeight || 0));
+    };
+    const findFeedFromTarget = (node) => {
+      let cur = node && node.nodeType === 1 ? node : node && node.parentElement;
+      let best = null;
+      for (let d = 0; cur && d < 24; d++, cur = cur.parentElement) {
+        if (isMainFeedScroller(cur)) best = cur;
+      }
+      return best;
+    };
+    const lockFeed = (sc) => {
+      userReadingHistory = true;
+      lockedScroller = sc;
+      prevLockedDist = distFromBottom(sc);
+    };
+    const unlockFeed = () => {
+      userReadingHistory = false;
+      prevLockedDist = null;
+    };
+    const resetIfRouteChanged = () => {
+      const curPath = location.pathname + location.search;
+      if (curPath !== lastPath) {
+        lastPath = curPath;
+        userReadingHistory = false;
+        lockedScroller = null;
+        prevLockedDist = null;
+      }
+    };
+
+    document.addEventListener("touchstart", (ev) => {
+      resetIfRouteChanged();
+      lastTouchY = ev.touches && ev.touches.length === 1 ? ev.touches[0].clientY : null;
+    }, { capture: true, passive: true });
+
+    document.addEventListener("touchmove", (ev) => {
+      if (!ev.touches || ev.touches.length !== 1) {
+        lastTouchY = null;
+        return;
+      }
+      const now = Date.now();
+      lastUserScrollInputTs = now;
+      const sc = findFeedFromTarget(ev.target);
+      if (sc && lastTouchY !== null) {
+        const dy = ev.touches[0].clientY - lastTouchY;
+        lastTouchY = ev.touches[0].clientY;
+        if (dy > 2) {
+          lockFeed(sc);
+        } else if (dy < -2) {
+          lastUserDownScrollTs = now;
+          if (distFromBottom(sc) <= 24) unlockFeed();
+        }
+      }
+    }, { capture: true, passive: true });
+
+    const clearTouch = () => { lastTouchY = null; };
+    document.addEventListener("touchend", clearTouch, { capture: true, passive: true });
+    document.addEventListener("touchcancel", clearTouch, { capture: true, passive: true });
+
+    document.addEventListener("pointerdown", (ev) => {
+      const now = Date.now();
+      lastUserScrollInputTs = now;
+      const btn = ev.target && ev.target.closest ? ev.target.closest('button, [role="button"], a[href]') : null;
+      if (btn) {
+        const lbl = ((btn.getAttribute("aria-label") || "") + " " + (btn.getAttribute("title") || "") + " " + (btn.textContent || "")).toLowerCase();
+        const isExplicitNav = /send|submit|bottom|latest/.test(lbl);
+        const insideLockedFeed = Boolean(lockedScroller && lockedScroller.isConnected && lockedScroller.contains(btn));
+        if (isExplicitNav) {
+          lastUserNavClickTs = now;
+          unlockFeed();
+        } else if (!insideLockedFeed) {
+          lastUserNavClickTs = now;
+        }
+      }
+    }, { capture: true, passive: true });
+
+    document.addEventListener("scroll", (ev) => {
+      resetIfRouteChanged();
+      const sc = ev.target;
+      if (!isMainFeedScroller(sc)) return;
+      const d = distFromBottom(sc);
+      const now = Date.now();
+      if (userReadingHistory && sc === lockedScroller) {
+        if (prevLockedDist !== null && d < prevLockedDist - 1 && now - lastUserDownScrollTs < 450) {
+          lastUserDownScrollTs = now;
+        }
+        prevLockedDist = d;
+        if (d <= 20 && (now - lastUserDownScrollTs < 650 || now - lastUserNavClickTs < 450)) {
+          unlockFeed();
+        }
+      } else if (!userReadingHistory && d > 60 && now - lastUserScrollInputTs < 600) {
+        lockFeed(sc);
+      }
+    }, { capture: true, passive: true });
+
+    const shouldBlockProgrammaticScroll = (targetEl, isDownward, allowDescendant) => {
+      resetIfRouteChanged();
+      if (!userReadingHistory) return false;
+      if (Date.now() - lastUserNavClickTs < 300) return false;
+      if (!lockedScroller || !lockedScroller.isConnected) {
+        unlockFeed();
+        lockedScroller = null;
+        return false;
+      }
+      if (!isDownward) return false;
+      if (targetEl === lockedScroller) return true;
+      return Boolean(allowDescendant && targetEl instanceof Node && lockedScroller.contains(targetEl));
+    };
+
+    if (origGetScrollTop && origSetScrollTop) {
+      try {
+        Object.defineProperty(Element.prototype, "scrollTop", {
+          configurable: true,
+          enumerable: scrollTopDesc.enumerable,
+          get() { return origGetScrollTop.call(this); },
+          set(val) {
+            const cur = origGetScrollTop.call(this);
+            const num = Number(val);
+            if (shouldBlockProgrammaticScroll(this, Number.isFinite(num) && num > cur + 8, false)) return;
+            origSetScrollTop.call(this, val);
+          },
+        });
+      } catch (_) {}
+    }
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    if (typeof origScrollIntoView === "function") {
+      Element.prototype.scrollIntoView = function (...args) {
+        if (shouldBlockProgrammaticScroll(this, true, true)) return;
+        return origScrollIntoView.apply(this, args);
+      };
+    }
+    const wrapScrollTo = (origFn) => function (...args) {
+      let targetTop = null;
+      if (args.length >= 2 && typeof args[1] === "number") targetTop = args[1];
+      else if (args[0] && typeof args[0] === "object" && typeof args[0].top === "number") targetTop = args[0].top;
+      if (shouldBlockProgrammaticScroll(this, targetTop !== null && targetTop > getScrollTop(this) + 8, false)) return;
+      return origFn.apply(this, args);
+    };
+    if (typeof Element.prototype.scrollTo === "function") Element.prototype.scrollTo = wrapScrollTo(Element.prototype.scrollTo);
+    if (typeof Element.prototype.scroll === "function") Element.prototype.scroll = wrapScrollTo(Element.prototype.scroll);
+    const origScrollBy = Element.prototype.scrollBy;
+    if (typeof origScrollBy === "function") {
+      Element.prototype.scrollBy = function (...args) {
+        let dy = 0;
+        if (args.length >= 2 && typeof args[1] === "number") dy = args[1];
+        else if (args[0] && typeof args[0] === "object" && typeof args[0].top === "number") dy = args[0].top;
+        if (shouldBlockProgrammaticScroll(this, dy > 8, false)) return;
+        return origScrollBy.apply(this, args);
+      };
+    }
+  })();
+
+  let lastDarkRoute = location.href;
+  setInterval(function () {
+    scanPage();
+    if (window.__museDarkModeEnabled === true) {
+      if (location.href !== lastDarkRoute) {
+        lastDarkRoute = location.href;
+        window.__museApplyDarkTheme(true);
+      } else if (document.documentElement.getAttribute("data-muse-dark") === "1") {
+        tagDarkModeSurfaces();
+      }
+    }
+  }, 1600);
   setTimeout(scanPage, 600);
 })();

@@ -199,6 +199,7 @@ data class AppSettings(
     val autoApproveAllTools: Boolean = false,
     val maxWarmWebViews: Int = 4,
     val desktopUserAgent: Boolean = false,
+    val showBottomAccountBar: Boolean = false,
     val darkMode: String = "system", // "system" | "light" | "dark"
     val language: String = "en-US", // legacy persisted value; UI is English-only, any stored value decodes and normalizes to English
     val notificationsEnabled: Boolean = true,

@@ -390,6 +390,15 @@ fun SettingsScreen(
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), thickness = 0.5.dp)
 
+                SettingsToggleRow(
+                    title = "Show Bottom Account Switcher Bar",
+                    subtitle = "Keep a compact one-thumb account strip at the bottom; turn off to switch via the topbar drawer",
+                    checked = settings.showBottomAccountBar,
+                    onCheckedChange = { onUpdateSettings(settings.copy(showBottomAccountBar = it)) },
+                )
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), thickness = 0.5.dp)
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
