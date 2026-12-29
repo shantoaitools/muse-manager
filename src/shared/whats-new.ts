@@ -29,6 +29,19 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
+    version: "1.9.9-custom.9",
+    headline: "What's New in v1.9.9-custom.9",
+    items: [
+      {
+        id: "taskbar-logo-refresh",
+        badge: "BRANDING",
+        title: "New Logo on the Taskbar",
+        desc: "The Windows taskbar, pinned shortcut, Start Menu and Desktop shortcuts now refresh to the new Muse Manager logo on update instead of keeping the previous logo cached from an older install.",
+        actionLabel: "Nice",
+      },
+    ],
+  },
+  {
     version: "1.9.9-custom.8",
     headline: "What's New in v1.9.9-custom.8",
     items: [

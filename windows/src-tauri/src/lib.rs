@@ -72,6 +72,23 @@ fn set_app_user_model_id() {
 #[cfg(not(windows))]
 fn set_app_user_model_id() {}
 
+/// Tell Explorer associations/icons changed so the taskbar re-reads the
+/// current logo instead of serving the cached icon of an older install.
+#[cfg(windows)]
+fn refresh_shell_icon_cache() {
+  #[link(name = "shell32")]
+  extern "system" {
+    fn SHChangeNotify(event_id: i32, flags: u32, item1: *const core::ffi::c_void, item2: *const core::ffi::c_void);
+  }
+  const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+  unsafe {
+    SHChangeNotify(SHCNE_ASSOCCHANGED, 0, core::ptr::null(), core::ptr::null());
+  }
+}
+
+#[cfg(not(windows))]
+fn refresh_shell_icon_cache() {}
+
 pub fn run() {
   set_app_user_model_id();
   if !acquire_single_instance_or_wake_existing() {
@@ -147,6 +164,13 @@ pub fn run() {
         .inner_size(1360.0, 880.0)
         .min_inner_size(980.0, 640.0)
         .build()?;
+      // Re-assert the window icon after creation (WM_SETICON) and flush
+      // Explorer's icon cache: a pinned taskbar shortcut from an older
+      // install otherwise keeps showing the previous logo indefinitely.
+      if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png")) {
+        let _ = main_window.set_icon(icon);
+      }
+      refresh_shell_icon_cache();
 
       if let Some(saved) = mgr.saved_window_bounds_sync() {
         let w = saved.width.max(980);

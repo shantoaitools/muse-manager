@@ -19,7 +19,8 @@
       "nsis"
     ],
     "resources": {
-      "../../dist-mobile/": "mobile/"
+      "../../dist-mobile/": "mobile/",
+      "icons/icon.ico": "app-icon.ico"
     },
     "windows": {
       "nsis": {
@@ -30,7 +31,8 @@
           "English"
         ],
         "headerImage": "icons/nsis-header.bmp",
-        "sidebarImage": "icons/nsis-sidebar.bmp"
+        "sidebarImage": "icons/nsis-sidebar.bmp",
+        "installerHooks": "installer-hooks.nsh"
       }
     },
     "icon": [
