@@ -775,6 +775,61 @@ export const EXPERT_TEMPLATES: OpsExpertTemplate[] = [
   },
 ];
 
+/**
+ * The 15-expert business team (e-commerce operations), offered as a
+ * one-click team creation. Names match the reference Team Directory layout.
+ */
+export const BUSINESS_TEAM_TEMPLATES: OpsExpertTemplate[] = [
+  { id: "sales-offer-expert", name: "Sales & Offer Expert", title: "Sales & Offer Expert", department: "Sales", icon: "🏷️", role: "worker",
+    responsibility: "Owns offers, pricing promotions and sales pushes: plans campaigns, checks margins, and reports what each offer actually sold." },
+  { id: "pa-personal-assistant", name: "PA (Personal Assistant)", title: "PA (Personal Assistant)", department: "Leadership", icon: "🗂️", role: "coordinator",
+    responsibility: "Personal assistant to the owner: daily briefings, reminders, inbox and calendar follow-ups, and chasing open items until they close." },
+  { id: "pos-expert", name: "POS Expert", title: "POS Expert", department: "Operations", icon: "🧾", role: "worker",
+    responsibility: "Keeps point-of-sale data clean: checks orders, payments and stock entries for mismatches and reports fixes needed." },
+  { id: "seo-expert", name: "SEO Expert", title: "SEO Expert", department: "Marketing", icon: "🔍", role: "worker",
+    responsibility: "Owns search visibility: keyword research, product and collection page optimisation, titles, structure and internal links." },
+  { id: "ads-expert", name: "Ads Expert", title: "Ads Expert", department: "Marketing", icon: "📣", role: "worker",
+    responsibility: "Runs paid ads: campaign setup, budgets, creative testing, and reporting cost per result with clear next actions." },
+  { id: "tracking-expert", name: "Tracking Expert", title: "Tracking Expert", department: "Data", icon: "🎯", role: "worker",
+    responsibility: "Owns analytics and conversion tracking: pixels, events and server-side tracking, verifying every key event fires correctly." },
+  { id: "daily-audit-expert", name: "Daily Audit Expert", title: "Daily Audit Expert", department: "Operations", icon: "✅", role: "integrator",
+    responsibility: "Runs the daily audit: yesterday's sales, orders, ads and issues in one short report with anything abnormal flagged first." },
+  { id: "customer-care-expert", name: "Customer Care Expert", title: "Customer Care Expert", department: "Support", icon: "🎧", role: "worker",
+    responsibility: "Handles customer questions and comments: drafts replies, spots recurring complaints, and escalates urgent cases fast." },
+  { id: "hr-expert", name: "HR Expert", title: "HR Expert", department: "People", icon: "👥", role: "worker",
+    responsibility: "Supports hiring and people operations: job posts, candidate screening summaries, attendance and team follow-ups." },
+  { id: "shopify-store-expert", name: "Shopify Store Expert", title: "Shopify Store Expert", department: "Store", icon: "🛍️", role: "worker",
+    responsibility: "Owns the Shopify store: product uploads, stock and price checks, collections, and keeping listings complete and accurate." },
+  { id: "creative-expert", name: "Creative Expert", title: "Creative Expert", department: "Design", icon: "🎨", role: "worker",
+    responsibility: "Produces ad and product creative: concepts, copy, image briefs and variations, then reviews what performs best." },
+  { id: "ui-ux-expert", name: "UI/UX Expert", title: "UI/UX Expert", department: "Design", icon: "🧩", role: "worker",
+    responsibility: "Improves store and page experience: layout, clarity, mobile usability and checkout friction, with concrete fix lists." },
+  { id: "automation-expert", name: "Automation Expert", title: "Automation Expert", department: "Engineering", icon: "🤖", role: "worker",
+    responsibility: "Builds and maintains automations: order flows, notifications, reports and repetitive tasks turned into reliable systems." },
+  { id: "website-hosting-expert", name: "Website & Hosting Expert", title: "Website & Hosting Expert", department: "Engineering", icon: "🌐", role: "worker",
+    responsibility: "Keeps websites and hosting healthy: uptime, speed, domains, SSL and backups, with issues reported before customers notice." },
+  { id: "cro-expert", name: "CRO Expert", title: "CRO Expert", department: "Marketing", icon: "📈", role: "integrator",
+    responsibility: "Owns conversion rate optimisation: funnel analysis, A/B test ideas, landing page improvements and measured results." },
+];
+
+/**
+ * Business-team templates not already represented among existing experts
+ * (matched by name or title, case-insensitive), so one-click team creation
+ * never duplicates an expert the user already has.
+ */
+export function missingBusinessTeamTemplates(
+  existing: readonly Pick<OpsExpert, "name" | "title">[]
+): OpsExpertTemplate[] {
+  const have = new Set<string>();
+  for (const e of existing) {
+    if (e.name?.trim()) have.add(e.name.trim().toLowerCase());
+    if (e.title?.trim()) have.add(e.title.trim().toLowerCase());
+  }
+  return BUSINESS_TEAM_TEMPLATES.filter(
+    (t) => !have.has(t.name.toLowerCase()) && !have.has(t.title.toLowerCase())
+  );
+}
+
 export interface OpsWorkflowTemplate {
   id: string;
   name: string;
@@ -944,6 +999,66 @@ export function completionForExpert(
     total,
     percent: total === 0 ? null : Math.round((done / total) * 100),
   };
+}
+
+export interface OpsCurrentTask {
+  title: string;
+  status: "running" | "pending";
+}
+
+/**
+ * The expert's current task for directory cards: the most recent running
+ * task, else the most recent pending one, from task records and live
+ * project tasks assigned to the expert's account. Null when the expert has
+ * nothing running or pending ("No pending task on record").
+ */
+export function currentTaskForExpert(
+  state: NetworkOpsState,
+  expert: OpsExpert | string,
+  projects?: readonly NetworkProject[] | null
+): OpsCurrentTask | null {
+  const expertId = typeof expert === "string" ? expert : expert.id;
+  const accountId =
+    typeof expert === "string"
+      ? (state.experts.find((e) => e.id === expertId)?.accountId ?? "")
+      : expert.accountId;
+  const candidates: Array<OpsCurrentTask & { atMs: number }> = [];
+  const recordedTaskIds = new Set<string>();
+  for (const record of state.records) {
+    const mine =
+      record.expertId === expertId ||
+      (!record.expertId && accountId !== "" && record.accountId === accountId);
+    if (!mine) continue;
+    if (record.taskId) recordedTaskIds.add(record.taskId);
+    if (record.status === "running" || record.status === "pending") {
+      candidates.push({
+        title: record.title || "Untitled task",
+        status: record.status,
+        atMs: record.createdAtMs,
+      });
+    }
+  }
+  if (projects && accountId) {
+    for (const project of projects) {
+      for (const task of project.tasks) {
+        if (task.assigneeAccountId !== accountId) continue;
+        if (recordedTaskIds.has(task.id)) continue;
+        if (task.status === "running" || task.status === "pending") {
+          candidates.push({
+            title: task.title || "Untitled task",
+            status: task.status,
+            atMs: project.updatedAtMs ?? project.createdAtMs ?? 0,
+          });
+        }
+      }
+    }
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) =>
+    a.status === b.status ? b.atMs - a.atMs : a.status === "running" ? -1 : 1
+  );
+  const { title, status } = candidates[0];
+  return { title, status };
 }
 
 // ------------------------------------------------------------- date ranges

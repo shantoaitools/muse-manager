@@ -124,16 +124,19 @@ import {
   validateNetworkProject,
 } from "../shared/network";
 import {
+  BUSINESS_TEAM_TEMPLATES,
   EXPERT_TEMPLATES,
   WORKFLOW_TEMPLATES,
   addAudit,
   completionForExpert,
+  currentTaskForExpert,
   computeNextRun,
   createNetworkOpsState,
   dateRangePreset,
   dueSchedules,
   exportOpsReport,
   filterExperts,
+  missingBusinessTeamTemplates,
   normalizeNetworkOpsState,
   opsHealth,
   type NetworkOpsState,
@@ -3407,14 +3410,14 @@ function opsWorkload(expert: OpsRec): { running: number; pending: number; total:
   };
 }
 
-function opsCompletion(expert: OpsRec): { percent: number; done: number; total: number } {
+function opsCompletion(expert: OpsRec): { percent: number | null; done: number; total: number } {
   opsSyncRecords();
   const { fromMs, toMs } = opsDateRange();
   const r = completionForExpert(
     opsState as unknown as NetworkOpsState,
     expert as unknown as NetworkOpsState["experts"][number],
     networkProjects(), fromMs, toMs);
-  return { percent: r.percent ?? 0, done: r.done, total: r.total };
+  return { percent: r.percent, done: r.done, total: r.total };
 }
 
 function opsHealthInfo(): { healthy: boolean; label: string; issues: string[] } {
@@ -3669,7 +3672,7 @@ function opsVisibleExperts(): OpsRec[] {
     list = [...list].sort((a, b) =>
       opsWorkload(b).running + opsWorkload(b).pending - (opsWorkload(a).running + opsWorkload(a).pending));
   } else if (opsExpertSort === "completion") {
-    list = [...list].sort((a, b) => opsCompletion(b).percent - opsCompletion(a).percent);
+    list = [...list].sort((a, b) => (opsCompletion(b).percent ?? -1) - (opsCompletion(a).percent ?? -1));
   }
   return list;
 }
@@ -3755,6 +3758,7 @@ function renderOpsCommand(): string {
     <div class="card-actions">
       ${opsBtn("expert-new", `${ICO.plus} New expert`, "", "btn sm")}
       ${opsBtn("expert-template", "Expert from template", "", "btn sm")}
+      ${opsBtn("expert-team-create", "Create 15-expert team", "", "btn sm")}
       ${opsBtn("broadcast", "Broadcast instruction", "", "btn sm")}
       ${opsBtn("briefing", "Generate briefing", "", "btn sm")}
       ${opsBtn("decision-new", "New decision", "", "btn sm")}
@@ -3885,6 +3889,11 @@ function opsExpertCard(e: OpsRec): string {
   const acc = opsAccount(opsExpertAccountId(e));
   const work = opsWorkload(e);
   const comp = opsCompletion(e);
+  opsSyncRecords();
+  const current = currentTaskForExpert(
+    opsState as unknown as NetworkOpsState,
+    e as unknown as NetworkOpsState["experts"][number],
+    networkProjects());
   const initials = opsS(e.name).split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase() || "?";
   return `<div class="panel-card ops-expert ${opsIsPaused(e) ? "disabled-card" : ""}">
     <div class="field-row" style="align-items:center;gap:10px">
@@ -3898,8 +3907,9 @@ function opsExpertCard(e: OpsRec): string {
     </div>
     <div class="hint-text">${opsIsShared(e) ? "Shared across businesses" : esc((e.businessIds as string[]).map((id: string) => opsBusinessName(id)).join(", "))} · Account: ${esc(acc?.alias || "not linked")}${acc?.authState === "logged_out" ? " (signed out)" : ""}</div>
     ${e.responsibility ? `<div>${esc(e.responsibility)}</div>` : ""}${opsIsPaused(e) && e.pauseReason ? `<div class="hint-text">Paused: ${esc(e.pauseReason)}</div>` : ""}
-    <div class="hint-text">Workload: ${work.running} running · ${work.pending} pending · Completion ${comp.percent}%${comp.total ? ` (${comp.done}/${comp.total})` : ""} in range</div>
-    <div class="ops-progress"><span style="width:${comp.percent}%"></span></div>
+    <div class="hint-text">Current task: ${current ? `${esc(current.title)} (${current.status})` : "No pending task on record"}</div>
+    <div class="hint-text">Workload: ${work.running} running · ${work.pending} pending · ${comp.percent === null ? "No work record" : `Recorded tasks completed ${comp.percent}% (${comp.done}/${comp.total}) in range`}</div>
+    <div class="ops-progress"><span style="width:${comp.percent ?? 0}%"></span></div>
     <div class="card-actions">
       ${opsBtn("expert-instruct", "Give Instruction", e.id, "btn xs primary")}
       ${opsBtn("expert-tasks", "Tasks", e.id)}
@@ -3933,9 +3943,11 @@ function renderOpsTeam(): string {
       </select>
       ${opsBtn("experts-from-accounts", "Create from accounts", "", "btn sm")}
       ${templates.length ? opsBtn("expert-template", "From template", "", "btn sm") : ""}
+      ${opsBtn("expert-team-create", "Create 15-expert team", "", "btn sm")}
       ${opsBtn("expert-new", `${ICO.plus} New expert`, "", "btn sm primary")}
     </div>
-    ${templates.length ? `<div class="hint-text" style="margin-top:8px">Templates: ${templates.map((t) => esc(t.name)).join(" · ")}</div>` : ""}
+    <div class="hint-text" style="margin-top:8px">15-expert business team: ${BUSINESS_TEAM_TEMPLATES.map((t) => esc(t.name)).join(" · ")}</div>
+    ${templates.length ? `<div class="hint-text" style="margin-top:4px">Templates: ${templates.map((t) => esc(t.name)).join(" · ")}</div>` : ""}
   </section>
   ${selected ? `<section class="panel-card">
       <div class="panel-card-title">${esc(selected.name)} — details <div class="spacer"></div>${opsBtn("expert-details-close", "Close")}</div>
@@ -4086,7 +4098,7 @@ function renderOpsReports(): string {
   </section>
   <section class="panel-card">
     <div class="panel-card-title">Completion by expert</div>
-    ${experts.length ? experts.map((e) => { const c = opsCompletion(e); return `<div class="ops-row"><span style="min-width:160px">${esc(e.name)}</span><div class="ops-progress" style="flex:1"><span style="width:${c.percent}%"></span></div><span>${c.percent}%${c.total ? ` (${c.done}/${c.total})` : ""}</span></div>`; }).join("") : opsEmpty("No experts in this filter.")}
+    ${experts.length ? experts.map((e) => { const c = opsCompletion(e); return `<div class="ops-row"><span style="min-width:160px">${esc(e.name)}</span><div class="ops-progress" style="flex:1"><span style="width:${c.percent ?? 0}%"></span></div><span>${c.percent === null ? "No work record" : `${c.percent}% (${c.done}/${c.total})`}</span></div>`; }).join("") : opsEmpty("No experts in this filter.")}
   </section>
   <section class="panel-card">
     <div class="panel-card-title">Completion by department / business</div>
@@ -4366,7 +4378,7 @@ function opsGenerateBriefing(saveUpdate = true): string {
     "Experts:",
     ...opsVisibleExperts().map((e) => {
       const w = opsWorkload(e); const c = opsCompletion(e);
-      return `- ${e.name} (${opsS(e.title || "Expert")}${e.department ? `, ${e.department}` : ""})${opsIsPaused(e) ? " [paused]" : ""}: ${w.running} running, ${w.pending} pending, ${c.percent}% complete`;
+      return `- ${e.name} (${opsS(e.title || "Expert")}${e.department ? `, ${e.department}` : ""})${opsIsPaused(e) ? " [paused]" : ""}: ${w.running} running, ${w.pending} pending, ${c.percent === null ? "no work record" : `${c.percent}% complete`}`;
     }),
     "",
     "KPIs:",
@@ -4582,6 +4594,26 @@ async function opsHandleAction(action: string, id: string): Promise<void> {
       const templates = EXPERT_TEMPLATES;
       const picked = opsPick("Expert template:", templates, (t) => `${t.name} — ${t.department}`);
       if (picked) opsExpertForm(null, { ...picked });
+      return;
+    }
+    case "expert-team-create": {
+      const missing = missingBusinessTeamTemplates(opsState.experts as unknown as NetworkOpsState["experts"]);
+      if (!missing.length) { showToast("The full 15-expert team already exists."); return; }
+      const accounts = (snapshot?.accounts ?? []).filter((a) => a.authState !== "logged_out");
+      const businessId = opsSelectedBusinessId();
+      if (!confirm(`Create ${missing.length} expert(s) for the 15-expert business team?\n\n${missing.map((t) => t.name).join("\n")}\n\n${accounts.length ? `Accounts are assigned round-robin across ${accounts.length} signed-in account(s); you can reassign each expert later.` : "No signed-in account yet — experts are created unassigned; assign an account to each expert before giving instructions."}${businessId ? `\nBusiness: ${opsBusinessName(businessId)}.` : "\nShared across businesses."}`)) return;
+      missing.forEach((t, i) => {
+        opsState.experts.push({
+          id: newNetworkId("expert"), name: t.name, title: t.title, icon: t.icon,
+          department: t.department, accountId: accounts.length ? accounts[i % accounts.length].id : "",
+          businessIds: businessId ? [businessId] : [], shared: !businessId,
+          responsibility: t.responsibility, memory: "", permissions: [],
+          role: t.role, paused: false, pauseReason: "", pausedAtMs: null, skillIds: [],
+          createdAtMs: Date.now(),
+        });
+      });
+      opsTouch("expert.team_created", `${missing.length} expert(s)`);
+      showToast(`${missing.length} expert(s) created — the 15-expert team is ready.`);
       return;
     }
     case "experts-from-accounts": {
@@ -5995,7 +6027,7 @@ function renderAccountsStage(): string {
                 <button class="btn" id="btn-empty-legacy">${ICO.upload} Migrate Legacy Backup</button>
               </div>
               <div class="hint-text" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <span>Current version v${esc(snapshot?.appVersion || "1.9.13.3")}</span>
+                <span>Current version v${esc(snapshot?.appVersion || "1.9.13.4")}</span>
                 <span>·</span>
                 <button class="btn xs ghost" id="btn-empty-check-update" style="padding:1px 6px">Check for Updates</button>
                 <span>·</span>
