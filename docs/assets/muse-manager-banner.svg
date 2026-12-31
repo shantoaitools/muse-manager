@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="380" viewBox="0 0 1200 380" role="img" aria-labelledby="title desc">
   <title id="title">Muse Manager</title>
-  <desc id="desc">Muse Manager — every Muse account in one calm workspace, with Muse Network teams, chat Transfer, and Skills for Windows, macOS, and Android.</desc>
+  <desc id="desc">Muse Manager — every Muse account in one calm workspace, with Muse Network teams, chat Transfer, and Skills for Windows, macOS, Android &amp; Linux.</desc>
   <defs>
     <linearGradient id="panel" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0b1e3f">
@@ -127,7 +127,7 @@
   <rect x="74" y="150" width="210" height="5" rx="2.5" fill="url(#accent)" class="rise rise-2"/>
   <text x="72" y="205" class="tagline rise rise-2">Every Muse account. One calm workspace.</text>
   <text x="72" y="243" class="sub rise rise-3">Muse Network teams &#183; Chat Transfer &#183; Skills &#183; Group Chat</text>
-  <text x="72" y="274" class="sub rise rise-3">Native for Windows, macOS &amp; Android &#8212; no Electron</text>
+  <text x="72" y="274" class="sub rise rise-3">Native for Windows, macOS, Android &amp; Linux &#8212; no Electron</text>
 
   <g class="rise rise-4">
     <rect x="72" y="300" width="318" height="38" rx="19" fill="#ffffff" fill-opacity="0.10" stroke="#60a5fa" stroke-opacity="0.55"/>
