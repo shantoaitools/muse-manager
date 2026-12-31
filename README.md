@@ -32,7 +32,7 @@ you can attach to any chat. English-only, on computer and mobile, with no Electr
   <a href="https://github.com/shantoaitools/muse-manager/issues">Issues</a>
 </p>
 
-<sub>Current version: <strong>1.9.13.2</strong> · Windows 10/11 + Linux native (Rust + Tauri v2) · macOS 14+ native (Swift 6 + WebKit) · Android native (Kotlin + Compose) · Zero Electron</sub>
+<sub>Current version: <strong>1.9.13.3</strong> · Windows 10/11 + Linux native (Rust + Tauri v2) · macOS 14+ native (Swift 6 + WebKit) · Android native (Kotlin + Compose) · Zero Electron</sub>
 
 </div>
 
@@ -41,7 +41,7 @@ you can attach to any chat. English-only, on computer and mobile, with no Electr
 <img src="./docs/assets/muse-manager-features.svg" alt="Muse Network, Transfer, Skills and reliable restore" width="100%" />
 
 <p align="center">
-  <a href="#download"><strong>Download 1.9.13.2</strong></a> ·
+  <a href="#download"><strong>Download 1.9.13.3</strong></a> ·
   <a href="#whats-special-in-muse-manager">Features</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#how-updates-work">Updates</a> ·
@@ -139,7 +139,7 @@ documentation, and release notes are **English-only**.
 
 Installers are published on this repo's
 **[GitHub Releases](https://github.com/shantoaitools/muse-manager/releases/latest)**
-page. Current version: **1.9.13.2**.
+page. Current version: **1.9.13.3**.
 
 | Platform | Release asset | Notes |
 | :--- | :--- | :--- |
@@ -151,12 +151,12 @@ page. Current version: **1.9.13.2**.
 Each asset ships with a matching `.sha256` file, and the in-app updaters verify the checksum
 before installing.
 
-**Direct downloads — v1.9.13.2**
+**Direct downloads — v1.9.13.3**
 
-- [Windows x64 installer](https://github.com/shantoaitools/muse-manager/releases/download/v1.9.13.2/Muse-Manager-1.9.13.2-Windows-x64-setup.exe)
-- [Android APK](https://github.com/shantoaitools/muse-manager/releases/download/v1.9.13.2/Muse-Manager-1.9.13.2-Android.apk)
-- [Linux .deb](https://github.com/shantoaitools/muse-manager/releases/download/v1.9.13.2/Muse-Manager-1.9.13.2-Linux-amd64.deb)
-- [Linux AppImage](https://github.com/shantoaitools/muse-manager/releases/download/v1.9.13.2/Muse-Manager-1.9.13.2-Linux-x86_64.AppImage)
+- [Windows x64 installer](https://github.com/shantoaitools/muse-manager/releases/download/v1.9.13.3/Muse-Manager-1.9.13.3-Windows-x64-setup.exe)
+- [Android APK](https://github.com/shantoaitools/muse-manager/releases/download/v1.9.13.3/Muse-Manager-1.9.13.3-Android.apk)
+- [Linux .deb](https://github.com/shantoaitools/muse-manager/releases/download/v1.9.13.3/Muse-Manager-1.9.13.3-Linux-amd64.deb)
+- [Linux AppImage](https://github.com/shantoaitools/muse-manager/releases/download/v1.9.13.3/Muse-Manager-1.9.13.3-Linux-x86_64.AppImage)
 - [All releases](https://github.com/shantoaitools/muse-manager/releases)
 
 ## Quick start
@@ -186,7 +186,7 @@ Muse Manager is a customized build, so updates are handled deliberately:
   preserving all customizations (English-only, Muse Network, Transfer, Skills, reliability
   fixes, rename), then verified and built. A release is published **only if checks and builds
   succeed**; otherwise the blocker is reported instead of shipping something broken.
-- **Version scheme**: `<upstream core>.<n>` — this build is `1.9.13.2`, based on
+- **Version scheme**: `<upstream core>.<n>` — this build is `1.9.13.3`, based on
   upstream core `1.9.13`; our next release on this core is `1.9.13.3`, and the
   next upstream core starts again at `.1`.
 
