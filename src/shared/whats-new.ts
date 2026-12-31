@@ -29,6 +29,13 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
+    version: "1.9.13.2",
+    headline: "What's New in v1.9.13.2",
+    items: [
+      { id: "updater-rate-limit-fallback", badge: "FIXES", title: "Update Check No Longer Fails With HTTP 403", desc: "If GitHub rate-limits the update check (HTTP 403 on shared networks), Muse Manager now falls back to the GitHub latest-release page and still finds and installs the update, with SHA-256 verification unchanged.", actionLabel: "Got it" },
+    ],
+  },
+  {
     version: "1.9.13.1",
     headline: "What's New in v1.9.13.1",
     items: [

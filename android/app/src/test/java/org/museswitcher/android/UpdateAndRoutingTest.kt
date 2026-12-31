@@ -47,6 +47,14 @@ class UpdateAndRoutingTest {
     }
 
     @Test
+    fun parseTagFromLatestReleaseRedirect() {
+        assertEquals("v1.9.13.2", WebDavSync.parseTagFromReleaseUrl("https://github.com/shantoaitools/muse-manager/releases/tag/v1.9.13.2"))
+        assertNull(WebDavSync.parseTagFromReleaseUrl("https://github.com/shantoaitools/muse-manager/releases/latest"))
+        assertNull(WebDavSync.parseTagFromReleaseUrl("https://github.com/other/repo/releases/tag/v1.0.0"))
+        assertNull(WebDavSync.parseTagFromReleaseUrl(""))
+    }
+
+    @Test
     fun customRevisionSortsAfterPlainCoreAndAssetRankPrefersManager() {
         assertTrue(WebDavSync.compareSemver("1.9.9-custom.1", "1.9.9") > 0)
         assertTrue(WebDavSync.compareSemver("1.9.9", "1.9.9-custom.1") < 0)

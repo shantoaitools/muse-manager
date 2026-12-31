@@ -3,6 +3,10 @@ import CryptoKit
 import Foundation
 
 private let GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/shantoaitools/muse-manager/releases/latest"
+// Fallback avoiding the unauthenticated REST API quota (60/hour per IP; a
+// shared NAT/proxy IP exhausts it and the API answers HTTP 403). github.com
+// redirects this to /releases/tag/v<version>.
+private let GITHUB_LATEST_RELEASE_PAGE = "https://github.com/shantoaitools/muse-manager/releases/latest"
 
 func cleanVersionString(_ raw: String) -> String {
   var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -77,6 +81,8 @@ private func isTrustedMacUpdaterHop(_ url: URL) -> Bool {
   }
   if host == "github.com" {
     return url.path.hasPrefix("/shantoaitools/muse-manager/releases/download/")
+      || url.path == "/shantoaitools/muse-manager/releases/latest"
+      || url.path.hasPrefix("/shantoaitools/muse-manager/releases/tag/")
   }
   return host == "objects.githubusercontent.com"
     || host == "release-assets.githubusercontent.com"
@@ -132,7 +138,8 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
 
   var req = URLRequest(url: url, timeoutInterval: 15)
   req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-  req.setValue("MuseManager/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+  req.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+  req.setValue("MuseManager/\(currentVersion) (+https://github.com/shantoaitools/muse-manager)", forHTTPHeaderField: "User-Agent")
 
   var releaseData: Data?
   var lastErrMsg: String?
@@ -174,9 +181,41 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
     }
   }
 
+  if releaseData == nil {
+    // API unavailable (typically HTTP 403 rate limit): use the github.com
+    // latest-release redirect, which has no REST API quota, and build the
+    // deterministic macOS zip asset URL. SHA-256 sidecar still verified.
+    if let pageUrl = URL(string: GITHUB_LATEST_RELEASE_PAGE) {
+      var pageReq = URLRequest(url: pageUrl, timeoutInterval: 15)
+      pageReq.setValue("MuseManager/\(currentVersion) (+https://github.com/shantoaitools/muse-manager)", forHTTPHeaderField: "User-Agent")
+      if let (_, resp) = try? await session.data(for: pageReq),
+         let finalUrl = resp.url,
+         finalUrl.path.hasPrefix("/shantoaitools/muse-manager/releases/tag/") {
+        let tag = finalUrl.lastPathComponent
+        let latest = cleanVersionString(tag)
+        if !latest.isEmpty {
+          let hasUpdate = compareSemver(currentVersion, latest) < 0
+          state.latestVersion = latest
+          state.hasUpdate = hasUpdate
+          state.releaseUrl = "https://github.com/shantoaitools/muse-manager/releases/tag/v\(latest)"
+          let assetName = "Muse-Manager-\(latest)-macOS-arm64.zip"
+          state.assetName = assetName
+          state.downloadUrl = "https://github.com/shantoaitools/muse-manager/releases/download/v\(latest)/\(assetName)"
+          state.status = hasUpdate ? "available" : "up_to_date"
+          state.message = hasUpdate ? "New version v\(latest) available" : "Already on the latest version (v\(currentVersion))"
+          return state
+        }
+      }
+    }
+  }
+
   guard let data = releaseData else {
     state.status = "error"
-    state.message = "Update check network failure: \(lastErrMsg ?? "Unknown error")"
+    state.releaseUrl = "https://github.com/shantoaitools/muse-manager/releases"
+    let detail = lastErrMsg ?? "Unknown error"
+    state.message = detail.contains("403") || detail.contains("429")
+      ? "GitHub rate-limited the update check (HTTP 403). Please retry in a few minutes, or download the latest version manually from GitHub Releases."
+      : "Update check network failure: \(detail)"
     return state
   }
 
@@ -371,6 +410,8 @@ private func isTrustedMacReleaseUrl(_ url: URL) -> Bool {
   guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
   if host == "github.com" {
     return url.path.hasPrefix("/shantoaitools/muse-manager/releases/download/")
+      || url.path == "/shantoaitools/muse-manager/releases/latest"
+      || url.path.hasPrefix("/shantoaitools/muse-manager/releases/tag/")
   }
   return host == "objects.githubusercontent.com"
     || host == "release-assets.githubusercontent.com"

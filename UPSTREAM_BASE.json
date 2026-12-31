@@ -2,10 +2,10 @@
   "lastSyncDate": "2026-12-31",
   "lastSyncNote": "Merged upstream v1.9.12+v1.9.13+post-release fixes (main 6ffdf87) preserving all Muse Manager customizations; Traditional Chinese (zh-TW) and Bahasa Indonesia (id-ID) dropped (English-only), topbar drawer replaces Minimal Mode with Muse Network toggle retained, Linux build kept with Muse Manager branding.",
   "ourRepo": "shantoaitools/muse-manager",
-  "ourVersion": "1.9.13.1",
-  "releaseTag": "v1.9.13.1",
+  "ourVersion": "1.9.13.2",
+  "releaseTag": "v1.9.13.2",
   "upstreamBaseCommit": "6ffdf873876f0b5a15040a1dd4b989d133983c3b",
   "upstreamBaseVersion": "1.9.13",
   "upstreamRepo": "lucaisgrowing/muse-switcher",
-  "versionScheme": "<upstream core>.<n>, e.g. 1.9.13.1, 1.9.13.2; next upstream core resets to .1. Ordering: 1.9.13 < 1.9.13.1 < 1.9.13.2. Legacy -custom.<n> still parses for updates from old installs. See UPDATING.md."
+  "versionScheme": "<upstream core>.<n>, e.g. 1.9.13.2, 1.9.13.2; next upstream core resets to .1. Ordering: 1.9.13 < 1.9.13.2 < 1.9.13.2. Legacy -custom.<n> still parses for updates from old installs. See UPDATING.md."
 }

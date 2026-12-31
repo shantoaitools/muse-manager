@@ -194,49 +194,100 @@ object WebDavSync {
     }
 
     suspend fun fetchLatestRelease(currentVersion: String, locale: UiLocale = AppLang.resolve("system")): ReleaseUpdateInfo = withContext(Dispatchers.IO) {
-        val req = Request.Builder()
-            .url("https://api.github.com/repos/shantoaitools/muse-manager/releases/latest")
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "MuseManagerAndroid/$currentVersion")
-            .build()
-
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("Update check failed (HTTP ${resp.code})")
-            }
-            val text = resp.body?.string().orEmpty()
-            val dto = MuseJson.decodeFromString(GitHubReleaseDto.serializer(), text)
-            val remoteVer = dto.tagName.trimStart('v', 'V')
-            val apkAsset = dto.assets
-                .filter {
-                    it.name.endsWith(".apk", ignoreCase = true) && isTrustedReleaseDownloadUrl(it.browserDownloadUrl)
+        // Primary: GitHub REST API. Unauthenticated quota is 60 requests/hour
+        // per IP, so a shared NAT/proxy IP can exhaust it and get HTTP 403.
+        var apiCode: Int? = null
+        try {
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/shantoaitools/muse-manager/releases/latest")
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", "MuseManagerAndroid/$currentVersion (+https://github.com/shantoaitools/muse-manager)")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                apiCode = resp.code
+                if (resp.isSuccessful) {
+                    val text = resp.body?.string().orEmpty()
+                    val dto = MuseJson.decodeFromString(GitHubReleaseDto.serializer(), text)
+                    val remoteVer = dto.tagName.trimStart('v', 'V')
+                    val apkAsset = dto.assets
+                        .filter {
+                            it.name.endsWith(".apk", ignoreCase = true) && isTrustedReleaseDownloadUrl(it.browserDownloadUrl)
+                        }
+                        .minByOrNull { updateAssetRank(it.name) }
+                    val exactShaName = apkAsset?.name?.let { "$it.sha256" }
+                    val shaAsset = dto.assets.firstOrNull {
+                        exactShaName != null &&
+                            it.name.equals(exactShaName, ignoreCase = true) &&
+                            isTrustedReleaseDownloadUrl(it.browserDownloadUrl)
+                    } ?: dto.assets.firstOrNull {
+                        it.name.endsWith(".apk.sha256", ignoreCase = true) && isTrustedReleaseDownloadUrl(it.browserDownloadUrl)
+                    }
+                    val safeHtmlUrl = if (isTrustedUrl(dto.htmlUrl)) {
+                        dto.htmlUrl
+                    } else {
+                        "https://github.com/shantoaitools/muse-manager/releases"
+                    }
+                    return@withContext ReleaseUpdateInfo(
+                        tagName = dto.tagName,
+                        version = remoteVer,
+                        releaseNotes = extractSectionNotes(dto.body, "English"),
+                        htmlUrl = safeHtmlUrl,
+                        apkDownloadUrl = apkAsset?.browserDownloadUrl,
+                        apkSha256 = parseGithubSha256Digest(apkAsset?.digest),
+                        apkSha256Url = shaAsset?.browserDownloadUrl,
+                        apkSizeBytes = apkAsset?.size ?: 0L,
+                        hasUpdate = compareSemver(remoteVer, currentVersion) > 0,
+                    )
                 }
-                .minByOrNull { updateAssetRank(it.name) }
-            val exactShaName = apkAsset?.name?.let { "$it.sha256" }
-            val shaAsset = dto.assets.firstOrNull {
-                exactShaName != null &&
-                    it.name.equals(exactShaName, ignoreCase = true) &&
-                    isTrustedReleaseDownloadUrl(it.browserDownloadUrl)
-            } ?: dto.assets.firstOrNull {
-                it.name.endsWith(".apk.sha256", ignoreCase = true) && isTrustedReleaseDownloadUrl(it.browserDownloadUrl)
             }
-            val safeHtmlUrl = if (isTrustedUrl(dto.htmlUrl)) {
-                dto.htmlUrl
-            } else {
-                "https://github.com/shantoaitools/muse-manager/releases"
-            }
-            ReleaseUpdateInfo(
-                tagName = dto.tagName,
-                version = remoteVer,
-                releaseNotes = extractSectionNotes(dto.body, "English"),
-                htmlUrl = safeHtmlUrl,
-                apkDownloadUrl = apkAsset?.browserDownloadUrl,
-                apkSha256 = parseGithubSha256Digest(apkAsset?.digest),
-                apkSha256Url = shaAsset?.browserDownloadUrl,
-                apkSizeBytes = apkAsset?.size ?: 0L,
-                hasUpdate = compareSemver(remoteVer, currentVersion) > 0,
-            )
+        } catch (_: Exception) {
+            // fall through to the redirect fallback below
         }
+
+        // Fallback: github.com latest-release redirect (no REST API quota).
+        // Redirects are not followed by httpClient, so read Location directly
+        // and build the deterministic APK asset URL. SHA-256 still verified.
+        val pageReq = Request.Builder()
+            .url("https://github.com/shantoaitools/muse-manager/releases/latest")
+            .header("User-Agent", "MuseManagerAndroid/$currentVersion (+https://github.com/shantoaitools/muse-manager)")
+            .build()
+        httpClient.newCall(pageReq).execute().use { resp ->
+            val location = resp.header("Location").orEmpty()
+            val tag = parseTagFromReleaseUrl(location)
+            if (tag != null) {
+                val remoteVer = tag.trimStart('v', 'V')
+                val apkName = "Muse-Manager-$remoteVer-Android.apk"
+                val apkUrl = "https://github.com/shantoaitools/muse-manager/releases/download/v$remoteVer/$apkName"
+                return@withContext ReleaseUpdateInfo(
+                    tagName = tag,
+                    version = remoteVer,
+                    releaseNotes = "",
+                    htmlUrl = "https://github.com/shantoaitools/muse-manager/releases/tag/v$remoteVer",
+                    apkDownloadUrl = apkUrl,
+                    apkSha256 = null,
+                    apkSha256Url = "$apkUrl.sha256",
+                    apkSizeBytes = 0L,
+                    hasUpdate = compareSemver(remoteVer, currentVersion) > 0,
+                )
+            }
+        }
+        throw IllegalStateException(
+            if (apiCode == 403 || apiCode == 429) {
+                "GitHub rate-limited the update check (HTTP $apiCode). Please retry in a few minutes, or download the latest version manually from GitHub Releases."
+            } else {
+                "Update check failed${apiCode?.let { " (HTTP $it)" } ?: ""}. Please retry, or download the latest version manually from GitHub Releases."
+            }
+        )
+    }
+
+    fun parseTagFromReleaseUrl(raw: String): String? {
+        val u = raw.toHttpUrlOrNull() ?: return null
+        if (u.scheme != "https" || u.host.lowercase() != "github.com") return null
+        val prefix = "/shantoaitools/muse-manager/releases/tag/"
+        if (!u.encodedPath.startsWith(prefix)) return null
+        val tag = u.encodedPath.removePrefix(prefix).trim('/')
+        return tag.takeIf { it.isNotEmpty() && !it.contains('/') }
     }
 
     fun parseGithubSha256Digest(raw: String?): String? {

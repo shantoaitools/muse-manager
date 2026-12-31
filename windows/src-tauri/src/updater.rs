@@ -10,6 +10,13 @@ use std::time::Duration;
 
 const GITHUB_RELEASE_API: &str =
   "https://api.github.com/repos/shantoaitools/muse-manager/releases/latest";
+// Fallback that does not consume the unauthenticated GitHub REST API quota
+// (60 requests/hour per IP; a shared NAT/proxy IP exhausts it and the API
+// answers HTTP 403). github.com redirects this to /releases/tag/v<version>,
+// which is enough to build the deterministic asset URL.
+const GITHUB_LATEST_RELEASE_PAGE: &str =
+  "https://github.com/shantoaitools/muse-manager/releases/latest";
+const GITHUB_RELEASES_PAGE: &str = "https://github.com/shantoaitools/muse-manager/releases";
 
 fn normalize_proxy_entry(raw: &str) -> Option<String> {
   let trimmed = raw.trim().trim_matches('"');
@@ -95,7 +102,11 @@ fn is_trusted_updater_hop(raw: &str) -> bool {
   }
   match u.host_str() {
     Some("api.github.com") => u.path().starts_with("/repos/shantoaitools/muse-manager/"),
-    Some("github.com") => u.path().starts_with("/shantoaitools/muse-manager/releases/download/"),
+    Some("github.com") => {
+      u.path().starts_with("/shantoaitools/muse-manager/releases/download/")
+        || u.path() == "/shantoaitools/muse-manager/releases/latest"
+        || u.path().starts_with("/shantoaitools/muse-manager/releases/tag/")
+    }
     Some("objects.githubusercontent.com" | "release-assets.githubusercontent.com") => true,
     _ => false,
   }
@@ -177,40 +188,153 @@ fn update_asset_rank(name: &str) -> u8 {
   }
 }
 
+
+fn parse_tag_from_release_url(raw: &str) -> Option<String> {
+  let u = url::Url::parse(raw).ok()?;
+  if u.scheme() != "https" || u.host_str() != Some("github.com") {
+    return None;
+  }
+  let tag = u.path().strip_prefix("/shantoaitools/muse-manager/releases/tag/")?;
+  let tag = tag.trim_matches('/');
+  if tag.is_empty() || tag.contains('/') {
+    return None;
+  }
+  Some(tag.to_string())
+}
+
+fn fallback_windows_asset(version: &str) -> (String, String) {
+  let name = format!("Muse-Manager-{version}-Windows-x64-setup.exe");
+  let url = format!(
+    "https://github.com/shantoaitools/muse-manager/releases/download/v{version}/{name}"
+  );
+  (name, url)
+}
+
+fn update_check_error_message(api_status: Option<u16>, rate_limited: bool) -> String {
+  if rate_limited || matches!(api_status, Some(403) | Some(429)) {
+    "GitHub rate-limited the update check (HTTP 403). Please retry in a few minutes, or download the latest version manually from GitHub Releases.".into()
+  } else if let Some(code) = api_status {
+    format!("Update check returned HTTP {code}. Please retry, or download the latest version manually from GitHub Releases.")
+  } else {
+    "Could not connect to GitHub Releases. Please check your connection and retry, or download the latest version manually from GitHub Releases.".into()
+  }
+}
+
+struct ApiFailure {
+  status: Option<u16>,
+  rate_limited: bool,
+}
+
+async fn fetch_release_json(client: &reqwest::Client, current_version: &str) -> Result<Value, ApiFailure> {
+  let resp = client
+    .get(GITHUB_RELEASE_API)
+    .header("Accept", "application/vnd.github+json")
+    .header("X-GitHub-Api-Version", "2022-11-28")
+    .header(
+      "User-Agent",
+      format!("MuseManager/{current_version} (+https://github.com/shantoaitools/muse-manager)"),
+    )
+    .send()
+    .await
+    .map_err(|_| ApiFailure { status: None, rate_limited: false })?;
+  let status = resp.status().as_u16();
+  if !resp.status().is_success() {
+    let remaining_zero = resp
+      .headers()
+      .get("x-ratelimit-remaining")
+      .and_then(|v| v.to_str().ok())
+      == Some("0");
+    let rate_limited = remaining_zero
+      || resp.headers().contains_key("retry-after")
+      || status == 429;
+    return Err(ApiFailure { status: Some(status), rate_limited });
+  }
+  resp
+    .json::<Value>()
+    .await
+    .map_err(|_| ApiFailure { status: Some(status), rate_limited: false })
+}
+
+async fn fetch_latest_tag_via_page(client: &reqwest::Client, current_version: &str) -> Option<String> {
+  let resp = client
+    .get(GITHUB_LATEST_RELEASE_PAGE)
+    .header(
+      "User-Agent",
+      format!("MuseManager/{current_version} (+https://github.com/shantoaitools/muse-manager)"),
+    )
+    .send()
+    .await
+    .ok()?;
+  if !resp.status().is_success() {
+    return None;
+  }
+  parse_tag_from_release_url(resp.url().as_str())
+}
+
 pub async fn fetch_latest_github_release(current_version: &str) -> UpdateState {
   let mut st = UpdateState::initial(current_version);
   st.checked_at_ms = Some(now_ms());
+  st.release_url = Some(GITHUB_RELEASES_PAGE.into());
   let sys_proxy = detect_system_proxy();
-  let client = match build_updater_client(15, false, sys_proxy.as_deref()) {
-    Ok(c) => c,
-    Err(e) => {
-      st.status = "error".into();
-      st.message = Some(format!("Failed to check for updates: {e}"));
-      return st;
-    }
-  };
 
-  let resp = match client
-    .get(GITHUB_RELEASE_API)
-    .header("Accept", "application/vnd.github+json")
-    .send()
-    .await
-  {
-    Ok(r) => r,
-    Err(e) => {
-      st.status = "error".into();
-      st.message = Some(format!("Could not connect to GitHub Releases: {e}"));
-      return st;
+  // Attempt order: API via system proxy, API direct/HTTP1.1 (a shared proxy
+  // IP is the usual rate-limit culprit), then the github.com latest-release
+  // redirect, which is not subject to the REST API quota at all.
+  let attempts: [(bool, Option<&str>); 2] = [
+    (false, sys_proxy.as_deref()),
+    (true, None),
+  ];
+  let mut val: Option<Value> = None;
+  let mut failure = ApiFailure { status: None, rate_limited: false };
+  for (http1_only, proxy) in attempts {
+    let Ok(client) = build_updater_client(15, http1_only, proxy) else { continue };
+    match fetch_release_json(&client, current_version).await {
+      Ok(v) => {
+        val = Some(v);
+        break;
+      }
+      Err(f) => {
+        let retryable = f.rate_limited
+          || matches!(f.status, None | Some(403) | Some(429) | Some(500..=599));
+        failure = f;
+        if !retryable {
+          break;
+        }
+      }
     }
-  };
-  if !resp.status().is_success() {
-    st.status = "error".into();
-    st.message = Some(format!("Update check returned HTTP {}", resp.status().as_u16()));
-    return st;
   }
-  let Ok(val) = resp.json::<Value>().await else {
+
+  let Some(val) = val else {
+    // API unavailable (typically HTTP 403 rate limit): fall back to the
+    // latest-release redirect and construct the asset URL deterministically.
+    // The .sha256 sidecar is still fetched and verified before install.
+    for (http1_only, proxy) in attempts {
+      let Ok(client) = build_updater_client(15, http1_only, proxy) else { continue };
+      if let Some(tag) = fetch_latest_tag_via_page(&client, current_version).await {
+        let latest = tag.trim_start_matches(['v', 'V']).to_string();
+        let has_update = !latest.is_empty()
+          && compare_semver(&latest, current_version) == std::cmp::Ordering::Greater;
+        st.latest_version = if latest.is_empty() { None } else { Some(latest.clone()) };
+        st.has_update = has_update;
+        st.release_url = Some(format!(
+          "https://github.com/shantoaitools/muse-manager/releases/tag/v{latest}"
+        ));
+        if cfg!(windows) {
+          let (name, url) = fallback_windows_asset(&latest);
+          st.asset_name = Some(name);
+          st.download_url = Some(url);
+        }
+        st.status = if has_update { "available".into() } else { "up_to_date".into() };
+        st.message = Some(if has_update {
+          format!("New version v{latest} found")
+        } else {
+          format!("You are already on the latest version v{current_version}")
+        });
+        return st;
+      }
+    }
     st.status = "error".into();
-    st.message = Some("Failed to parse version information".into());
+    st.message = Some(update_check_error_message(failure.status, failure.rate_limited));
     return st;
   };
   let tag = val.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
@@ -292,7 +416,11 @@ fn is_trusted_release_url(raw: &str) -> bool {
     return false;
   }
   match u.host_str() {
-    Some("github.com") => u.path().starts_with("/shantoaitools/muse-manager/releases/download/"),
+    Some("github.com") => {
+      u.path().starts_with("/shantoaitools/muse-manager/releases/download/")
+        || u.path() == "/shantoaitools/muse-manager/releases/latest"
+        || u.path().starts_with("/shantoaitools/muse-manager/releases/tag/")
+    }
     Some("objects.githubusercontent.com" | "release-assets.githubusercontent.com") => true,
     _ => false,
   }
@@ -484,6 +612,29 @@ mod tests {
   }
 
   #[test]
+  fn fallback_tag_and_asset_from_latest_redirect() {
+    assert_eq!(
+      parse_tag_from_release_url(
+        "https://github.com/shantoaitools/muse-manager/releases/tag/v1.9.13.2"
+      )
+      .as_deref(),
+      Some("v1.9.13.2")
+    );
+    assert_eq!(
+      parse_tag_from_release_url("https://github.com/shantoaitools/muse-manager/releases/latest"),
+      None
+    );
+    assert_eq!(
+      parse_tag_from_release_url("https://github.com/other/repo/releases/tag/v1.0.0"),
+      None
+    );
+    let (name, url) = fallback_windows_asset("1.9.13.2");
+    assert_eq!(name, "Muse-Manager-1.9.13.2-Windows-x64-setup.exe");
+    assert!(is_trusted_release_url(&url));
+    assert!(update_check_error_message(Some(403), true).contains("rate-limited"));
+  }
+
+  #[test]
   fn asset_rank_prefers_manager_then_switcher() {
     assert!(update_asset_rank("Muse-Manager-1.9.9-custom.1-Windows-x64-setup.exe")
       < update_asset_rank("Muse-Switcher-1.9.9-Windows-x64-setup.exe"));
@@ -504,6 +655,13 @@ mod tests {
     ));
     assert!(!is_trusted_updater_hop(
       "https://api.github.com/repos/lucaisgrowing/muse-switcher/releases/latest"
+    ));
+    assert!(is_trusted_updater_hop(GITHUB_LATEST_RELEASE_PAGE));
+    assert!(is_trusted_updater_hop(
+      "https://github.com/shantoaitools/muse-manager/releases/tag/v1.9.13.2"
+    ));
+    assert!(!is_trusted_updater_hop(
+      "https://github.com/lucaisgrowing/muse-switcher/releases/tag/v1.9.13"
     ));
   }
 }
