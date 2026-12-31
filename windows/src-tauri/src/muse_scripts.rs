@@ -933,8 +933,8 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
         }
 
         // Auto-approve watcher (v2.3: audited MutationObserver + React PointerEvent click + strict modal safety + Muse Network privacy guard)
-        const ACCOUNT_SAFETY_RE = /logout|log out|sign out|payment|purchase|billing|checkout|subscribe|charge|transfer|deactivate|delete\s+account|auto[- ]?generate\s+when|schedule\s+when\s+quota/i;
-        const NETWORK_PRIVACY_RE = /muse\s*network|connect\s+(?:your\s+)?muse\s+with|accept\s+(?:network\s+)?invite|share\s+(?:with|to)\s+(?:friends?|contacts?|others?|family|colleagues?)|send\s+(?:your\s+)?(?:calendar|schedule|personal|private)\s+(?:info|data|details)|external\s+contact/i;
+        const ACCOUNT_SAFETY_RE = /logout|log out|sign out|payment|purchase|billing|checkout|subscribe|charge|transfer\s+(?:money|funds|payment)|deactivate\s+account|delete\s+account|reset\s+password|change\s+password|auto[- ]?generate\s+when|schedule\s+when\s+quota/i;
+        const NETWORK_PRIVACY_RE = /connect\s+(?:your\s+)?muse\s+with|accept\s+(?:network\s+)?invite|share\s+(?:with|to)\s+(?:friends?|contacts?|others?|family|colleagues?)|send\s+(?:your\s+)?(?:calendar|schedule|personal|private)\s+(?:info|data|details)|invite\s+(?:a\s+)?(?:friend|contact|external)/i;
         const DESTRUCTIVE_BTN_RE = /delete|remove|clear|reset|destroy|drop|erase|wipe|format|logout|sign out|pay|purchase|disconnect|revoke/i;
         const MODAL_DESTRUCTIVE_RE = /delete|remove|clear\s+(?:all|chat|history|data)|reset|disconnect|revoke|destroy|erase|wipe/i;
         const DESTRUCTIVE_CMD_RE = /\brm\s+-[a-z]*r[a-z]*f|\bdrop\s+(?:table|database)\b|\btruncate\s+table\b|\bmkfs\b|\bformat\s+[a-z]:|clear\s+all|permanently\s+delete|delete\s+all|reset\s+password|change\s+password/i;
@@ -953,11 +953,59 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           const s = String(txt || '');
           if (ACCOUNT_SAFETY_RE.test(s) || NETWORK_PRIVACY_RE.test(s)) return true;
           if (isButtonLabel && DESTRUCTIVE_BTN_RE.test(s)) return true;
-          if (isDialogScope && MODAL_DESTRUCTIVE_RE.test(s)) return true;
+          if (!isButtonLabel && MODAL_DESTRUCTIVE_RE.test(s)) return true;
           const allowAll = window.__museAutoApproveAllPermissions === true;
           if (!allowAll && !isButtonLabel && DESTRUCTIVE_CMD_RE.test(s)) return true;
           const extra = window.__museAutoApproveExtraDanger || '';
           return extra ? extra.split(/[,，\n]+/).map((w) => w.trim()).filter(Boolean).some((w) => s.toLowerCase().includes(w.toLowerCase())) : false;
+        };
+
+        // Approval cards can embed very large tool payloads (for example a
+        // GitHub push with many files). Only the card header/title and its
+        // buttons describe the requested action; payload/file content must
+        // never trigger safety words or a size limit.
+        const approvalHeaderText = (box) => {
+          if (!box) return '';
+          const parts = [];
+          const pushPart = (value) => {
+            const s = String(value || '').replace(/\s+/g, ' ').trim();
+            if (s && s.length <= 240 && !parts.includes(s)) parts.push(s);
+          };
+          pushPart(box.getAttribute?.('aria-label'));
+          pushPart(box.getAttribute?.('title'));
+          const headings = box.querySelectorAll?.('h1, h2, h3, h4, [role="heading"], [data-testid*="title" i], [class*="title" i], [class*="header" i]') || [];
+          for (const el of Array.from(headings).slice(0, 8)) {
+            if (el.closest?.('pre, code, [contenteditable]')) continue;
+            pushPart(el.textContent);
+            if (parts.join(' ').length >= 600) break;
+          }
+          if (parts.length === 0) {
+            // Fallback: first few short text nodes in DOM order (the header
+            // precedes the payload), skipping code/payload/button areas.
+            try {
+              const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+              let node;
+              while ((node = walker.nextNode()) && parts.length < 4) {
+                const parent = node.parentElement;
+                if (!parent || parent.closest('button, [role="button"], pre, code, textarea, select, [contenteditable], [class*="payload" i], [class*="diff" i]')) continue;
+                pushPart(node.textContent);
+              }
+            } catch (_) {}
+          }
+          return parts.join(' ').slice(0, 900);
+        };
+        const isCommandActionHeader = (header) => /\b(?:run|execute)\b.{0,40}\b(?:command|script|shell|terminal)\b|\b(?:shell|terminal)\s+command\b/i.test(header || '');
+        const hasDestructiveCommandPayload = (box, header) => {
+          if (!isCommandActionHeader(header)) return false;
+          const payload = String(box?.textContent || '').slice(0, 20000);
+          return DESTRUCTIVE_CMD_RE.test(payload);
+        };
+        const isApprovalPrompt = (header, btns, isDialogScope) => {
+          const labels = btns.map(getLbl);
+          const hasApprove = labels.some(isApproveLbl);
+          const hasReject = labels.some((l) => REJECT_BTN_RE.test(l));
+          if (!hasApprove || !hasReject) return false;
+          return PROMPT_RE.test(header || '') || isDialogScope || Boolean((header || '').trim());
         };
         const pickApproveBtn = (btns, hasStrongReject, isDialogScope) => {
           const valid = (b) => {
@@ -1027,10 +1075,9 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
               const r = box.getBoundingClientRect();
               if (r.width < 80 || r.height < 32) continue;
             }
-            const txt = (box.textContent || '').trim();
-            if (!txt || txt.length > 4500 || !PROMPT_RE.test(txt) || isDanger(txt, false, true)) continue;
+            const header = approvalHeaderText(box);
             const btns = Array.from(box.querySelectorAll('button, [role="button"]')).filter((b) => !isBtnDisabled(b) && isNotHidden(b));
-            if (!btns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) continue;
+            if (!isApprovalPrompt(header, btns, true) || isDanger(header, false, true) || hasDestructiveCommandPayload(box, header)) continue;
             const hasStrongRej = btns.some((b) => STRONG_REJECT_BTN_RE.test(getLbl(b)));
             const hit = pickApproveBtn(btns, hasStrongRej, true);
             if (hit) return hit;
@@ -1049,11 +1096,12 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
               const siblingBtns = Array.from(parent.querySelectorAll('button, [role="button"]')).filter((b) => !isBtnDisabled(b) && isNotHidden(b));
               if (siblingBtns.length <= 12 && siblingBtns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) {
                 const hasStrongRej = siblingBtns.some((b) => STRONG_REJECT_BTN_RE.test(getLbl(b)));
-                const ctxTxt = (parent.textContent || '').trim();
+                const header = approvalHeaderText(parent);
                 const isWeak = WEAK_APPROVE_BTN_RE.test(lbl);
                 const inDialog = Boolean(parent.closest?.('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="confirm" i], [class*="modal" i]'));
                 const strictScope = inDialog || isWeak;
-                if (ctxTxt.length > 0 && ctxTxt.length <= 4500 && PROMPT_RE.test(ctxTxt) && !isDanger(ctxTxt, false, strictScope)) {
+                if (header && isApprovalPrompt(header, siblingBtns, inDialog)) {
+                  if (isDanger(header, false, strictScope) || hasDestructiveCommandPayload(parent, header)) break;
                   const preferred = pickApproveBtn(siblingBtns, hasStrongRej, strictScope);
                   if (preferred) return preferred;
                 }
@@ -1068,12 +1116,9 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           const scopes = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="confirm" i], [data-testid*="approval" i], [data-testid*="permission" i]');
           for (const box of scopes) {
             if (!isNotHidden(box)) continue;
-            const txt = (box.textContent || '').trim();
-            if (!txt || txt.length > 4500 || !PROMPT_RE.test(txt)) continue;
+            const header = approvalHeaderText(box);
             const btns = Array.from(box.querySelectorAll('button, [role="button"]')).filter((b) => !isBtnDisabled(b) && isNotHidden(b));
-            if (btns.some((b) => isApproveLbl(getLbl(b))) && btns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) {
-              return true;
-            }
+            if (isApprovalPrompt(header, btns, true)) return true;
           }
           const allBtns = Array.from(document.querySelectorAll('button, [role="button"]'));
           const tailBtns = allBtns.length > 80 ? allBtns.slice(-80) : allBtns;
@@ -1096,10 +1141,8 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
             for (let depth = 0; depth < 8 && parent && parent !== document.body; depth++) {
               const siblingBtns = Array.from(parent.querySelectorAll('button, [role="button"]')).filter((b) => !isBtnDisabled(b) && isNotHidden(b));
               if (siblingBtns.length <= 12 && siblingBtns.some((b) => REJECT_BTN_RE.test(getLbl(b)))) {
-                const ctxTxt = (parent.textContent || '').trim();
-                if (ctxTxt.length > 0 && ctxTxt.length <= 4500 && PROMPT_RE.test(ctxTxt)) {
-                  return true;
-                }
+                const header = approvalHeaderText(parent);
+                if (header && isApprovalPrompt(header, siblingBtns, false)) return true;
               }
               parent = parent.parentElement;
             }

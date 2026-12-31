@@ -615,10 +615,10 @@ mod tests {
   fn fallback_tag_and_asset_from_latest_redirect() {
     assert_eq!(
       parse_tag_from_release_url(
-        "https://github.com/shantoaitools/muse-manager/releases/tag/v1.9.13.2"
+        "https://github.com/shantoaitools/muse-manager/releases/tag/v1.9.13.3"
       )
       .as_deref(),
-      Some("v1.9.13.2")
+      Some("v1.9.13.3")
     );
     assert_eq!(
       parse_tag_from_release_url("https://github.com/shantoaitools/muse-manager/releases/latest"),
@@ -628,8 +628,8 @@ mod tests {
       parse_tag_from_release_url("https://github.com/other/repo/releases/tag/v1.0.0"),
       None
     );
-    let (name, url) = fallback_windows_asset("1.9.13.2");
-    assert_eq!(name, "Muse-Manager-1.9.13.2-Windows-x64-setup.exe");
+    let (name, url) = fallback_windows_asset("1.9.13.3");
+    assert_eq!(name, "Muse-Manager-1.9.13.3-Windows-x64-setup.exe");
     assert!(is_trusted_release_url(&url));
     assert!(update_check_error_message(Some(403), true).contains("rate-limited"));
   }
@@ -658,7 +658,7 @@ mod tests {
     ));
     assert!(is_trusted_updater_hop(GITHUB_LATEST_RELEASE_PAGE));
     assert!(is_trusted_updater_hop(
-      "https://github.com/shantoaitools/muse-manager/releases/tag/v1.9.13.2"
+      "https://github.com/shantoaitools/muse-manager/releases/tag/v1.9.13.3"
     ));
     assert!(!is_trusted_updater_hop(
       "https://github.com/lucaisgrowing/muse-switcher/releases/tag/v1.9.13"
