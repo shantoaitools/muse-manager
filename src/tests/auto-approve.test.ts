@@ -62,7 +62,7 @@ function loadDesktop(rel: string) {
 }
 
 function loadAndroid() {
-  const src = readFileSync(join(root, "android/app/src/main/assets/muse_bridge.js"), "utf8");
+  const src = readFileSync(join(root, "android/app/src/main/assets/muse_bridge.js"), "utf8").replace(/\r\n/g, "\n");
   assert.ok(!src.includes("4500"), "Android still caps approval card size");
   const start = src.indexOf("const ACCOUNT_SAFETY_RE");
   const end = src.indexOf("/**\n   * Extracts recent conversation");
