@@ -48,7 +48,9 @@ import org.museswitcher.android.data.OpsBusiness
 import org.museswitcher.android.data.OpsDecision
 import org.museswitcher.android.data.OpsExpert
 import org.museswitcher.android.data.OpsSchedule
+import org.museswitcher.android.data.missingBusinessTeamTemplates
 import org.museswitcher.android.data.opsExpertCompletionPercent
+import org.museswitcher.android.data.opsExpertCurrentTask
 import org.museswitcher.android.data.opsNextRunMs
 import org.museswitcher.android.data.opsTaskCompletionPercent
 import org.museswitcher.android.data.withOpsAudit
@@ -390,6 +392,40 @@ private fun ExpertsBlock(
     var editing by remember { mutableStateOf<OpsExpert?>(null) }
     var creating by remember { mutableStateOf<OpsExpert?>(null) }
 
+    OutlinedButton(
+        onClick = {
+            val missing = missingBusinessTeamTemplates(state.experts)
+            if (missing.isNotEmpty()) {
+                val businessId = businessFilter.ifBlank {
+                    state.businesses.firstOrNull()?.id ?: ""
+                }
+                val created = missing.mapIndexed { index, template ->
+                    OpsExpert(
+                        name = template.name,
+                        role = template.role,
+                        responsibility = template.responsibility,
+                        businessId = businessId,
+                        accountId = if (accounts.isEmpty()) "" else accounts[index % accounts.size].id,
+                        templateId = template.id,
+                    )
+                }
+                onUpdate(
+                    state.copy(experts = state.experts + created),
+                    "15-expert team created: ${created.size} expert(s) added",
+                )
+            }
+        },
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text("Create 15-expert team")
+    }
+    Text(
+        "Sales & Offer · PA · POS · SEO · Ads · Tracking · Daily Audit · Customer Care · HR · " +
+            "Shopify Store · Creative · UI/UX · Automation · Website & Hosting · CRO",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
     Text(
         "Add from template:",
         style = MaterialTheme.typography.labelSmall,
@@ -464,7 +500,9 @@ private fun ExpertsBlock(
                         listOfNotNull(
                             expert.role.takeIf { it.isNotBlank() },
                             account?.alias?.let { "account: $it" } ?: "no account assigned",
-                            "${opsExpertCompletionPercent(expert, projects)}% complete",
+                            opsExpertCompletionPercent(expert, projects)
+                                ?.let { "Recorded tasks completed $it%" }
+                                ?: "No work record",
                             if (expert.paused) "paused" else null,
                         ).joinToString(" · "),
                         style = MaterialTheme.typography.labelSmall,
@@ -489,6 +527,13 @@ private fun ExpertsBlock(
                     },
                 )
             }
+            val currentTask = opsExpertCurrentTask(expert, projects)
+            Text(
+                text = "Current task: " + (currentTask?.let { "${it.title} (${it.status})" }
+                    ?: "No pending task on record"),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             if (expert.responsibility.isNotBlank()) {
                 Text(
                     expert.responsibility,

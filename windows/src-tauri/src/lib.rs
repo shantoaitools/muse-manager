@@ -110,7 +110,7 @@ pub fn run() {
   }
   // Full Muse Manager version: upstream core + our release number (UPDATING.md).
   // Cargo/tauri stay at the numeric core; this is what UI + updater compare.
-  let app_version = "1.9.13.3".to_string();
+  let app_version = "1.9.13.4".to_string();
   let mgr = Arc::new(AppManager::new(&app_version));
 
   #[cfg(target_os = "linux")]
