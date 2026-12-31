@@ -209,8 +209,14 @@ enum MuseScripts {
         window.__museQuota = obj;
         try { localStorage.setItem('__muse_cached_quota__', JSON.stringify(obj)); } catch (_) {}
       };
-      const saveDetail = (detail) => {
+      const saveDetail = (detail, isAuthoritative) => {
         if (!detail || !detail.planLabel) return;
+        if (!isAuthoritative && window.__museQuotaDetail && window.__museQuotaAuthAt && (Date.now() - window.__museQuotaAuthAt) < 600000) {
+          const curPct = window.__museQuotaDetail.planUsedPercent;
+          const nextPct = detail.planUsedPercent;
+          if (typeof curPct === 'number' && (typeof nextPct !== 'number' || nextPct < curPct)) return;
+        }
+        if (isAuthoritative) window.__museQuotaAuthAt = Date.now();
         window.__museQuotaDetail = detail;
         try { localStorage.setItem('__muse_cached_quota_detail_v2__', JSON.stringify(detail)); } catch (_) {}
         const rem = typeof detail.planUsedPercent === 'number' ? Math.max(0, Math.min(100, 100 - detail.planUsedPercent)) : null;
@@ -458,12 +464,24 @@ enum MuseScripts {
         }
       } catch (_) {}
 
-      const mapMuseSub = (node) => {
+      const mapMuseSub = (node, strict) => {
         if (!node || typeof node !== 'object') return null;
         const s = (node.subscription && typeof node.subscription === 'object' && node.subscription.usage) ? node.subscription : node;
         const u = s.usage;
         if (!u || typeof u !== 'object') return null;
         if (!('state' in u) && !('percentUsed' in u) && !('percent_used' in u) && !('quotaStatus' in u) && !('quota_status' in u)) return null;
+        if (strict) {
+          const hasSubMarker = Boolean(
+            s.subscriptionType || s.subscription_type ||
+            s.usageRowLabel || s.usage_row_label ||
+            s.usageRowValueLabel || s.usage_row_value_label ||
+            s.statusSubtitle || s.topupRowLabel || s.topupRowValueLabel ||
+            (s.tier && typeof s.tier === 'object') ||
+            u.quotaStatus || u.quota_status ||
+            u.resetsAt || u.resets_at
+          );
+          if (!hasSubMarker) return null;
+        }
         const subType = s.subscriptionType || s.subscription_type || '';
         const tierName = (s.tier && typeof s.tier.name === 'string' && s.tier.name.trim()) || '';
         const planLabel = (typeof s.usageRowLabel === 'string' && s.usageRowLabel.trim()) || (typeof s.usage_row_label === 'string' && s.usage_row_label.trim()) || tierName || (subType === 'PAID' ? 'Subscription' : subType === 'FREE' ? 'Free' : 'Basic quota');
@@ -552,7 +570,7 @@ enum MuseScripts {
           if (typeof node.picture === 'string' && node.picture.startsWith('http')) window.__museApiAvatar = node.picture;
         }
         let nextSkip = Boolean(skipSub);
-        if (!nextSkip) { const mapped = mapMuseSub(node); if (mapped) { saveDetail(mapped); nextSkip = true; } }
+        if (!nextSkip) { const mapped = mapMuseSub(node, true); if (mapped) { saveDetail(mapped, false); nextSkip = true; } }
         const remCredits = node.remaining_credits ?? node.credits_remaining ?? node.credit_balance ?? node.quota_remaining;
         if (typeof remCredits === 'number' && Number.isFinite(remCredits)) {
           const total = node.total_credits ?? node.monthly_limit ?? node.quota_limit;
@@ -738,8 +756,8 @@ enum MuseScripts {
               if (typeof fn === 'function') {
                 const res = await fn({ includeAgreement: true });
                 inspectNode(res, 0, true);
-                const mapped = mapMuseSub(res);
-                if (mapped) { markAuthOk(); window.__museQuotaFetchedAt = Date.now(); saveDetail(mapped); return; }
+                const mapped = mapMuseSub(res, false);
+                if (mapped) { markAuthOk(); window.__museQuotaFetchedAt = Date.now(); saveDetail(mapped, true); return; }
               }
             }
             let callServerFn = null;
@@ -750,8 +768,8 @@ enum MuseScripts {
             if (callServerFn && aid) {
               const res = await callServerFn(aid, [{ includeAgreement: true }]);
               inspectNode(res, 0, true);
-              const mapped = mapMuseSub(res);
-              if (mapped) { markAuthOk(); window.__museQuotaFetchedAt = Date.now(); saveDetail(mapped); }
+              const mapped = mapMuseSub(res, false);
+              if (mapped) { markAuthOk(); window.__museQuotaFetchedAt = Date.now(); saveDetail(mapped, true); }
             }
           } catch (_) {
             // Do not invalidate login status when a Turbopack subscription action fails (e.g. rotated action hash or transient network/403 error).
@@ -956,7 +974,8 @@ enum MuseScripts {
         const DESTRUCTIVE_CMD_RE = /\brm\s+-[a-z]*r[a-z]*f|\bdrop\s+(?:table|database)\b|\btruncate\s+table\b|\bmkfs\b|\bformat\s+[a-z]:|clear\s+all|permanently\s+delete|delete\s+all|reset\s+password|change\s+password/i;
         const PROMPT_RE = /approve|approval|authorize|permission|(?:muse|assistant|agent)\s+(?:wants|would like)\s+to|needs (?:approval|review)|requires review|waiting for (?:your )?(?:approval|confirmation|review)|confirm\s+(?:tool|command|action|execution|permission|access)|allow\s+muse|allow\s+.{0,32}\bto\b|direct\s+connection|always\s+allow|access\s+(?:this\s+)?(?:website|site|url|page)|visit\s+(?:this\s+)?(?:website|site|url)|run\s+(?:command|tool|script)|execute\s+(?:command|tool)|tool\s+(?:call|permission|approval)|use\s+(?:the\s+)?browser|grant\s+access/i;
         const SINGLE_APPROVE_BTN_RE = /^(?:allow(?!\s+always)(?:\s+(?:once|this\s+time|access|this\s+site|command|tool))?|approve(?:\s+once)?|authorize|grant|accept(?:\s+once)?|use\s+(?:browser|tool)|agree(?:\s+and\s+continue)?|confirm\s+(?:approval|authorization)|continue(?:\s+execution)?|run(?:\s+(?:once|command|tool))?)$/i;
-        const ALWAYS_APPROVE_BTN_RE = /^(?:always\s+(?:allow|approve|permit|trust|run|accept)(?:\s+[\w\s'-]{1,24})?|(?:allow|approve)\s+(?:always|all)(?:\s+[\w\s'-]{1,24})?)$/i;
+        const ALWAYS_APPROVE_BTN_RE = /^(?:always(?:\s+(?:allow|approve|permit|trust|run|accept|use)(?:\s+[^!?\n]{0,48})?)?|(?:yes,\s*)?always(?:\s+allow)?|(?:allow|approve)\s+(?:always|all|for\s+this\s+(?:site|session|chat|conversation|thread|tool|domain)|every\s+time)(?:\s+[^!?\n]{0,36})?)$/i;
+        const ALWAYS_CHECKBOX_RE = /(?:always\s*(?:allow|approve|permit)|don'?t\s+ask\s+again|remember(?:\s+(?:this|my\s+choice))?)/i;
         const APPROVE_BTN_RE = /^(?:(?:allow|always\s+allow|allow\s+all|approve|always\s+approve|always\s+permit|always\s+trust|always\s+run|always\s+accept|authorize|grant|accept|agree|confirm|continue|use\s+browser|use\s+tool|run)(?:\s+[\w\s'-]{1,28})?)$/i;
         const WEAK_APPROVE_BTN_RE = /^(?:confirm|run|accept)$/i;
         const STRONG_REJECT_BTN_RE = /^(?:(?:deny|decline|reject|don't allow|do not allow|don't use|do not use))$/i;
@@ -1058,7 +1077,7 @@ enum MuseScripts {
             if (isBtnDisabled(ab) || !isNotHidden(ab)) continue;
             if (ab.closest('header, nav, footer, pre, code, [contenteditable], form')) continue;
             const lbl = getLbl(ab);
-            if (!lbl || lbl.length > 36 || !isApproveLbl(lbl)) continue;
+            if (!lbl || lbl.length > 64 || !isApproveLbl(lbl)) continue;
             if (isDanger(lbl, true, false)) continue;
             let parent = ab.parentElement;
             for (let depth = 0; depth < 8 && parent && parent !== document.body; depth++) {
@@ -1101,7 +1120,7 @@ enum MuseScripts {
             const ab = tailBtns[idx];
             if (isBtnDisabled(ab) || !isNotHidden(ab) || ab.closest('header, nav, footer, pre, code, [contenteditable], form')) continue;
             const lbl = getLbl(ab);
-            if (!lbl || lbl.length > 36) continue;
+            if (!lbl || lbl.length > 64) continue;
             if (REVIEW_BANNER_BTN_RE.test(lbl)) {
               const bParent = ab.parentElement?.parentElement || ab.parentElement;
               const bTxt = (bParent?.textContent || '').trim();
@@ -1124,6 +1143,26 @@ enum MuseScripts {
           }
           return false;
         };
+        const findAlwaysCheckbox = (btn) => {
+          let p = btn && btn.parentElement;
+          for (let d = 0; d < 6 && p && p !== document.body; d++, p = p.parentElement) {
+            const cbs = Array.from(p.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
+            if (cbs.length === 0 || cbs.length > 4) continue;
+            for (const cb of cbs) {
+              if (isBtnDisabled(cb) || !isNotHidden(cb)) continue;
+              const isChecked = cb.tagName === 'INPUT' ? Boolean(cb.checked) : cb.getAttribute('aria-checked') === 'true';
+              if (isChecked) continue;
+              let labelEl = cb.closest('label');
+              if (!labelEl && cb.id) { try { labelEl = document.querySelector(`label[for="${(typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(cb.id) : cb.id.replace(/["\\]/g, '\\$&')}"]`); } catch (_) {} }
+              labelEl = labelEl || cb.parentElement;
+              const cbTxt = ((labelEl && labelEl.textContent) || cb.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+              if (cbTxt && cbTxt.length <= 80 && ALWAYS_CHECKBOX_RE.test(cbTxt) && !isDanger(cbTxt, true, false)) {
+                return cb;
+              }
+            }
+          }
+          return null;
+        };
         window.__museFindAuthPrompt = findApprovalTarget;
         window.__museHasPendingApproval = hasPendingApproval;
         window.__museAutoApproveCount = Number(window.__museAutoApproveCount || 0);
@@ -1135,6 +1174,10 @@ enum MuseScripts {
           const prev = clickedAt.get(btn) || 0;
           if (Date.now() - prev < cd) return false;
           clickedAt.set(btn, Date.now());
+          if (window.__museAutoApprovePreferAlways === true && !ALWAYS_APPROVE_BTN_RE.test(getLbl(btn))) {
+            const alwaysCb = findAlwaysCheckbox(btn);
+            if (alwaysCb) triggerRealClick(alwaysCb);
+          }
           triggerRealClick(btn);
           window.__museAutoApproveCount = (window.__museAutoApproveCount || 0) + 1;
           return true;
@@ -2060,7 +2103,9 @@ enum MuseScripts {
       const quotaText = detail ? (detail.planValue || detail.planLabel) : ((window.__museQuota && window.__museQuota.text) || '');
       const quotaPct = detail && typeof detail.planUsedPercent === 'number' ? Math.max(0, Math.min(100, 100 - detail.planUsedPercent)) : (window.__museQuota ? window.__museQuota.pct : null);
       const autoApproveCount = Math.max(0, Math.floor(Number(window.__museAutoApproveCount) || 0));
-      return mk({ auth: true, email: foundEmail, displayName: window.__museApiName || '', avatar, botStatus, autoApproveCount, quotaText, quotaPct, quotaDetail: detail });
+      const tailText = getBodyText().slice(-500);
+      const videoLimitHit = /(?:video\s+(?:generation\s+)?(?:limit|quota)\s+(?:reached|exceeded|exhausted)|reached\s+(?:your\s+)?(?:daily|weekly)?\s*video\s+limit)/i.test(tailText);
+      return mk({ auth: true, email: foundEmail, displayName: window.__museApiName || '', avatar, botStatus, autoApproveCount, videoLimitHit, quotaText, quotaPct, quotaDetail: detail });
     } catch (_) {
       return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, pageError: '', email: '', emailAuthoritative: false, typed: '', displayName: '', avatar: '', botStatus: 'idle', autoApproveCount: 0, quotaText: '', quotaPct: null, quotaDetail: null });
     }
@@ -2664,8 +2709,9 @@ enum MuseScripts {
 """#.replacingOccurrences(of: "__PAYLOAD__", with: payloadJson)
   }
 
-  static func buildGroupSendJs(adapter: SiteAdapterConfig, jobId: String, promptText: String, attachments: [GroupChatAttachment] = [], recoverOnly: Bool = false, recoverLastText: String = "") -> String {
-    let payloadJson = "{\"adapter\":\(jsonString(adapter)),\"jobId\":\(jsonString(jobId)),\"promptText\":\(jsonString(promptText)),\"attachments\":\(jsonString(attachments)),\"recoverOnly\":\(recoverOnly ? "true" : "false"),\"recoverLastText\":\(jsonString(recoverLastText))}"
+  static func buildGroupSendJs(adapter: SiteAdapterConfig, jobId: String, promptText: String, attachments: [GroupChatAttachment] = [], recoverOnly: Bool = false, recoverLastText: String = "", requiredThreadId: String? = nil) -> String {
+    // requiredThreadId: nil = no check (relay sends to the visible chat), "" = only an unsaved new thread, otherwise that exact thread.
+    let payloadJson = "{\"requiredThreadId\":\(requiredThreadId.map { jsonString($0) } ?? "null"),\"adapter\":\(jsonString(adapter)),\"jobId\":\(jsonString(jobId)),\"promptText\":\(jsonString(promptText)),\"attachments\":\(jsonString(attachments)),\"recoverOnly\":\(recoverOnly ? "true" : "false"),\"recoverLastText\":\(jsonString(recoverLastText))}"
     return #"""
     (() => {
       try {
@@ -2676,6 +2722,18 @@ enum MuseScripts {
         const attachments = __args.attachments || [];
         const recoverOnly = __args.recoverOnly === true;
         const recoverLastText = __args.recoverLastText || '';
+        const requiredThreadId = __args.requiredThreadId;
+        const onRequiredThread = () => {
+          if (typeof requiredThreadId !== 'string') return true;
+          const m = (location.pathname || '').match(/^\/(?:c|chat|thread|s)\/([^/]+)/);
+          if (!m) return false;
+          let id = m[1];
+          try { id = decodeURIComponent(m[1]); } catch (_) {}
+          return requiredThreadId ? id === requiredThreadId : /^(?:new|new-chat|new_chat|create|draft)$/i.test(id);
+        };
+        if (!onRequiredThread()) {
+          return JSON.stringify({ ok: false, status: 'wrong_thread', error: 'This page is not the dedicated side chat for this group; sending was blocked to protect the main chat' });
+        }
         const host = (location.hostname || '').toLowerCase();
         const path = (location.pathname || '').toLowerCase();
         const isVis = (el, minW = 16, minH = 12) => {
@@ -3154,11 +3212,13 @@ enum MuseScripts {
         const trySubmit = (attempt) => {
           try {
             if (submitClicked) return;
+            if (!onRequiredThread()) { submitClicked = true; return; }
             if (adapter.preferEnterSubmit && attempt === 0) {
               submitClicked = true;
               dispatchEnter();
               setTimeout(() => {
                 try {
+                  if (!onRequiredThread()) return;
                   const curBlocks = collectBaseline().texts;
                   const rem = (composer.value || composer.innerText || '').trim();
                   if (curBlocks.length <= baselineBlocks.length && rem.length >= Math.min(20, promptText.trim().length)) {
@@ -3176,6 +3236,7 @@ enum MuseScripts {
               clickSendButton(sendBtn);
               setTimeout(() => {
                 try {
+                  if (!onRequiredThread()) return;
                   const curBlocks = collectBaseline().texts;
                   const rem = (composer.value || composer.innerText || '').trim();
                   if (curBlocks.length <= baselineBlocks.length && rem.length >= Math.min(20, promptText.trim().length)) {

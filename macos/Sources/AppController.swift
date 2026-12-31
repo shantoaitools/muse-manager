@@ -697,6 +697,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private var videoCooldownUntilMs: [String: Int64] = [:]
   private var messageTurnGen: [String: Int] = [:]
   private var accountAutoApproveCounts: [String: Int] = [:]
+  private var accountVideoLimitHits: Set<String> = []
   private var lastAssignedMs: [String: Int64] = [:]
   private var stickyChannelAccount: [String: MemberKey] = [:]
   private var groupContextSynced: [String: String] = [:]
@@ -2262,9 +2263,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   func makeSnapshot() -> ManagerSnapshot {
     let errs = accountErrors.map { AccountPageError(accountId: $0.key, message: $0.value) }
-    let allBotAccIds = Set(accountBotStates.keys).union(accountAutoApproveCounts.keys)
+    let allBotAccIds = Set(accountBotStates.keys).union(accountAutoApproveCounts.keys).union(accountVideoLimitHits)
     let botStates = allBotAccIds.map { id in
-      AccountBotState(accountId: id, status: accountBotStates[id] ?? "idle", autoApproveCount: accountAutoApproveCounts[id])
+      AccountBotState(
+        accountId: id,
+        status: accountBotStates[id] ?? "idle",
+        autoApproveCount: accountAutoApproveCounts[id],
+        videoLimitHit: accountVideoLimitHits.contains(id) ? true : nil
+      )
     }
     let adapters = mergeSiteAdapters(store.siteAdapterOverrides)
     let ovJson: String
@@ -2698,6 +2704,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         accountAutoApproveCounts[accountId] = cnt
         transientChanged = true
       }
+    }
+    if let vHit = obj["videoLimitHit"] as? Bool {
+      let had = accountVideoLimitHits.contains(accountId)
+      if vHit && !had { accountVideoLimitHits.insert(accountId); transientChanged = true }
+      else if !vHit && had { accountVideoLimitHits.remove(accountId); transientChanged = true }
     }
 
     if (obj["loggedOut"] as? Bool) == true {
@@ -8102,12 +8113,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         return nil
       }
       let jobId = "job_\(UUID().uuidString.prefix(8))"
-      let sendJs = MuseScripts.buildGroupSendJs(adapter: adapter, jobId: jobId, promptText: prompts.combinedWebPrompt, attachments: attachments)
+      // Rebuilt per attempt: the binding is captured while polling, so a retry must use the current thread.
+      func groupSendJs(recoverOnly: Bool = false, recoverLastText: String = "") -> String {
+        MuseScripts.buildGroupSendJs(
+          adapter: adapter,
+          jobId: jobId,
+          promptText: prompts.combinedWebPrompt,
+          attachments: attachments,
+          recoverOnly: recoverOnly,
+          recoverLastText: recoverLastText,
+          requiredThreadId: isMuseTarget ? (boundThreadUrl.flatMap { GroupThreadHelper.threadIdFromUrl($0) } ?? "") : nil
+        )
+      }
 
       var sendObj: [String: Any] = [:]
       for attempt in 0..<20 {
         if isCancelled() { return nil }
-        if let parsed = await evalJsonObj(sendJs) {
+        if let parsed = await evalJsonObj(groupSendJs()) {
           sendObj = parsed
           let ok = (parsed["ok"] as? Bool) == true
           let st = (parsed["status"] as? String) ?? "error"
@@ -8253,7 +8275,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
               if isCancelled() { return nil }
               try? await Task.sleep(nanoseconds: 350_000_000)
             }
-            let recJs = MuseScripts.buildGroupSendJs(adapter: adapter, jobId: jobId, promptText: prompts.combinedWebPrompt, attachments: attachments, recoverOnly: true, recoverLastText: lastRealText)
+            let recJs = groupSendJs(recoverOnly: true, recoverLastText: lastRealText)
             _ = await evalJsonObj(recJs)
           } else if action == "error_foreground" || action == "error_background" {
             updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("The member page has navigated away from the dedicated side chat; switch back and retry"), persist: true, expectedMsgGen: expectedMsgGen)
@@ -8288,10 +8310,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
               try? await Task.sleep(nanoseconds: 350_000_000)
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
-            let recJs = MuseScripts.buildGroupSendJs(adapter: adapter, jobId: jobId, promptText: prompts.combinedWebPrompt, attachments: attachments, recoverOnly: true, recoverLastText: lastRealText)
+            let recJs = groupSendJs(recoverOnly: true, recoverLastText: lastRealText)
             let recRes = (await evalJsonObj(recJs)) ?? [:]
             if (recRes["status"] as? String) == "recover_anchor_not_found" {
-              _ = await evalJsonObj(sendJs)
+              _ = await evalJsonObj(groupSendJs())
             }
             continue
           } else if stallAct == "error_sending_stall" {
@@ -8317,7 +8339,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           )
           if retryAct == "retry_send" {
             sendRetries += 1
-            _ = await evalJsonObj(sendJs)
+            _ = await evalJsonObj(groupSendJs())
             continue
           } else if retryAct == "error_still_unsent" {
             updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("The message could not be sent automatically; check the composer or network on that account page and retry"), persist: true, expectedMsgGen: expectedMsgGen)
