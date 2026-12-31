@@ -38,6 +38,18 @@ you can attach to any chat. English-only, on computer and mobile, with no Electr
 
 <img src="./docs/assets/muse-manager-divider.svg" alt="" width="100%" />
 
+<img src="./docs/assets/muse-manager-features.svg" alt="Muse Network, Transfer, Skills and reliable restore" width="100%" />
+
+<p align="center">
+  <a href="#download"><strong>Download 1.9.13.2</strong></a> ·
+  <a href="#whats-special-in-muse-manager">Features</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#how-updates-work">Updates</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#faq--troubleshooting">FAQ</a> ·
+  <a href="#contributing">Contributing</a>
+</p>
+
 ## What's special in Muse Manager
 
 These are the customizations that define this build. Everything below works on desktop
@@ -137,8 +149,15 @@ page. Current version: **1.9.13.2**.
 | **Linux (x64)** | `Muse-Manager-<version>-Linux-amd64.deb` / `Muse-Manager-<version>-Linux-x86_64.AppImage` | Built on Ubuntu 24.04 (WebKitGTK); runs on Ubuntu 24.04 and newer. In-app update opens the release page for manual install. |
 
 Each asset ships with a matching `.sha256` file, and the in-app updaters verify the checksum
-before installing. Until the first custom release is published, the download buttons link to the
-releases page rather than direct asset files.
+before installing.
+
+**Direct downloads — v1.9.13.2**
+
+- [Windows x64 installer](https://github.com/shantoaitools/muse-manager/releases/download/v1.9.13.2/Muse-Manager-1.9.13.2-Windows-x64-setup.exe)
+- [Android APK](https://github.com/shantoaitools/muse-manager/releases/download/v1.9.13.2/Muse-Manager-1.9.13.2-Android.apk)
+- [Linux .deb](https://github.com/shantoaitools/muse-manager/releases/download/v1.9.13.2/Muse-Manager-1.9.13.2-Linux-amd64.deb)
+- [Linux AppImage](https://github.com/shantoaitools/muse-manager/releases/download/v1.9.13.2/Muse-Manager-1.9.13.2-Linux-x86_64.AppImage)
+- [All releases](https://github.com/shantoaitools/muse-manager/releases)
 
 ## Quick start
 
@@ -155,6 +174,8 @@ releases page rather than direct asset files.
    need to reinstall by hand.
 
 ## How updates work
+
+<img src="./docs/assets/muse-manager-workflow.svg" alt="Upstream check, careful merge, verify and build, release and update" width="100%" />
 
 Muse Manager is a customized build, so updates are handled deliberately:
 
@@ -248,6 +269,14 @@ Open an issue on [this repo](https://github.com/shantoaitools/muse-manager/issue
 with your platform, app version (shown in the top bar), and what you expected to happen.
 
 <img src="./docs/assets/muse-manager-divider.svg" alt="" width="100%" />
+
+## Contributing
+
+Issues and focused pull requests are welcome. Please keep the interface and documentation
+**English-only**, preserve account isolation and privacy guarantees, and run
+`npm run typecheck`, `npm test`, and `npm run audit:gate` before submitting. For a bug report,
+include your platform, Muse Manager version, steps to reproduce, and a screenshot with private
+account details hidden.
 
 ## License & credits
 

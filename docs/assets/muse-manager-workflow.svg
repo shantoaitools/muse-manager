@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="180" viewBox="0 0 1200 180" role="img" aria-label="How Muse Manager updates work">
+<defs><style>.b{fill:#eff6ff;stroke:#93c5fd}.t{font:700 21px Segoe UI,Arial;fill:#0b1e3f}.s{font:500 15px Segoe UI,Arial;fill:#475569}.f{stroke:#2563eb;stroke-width:3;stroke-dasharray:6 6;animation:d 1.4s linear infinite}@keyframes d{to{stroke-dashoffset:-24}}@media(prefers-reduced-motion:reduce){.f{animation:none}}</style></defs>
+<rect width="1200" height="180" rx="24" fill="#f8fafc"/>
+<g text-anchor="middle"><rect x="30" y="45" width="220" height="90" rx="18" class="b"/><text x="140" y="82" class="t">Upstream check</text><text x="140" y="108" class="s">daily detection</text>
+<line x1="255" y1="90" x2="320" y2="90" class="f"/><rect x="325" y="45" width="220" height="90" rx="18" class="b"/><text x="435" y="82" class="t">Careful merge</text><text x="435" y="108" class="s">customizations kept</text>
+<line x1="550" y1="90" x2="615" y2="90" class="f"/><rect x="620" y="45" width="220" height="90" rx="18" class="b"/><text x="730" y="82" class="t">Verify + build</text><text x="730" y="108" class="s">tests · audit · CI</text>
+<line x1="845" y1="90" x2="910" y2="90" class="f"/><rect x="915" y="45" width="255" height="90" rx="18" class="b"/><text x="1042" y="82" class="t">Release + update</text><text x="1042" y="108" class="s">from this repo only</text></g></svg>
