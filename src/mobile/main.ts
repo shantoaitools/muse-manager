@@ -28,6 +28,8 @@ import {
   type RelayTransferJob,
 } from "../shared/mobile-relay";
 import * as networkOpsApi from "../shared/network-ops";
+import { initials } from "./initials";
+import { groupBubbleBody } from "./group-bubble";
 
 interface QuotaDetail {
   planLabel: string;
@@ -617,11 +619,6 @@ function renderToast(): void {
   el.textContent = toastMsg;
 }
 
-function initials(name: string): string {
-  const s = (name || "M").trim();
-  return s.slice(0, 1).toUpperCase();
-}
-
 function saveLastAccountId(id: string): void {
   try {
     localStorage.setItem(LAST_ACC_KEY, id);
@@ -866,10 +863,13 @@ function buildGroupMessagesHtml(grp: MobileGroup | undefined): { html: string; f
           : m.status === "error" || m.status === "needs_auth"
             ? `<span class="badge err">${m.status === "needs_auth" ? "Needs Approval" : "Failed"}</span>`
             : "";
+      // Member replies keep their original text; Muse Manager's own placeholder / error
+      // text is English.
+      const body = groupBubbleBody(m);
       return `
         <div class="msg-row ${isUser ? "user" : "assistant"}">
           ${!isUser ? `<div class="msg-sender">${esc(m.senderName)} ${statusTag}</div>` : ""}
-          <div class="bubble">${renderMarkdownLite(m.content || m.error || (m.status === "pending" ? "Waiting for response…" : ""))}</div>
+          <div class="bubble">${renderMarkdownLite(body.text)}</div>
         </div>
       `;
     })
@@ -7713,6 +7713,7 @@ function bindEvents(): void {
     }
   });
 
+
   document.getElementById("btn-copy-pair-url")?.addEventListener("click", async () => {
     if (!transport) return;
     const url = buildPairingShareUrl(transport.config);
@@ -7792,6 +7793,7 @@ if ("serviceWorker" in navigator && window.location.protocol !== "file:") {
       .catch(() => {});
   });
 }
+
 
 const fromHash = consumeUrlPairing();
 const saved = fromHash || loadSavedConnection();
