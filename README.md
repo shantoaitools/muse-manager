@@ -17,6 +17,7 @@ you can attach to any chat. English-only, on computer and mobile, with no Electr
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078d4?style=flat-square" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/macOS-14%2B-111827?style=flat-square" alt="macOS 14+" />
   <img src="https://img.shields.io/badge/Android-8.0%2B-3ddc84?style=flat-square" alt="Android 8.0+" />
+  <img src="https://img.shields.io/badge/Linux-deb%20%2B%20AppImage-f59e0b?style=flat-square" alt="Linux .deb + AppImage" />
   <img src="https://img.shields.io/badge/UI-English--only-0ea5e9?style=flat-square" alt="English-only UI" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748b?style=flat-square" alt="MIT License" /></a>
   <a href="https://github.com/shantoaitools/muse-manager/releases"><img src="https://img.shields.io/github/downloads/shantoaitools/muse-manager/total?style=flat-square&color=10b981&label=Downloads" alt="Downloads" /></a>
@@ -27,10 +28,11 @@ you can attach to any chat. English-only, on computer and mobile, with no Electr
   <a href="https://shantoaitools.github.io/muse-manager/">Website</a> ·
   <a href="https://shantoaitools.github.io/muse-manager/guide.html">Guide</a> ·
   <a href="./UPDATING.md">How updates work</a> ·
+  <a href="./PRIVACY.md">Privacy</a> ·
   <a href="https://github.com/shantoaitools/muse-manager/issues">Issues</a>
 </p>
 
-<sub>Current version: <strong>1.9.11.1</strong> · Windows 10/11 native (Rust + Tauri v2, ~4.5 MB) · macOS 14+ native (Swift 6 + WebKit, ~4 MB) · Android native (Kotlin + Compose, ~5 MB) · Zero Electron</sub>
+<sub>Current version: <strong>1.9.13.1</strong> · Windows 10/11 + Linux native (Rust + Tauri v2) · macOS 14+ native (Swift 6 + WebKit) · Android native (Kotlin + Compose) · Zero Electron</sub>
 
 </div>
 
@@ -64,6 +66,7 @@ documentation, and release notes are **English-only**.
 | **Mobile companion (Muse Relay)** | Full-screen PWA synced via QR code: live desktop chat history, one-thumb account picker, direct LAN/Tailscale or 4G/5G `AES-256-GCM` E2EE relay |
 | **Shared vault & encrypted sync** | Per-account workspace backup (`tasks` / `agents` / `skills` / `soul.md`) to Google Drive / iCloud / OneDrive or WebDAV; cross-platform `.musebackup` encrypted sync (`PBKDF2-SHA256` + `AES-256-GCM`) |
 | **Quota handoff** | Live quota sync per account, one-click jump to the best-quota account, and context handoff into a fresh account |
+| **Topbar drawer & login diagnostics** | Collapse the module bar to one pill with `><` (visible modules, incl. Muse Network, are toggleable in Settings); sign-in issues pinpoint Network/Proxy → Page → Session in the top bar, and single-chat video-limit hits auto-mark cooldown for one-click switching |
 
 ## Highlights in detail
 
@@ -124,13 +127,14 @@ documentation, and release notes are **English-only**.
 
 Installers are published on this repo's
 **[GitHub Releases](https://github.com/shantoaitools/muse-manager/releases/latest)**
-page. Current version: **1.9.11.1**.
+page. Current version: **1.9.13.1**.
 
 | Platform | Release asset | Notes |
 | :--- | :--- | :--- |
 | **Windows 10 / 11 (x64)** | `Muse-Manager-<version>-Windows-x64-setup.exe` | NSIS installer. If SmartScreen appears on first run, click **"More info" → "Run anyway"**. |
 | **Android 8.0+** | `Muse-Manager-<version>-Android.apk` | Native multi-account app (Chromium 119+ WebView recommended). Allow installs from your browser/files app if Android asks. |
 | **macOS 14+ (Apple Silicon)** | `Muse-Manager-<version>-macOS-*.dmg` | If Gatekeeper flags the unsigned open-source app on first launch, run `xattr -cr "/Applications/Muse Manager.app"` in Terminal. |
+| **Linux (x64)** | `Muse-Manager-<version>-Linux-amd64.deb` / `Muse-Manager-<version>-Linux-x86_64.AppImage` | Built on Ubuntu 24.04 (WebKitGTK); runs on Ubuntu 24.04 and newer. In-app update opens the release page for manual install. |
 
 Each asset ships with a matching `.sha256` file, and the in-app updaters verify the checksum
 before installing. Until the first custom release is published, the download buttons link to the
@@ -161,9 +165,9 @@ Muse Manager is a customized build, so updates are handled deliberately:
   preserving all customizations (English-only, Muse Network, Transfer, Skills, reliability
   fixes, rename), then verified and built. A release is published **only if checks and builds
   succeed**; otherwise the blocker is reported instead of shipping something broken.
-- **Version scheme**: `<upstream core>.<n>` — this build is `1.9.11.1`, based on
-  upstream core `1.9.11`; our next release on this core is `1.9.11.2`, and the
-  next upstream core starts again at `.1` (e.g. `1.9.12.1`).
+- **Version scheme**: `<upstream core>.<n>` — this build is `1.9.13.1`, based on
+  upstream core `1.9.13`; our next release on this core is `1.9.13.2`, and the
+  next upstream core starts again at `.1`.
 
 Full details, endpoints, and maintainer steps: **[UPDATING.md](./UPDATING.md)**.
 
@@ -199,7 +203,7 @@ npm test
 ```
 
 Android builds run in CI (`.github/workflows/build-android.yml`) or from Android Studio with the
-project in [`android/`](./android). Release builds for all three platforms are produced by the
+project in [`android/`](./android). Release builds for all platforms (Windows, macOS, Android, Linux) are produced by the
 GitHub Actions workflows in [`.github/workflows/`](./.github/workflows) when a version tag is
 pushed — see [UPDATING.md](./UPDATING.md).
 
@@ -237,6 +241,7 @@ data is kept unless you uninstall first).
 Accounts are isolated on-device, backups and WebDAV sync are end-to-end encrypted locally
 (`PBKDF2-SHA256` + `AES-256-GCM`), and the mobile relay is either direct on your LAN/Tailscale or
 through your own self-hosted worker with `AES-256-GCM` E2EE. No shared public relay is hardcoded.
+See [PRIVACY.md](./PRIVACY.md) for the full network & data transparency list (local-first, zero telemetry).
 
 **Something else broken?**
 Open an issue on [this repo](https://github.com/shantoaitools/muse-manager/issues)
@@ -253,3 +258,7 @@ Muse Manager is based on the open-source
 with the customizations described above. Upstream is credited here and used as the sync source;
 all downloads and in-app updates for this build come from
 [shantoaitools/muse-manager](https://github.com/shantoaitools/muse-manager).
+
+Thanks to the upstream contributors whose work this build merges — see the
+[upstream contributors graph](https://github.com/lucaisgrowing/muse-switcher/graphs/contributors)
+and this repo's own [contributors](https://github.com/shantoaitools/muse-manager/graphs/contributors).

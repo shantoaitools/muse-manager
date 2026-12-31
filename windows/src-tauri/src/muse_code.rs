@@ -312,9 +312,19 @@ pub fn open_settings_file() -> Result<String, String> {
 
   #[cfg(target_os = "windows")]
   {
+    use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("explorer");
     if target.is_file() {
-      cmd.arg(format!("/select,{}", target.to_string_lossy()));
+      let norm = target
+        .canonicalize()
+        .ok()
+        .map(|cp| {
+          let s = cp.to_string_lossy().into_owned();
+          s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        })
+        .unwrap_or_else(|| target.to_string_lossy().replace('/', "\\"));
+      let safe = norm.replace('"', "");
+      cmd.raw_arg(format!("/select,\"{safe}\""));
     } else {
       cmd.arg(&target);
     }
@@ -323,6 +333,12 @@ pub fn open_settings_file() -> Result<String, String> {
   #[cfg(target_os = "macos")]
   {
     let _ = std::process::Command::new("open").arg("-R").arg(&target).spawn();
+  }
+  #[cfg(target_os = "linux")]
+  {
+    // No portable "select this file" on Linux file managers: open the containing folder.
+    let dir = if target.is_file() { target.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| target.clone()) } else { target.clone() };
+    let _ = open::that(dir);
   }
 
   Ok(target.to_string_lossy().to_string())

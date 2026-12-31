@@ -6,6 +6,21 @@
 ; Start Menu, Desktop and the pinned taskbar icon pick up the new logo.
 ; The installer/uninstaller themselves keep the branding logo via
 ; installerIcon in tauri.conf.json.
+; Terminate a tray-resident Muse Manager before install/uninstall so files
+; are not locked. Deliberately NO /T: killing the process tree would also
+; kill the child NSIS installer during in-app auto-update.
+!macro NSIS_HOOK_PREINSTALL
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${MAINBINARYNAME}.exe"'
+  Pop $0
+  Sleep 800
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${MAINBINARYNAME}.exe"'
+  Pop $0
+  Sleep 800
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\app-icon.ico" 0
   !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\${PRODUCTNAME}.lnk"

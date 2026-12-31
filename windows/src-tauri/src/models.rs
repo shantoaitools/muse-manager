@@ -733,6 +733,9 @@ pub struct AppSettings {
   pub local_bridge: LocalBridgeConfig,
   #[serde(default)]
   pub window_bounds: Option<WindowBounds>,
+  /// Legacy persisted UI-language value; the UI is English-only and this is ignored.
+  #[serde(default)]
+  pub native_language: String,
 }
 
 fn default_system() -> String {
@@ -781,6 +784,7 @@ impl Default for AppSettings {
       relay_vault: RelayVaultConfig::default(),
       local_bridge: LocalBridgeConfig::default(),
       window_bounds: None,
+      native_language: String::new(),
     }
   }
 }
@@ -857,6 +861,8 @@ pub struct AccountBotState {
   pub status: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub auto_approve_count: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub video_limit_hit: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

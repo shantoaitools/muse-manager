@@ -29,6 +29,15 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
+    version: "1.9.13.1",
+    headline: "What's New in v1.9.13.1",
+    items: [
+      { id: "upstream-1913", badge: "UPDATE", title: "Upstream v1.9.13 Merged", desc: "3-stage login diagnostics (Network/Proxy, Page, Session) in the top bar, single-chat video-limit auto-detect with one-click switching, collapsible topbar module drawer, group member Select All / Clear, download completion toasts, external links opening in your default browser, and a Linux build (.deb + AppImage) — with all Muse Manager customizations preserved and English only.", targetSelector: "#topbar-nav-drawer", fallbackSelector: '[data-nav="accounts"]', actionLabel: "Nice" },
+      { id: "drawer-network-toggle", badge: "NEW", title: "Module Drawer Replaces Minimal Mode", desc: "Collapse the topbar module bar with the >< button; choose visible modules — including Muse Network — in Settings → Visible topbar modules.", targetSelector: "#topbar-nav-drawer", fallbackSelector: '[data-nav="accounts"]', action: "open_settings", actionLabel: "Open Settings" },
+      { id: "update-quota-approval-fixes", badge: "FIXES", title: "Auto-Update, Quota & Approval Fixes", desc: "Windows in-app auto-update no longer kills its own installer, passive quota sniffing cannot overwrite authoritative quota, and Always Allow auto-approval also checks the Always Allow checkbox.", actionLabel: "Got it" },
+    ],
+  },
+  {
     version: "1.9.11.1",
     headline: "What's New in v1.9.11.1",
     items: [

@@ -121,6 +121,7 @@ struct AccountBotState: Codable, Equatable {
   var accountId: String
   var status: String // "idle" | "working" | "needs_auth"
   var autoApproveCount: Int?
+  var videoLimitHit: Bool?
 }
 
 struct DownloadItemRecord: Codable, Equatable {

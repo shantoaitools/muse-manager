@@ -259,6 +259,18 @@ assert(
   const androidGradleRaw = read("android/app/build.gradle.kts");
   const docsEn = read("docs/index.html");
   const docsV2En = read("docs/v2/index.html");
+  const nsisHooksRaw = read("windows/src-tauri/installer-hooks.nsh");
+  assert(
+    !/taskkill[^\n]*\/T\b/i.test(nsisHooksRaw) &&
+      nsisHooksRaw.includes("taskkill") &&
+      nsisHooksRaw.includes("SetLnkAppUserModelId"),
+    "installer-hooks.nsh: taskkill without /T (in-app auto-update) + shortcut/AUMID refresh preserved"
+  );
+  assert(
+    !fs.existsSync(path.join(ROOT, "windows/src-tauri/nsis/hooks.nsh")),
+    "installer-hooks.nsh is the single NSIS hooks file (no upstream nsis/hooks.nsh duplicate)"
+  );
+
   assert(
     tauriConfRaw.includes(`"version": "${pkgVersion.split("-")[0].split(".").slice(0, 3).join(".")}"`) &&
       cargoTomlRaw.includes(`version = "${pkgVersion.split("-")[0].split(".").slice(0, 3).join(".")}"`) &&
@@ -339,7 +351,7 @@ for (const rel of ["docs/zh.html", "docs/v2/zh.html", "docs/guide-zh.html", "doc
   assert(read("README.md").includes("\n# Muse Manager\n"), "README title is Muse Manager");
   assert(read("src/shared/whats-new.ts").includes('id: "renamed-muse-manager"'),
     "whats-new announces the Muse Manager rename");
-  for (const wf of [".github/workflows/build-windows.yml", ".github/workflows/build-macos.yml", ".github/workflows/build-android.yml"]) {
+  for (const wf of [".github/workflows/build-windows.yml", ".github/workflows/build-macos.yml", ".github/workflows/build-android.yml", ".github/workflows/build-linux.yml"]) {
     const src = read(wf);
     assert(src.includes("Muse-Manager-") && !src.includes("Muse-Switcher-"),
       `${wf}: release assets are Muse-Manager-*`);

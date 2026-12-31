@@ -4,6 +4,7 @@ import {
   describeProxyShape,
   redactSensitiveText,
   buildRedactedDiagnostics,
+  inferAccountLoginStage,
   buildQuotaHoverTooltip,
   formatProxyCheckBadge,
   PROXY_CHECK_STALE_MS,

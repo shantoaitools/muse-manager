@@ -65,14 +65,12 @@ test("detectAccountRestrictionText flags account-level restriction but ignores o
   assert.equal(detectAccountRestrictionText("I'm sorry, I can't assist with that request.").restricted, false);
 });
 
-test("compact nav prefs hide all optional tabs in minimalMode and individual tabs otherwise", () => {
-  const minimal = normalizeCompactNavPrefs({ minimalMode: true });
-  assert.equal(isNavTabVisible("groups", minimal), false);
-  assert.equal(isNavTabVisible("skills_plugins", minimal), false);
-  assert.equal(isNavTabVisible("muse_code", minimal), false);
-  assert.equal(isNavTabVisible("muse_network", minimal), false);
+test("compact nav prefs hide individual tabs; legacy minimalMode is ignored (drawer replaces it)", () => {
+  const legacy = normalizeCompactNavPrefs({ minimalMode: true });
+  assert.equal(isNavTabVisible("groups", legacy), true);
+  assert.equal(isNavTabVisible("muse_network", legacy), true);
 
-  const custom = normalizeCompactNavPrefs({ minimalMode: false, hideGroups: true, hideMuseCode: false, hideMuseNetwork: true });
+  const custom = normalizeCompactNavPrefs({ hideGroups: true, hideMuseCode: false, hideMuseNetwork: true });
   assert.equal(isNavTabVisible("groups", custom), false);
   assert.equal(isNavTabVisible("skills_plugins", custom), true);
   assert.equal(isNavTabVisible("muse_code", custom), true);

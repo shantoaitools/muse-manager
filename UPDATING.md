@@ -21,6 +21,7 @@ GET https://api.github.com/repos/shantoaitools/muse-manager/releases/latest
 | Windows | `windows/src-tauri/src/updater.rs` | `github.com/shantoaitools/muse-manager/releases/download/…` | `*-Windows-x64-setup.exe` (NSIS), SHA-256 verified |
 | macOS | `macos/Sources/Updater.swift` | same | `*-macOS-arm64.zip` for in-place update (`.dmg` fallback for manual install), SHA-256 verified |
 | Android | `android/…/data/WebDavSync.kt` + `UpdateInstaller.kt` | same | `*-Android.apk`, SHA-256 verified |
+| Linux | `windows/src-tauri/src/updater.rs` (shared Tauri shell) | same | No in-app installer: update check offers the release page; manual `.deb` / `.AppImage` install |
 | Mobile relay (PWA) | `src/mobile/main.ts` | n/a (link only) | GitHub link points to our repo; the PWA itself updates when the desktop host serves a new build |
 
 Release asset names start with `Muse-Manager-` (the app was renamed from
@@ -108,12 +109,13 @@ before merging upstream** — the safety gate is verification, not approval.
    succeed.** If anything fails and cannot be fixed safely, stop, do not
    tag or release, and report the blocker (comment on the tracking issue).
    Never publish a broken build to make the schedule.
-5. **Tag & build.** Push tag `v<version>`. The three build workflows
-   (`build-windows.yml`, `build-macos.yml`, `build-android.yml`) build the
-   NSIS installer, macOS `.dmg` + updater `.zip`, and Android `.apk`, each
+5. **Tag & build.** Push tag `v<version>`. The four build workflows
+   (`build-windows.yml`, `build-macos.yml`, `build-android.yml`,
+   `build-linux.yml`) build the NSIS installer, macOS `.dmg` + updater
+   `.zip`, Android `.apk`, and Linux `.deb` + `.AppImage`, each
    with a `.sha256`, and attach them to a **draft** GitHub Release in our
    repo (created automatically if missing).
-6. **Publish.** After all three workflows succeed and the draft contains
+6. **Publish.** After the workflows succeed and the draft contains
    every expected asset, publish the release with English release notes
    (what changed upstream, what changed in our customizations). Only then
    do in-app updaters on Windows/macOS/Android see it via
@@ -143,8 +145,8 @@ npm run audit:gate && npm run typecheck && npm test
 # 5. Tag and push; workflows build and attach assets to a draft release
 git tag v<version> && git push origin main v<version>
 
-# 6. When Windows + macOS + Android workflows are green and all assets
-#    (installer/.dmg/.zip/.apk + .sha256 files) are on the draft, publish it
+# 6. When Windows + macOS + Android (+ Linux) workflows are green and all assets
+#    (installer/.dmg/.zip/.apk/.deb/.AppImage + .sha256 files) are on the draft, publish it
 gh release edit v<version> --draft=false
 ```
 

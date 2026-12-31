@@ -91,6 +91,7 @@ export interface AccountBotState {
   accountId: string;
   status: "idle" | "working" | "needs_auth";
   autoApproveCount?: number;
+  videoLimitHit?: boolean;
 }
 
 export interface DownloadItemRecord {

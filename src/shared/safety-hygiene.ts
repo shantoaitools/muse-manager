@@ -10,7 +10,6 @@ export interface RestrictedAccountEntry {
 export type RestrictedAccountMap = Record<string, RestrictedAccountEntry>;
 
 export interface CompactNavPrefs {
-  minimalMode: boolean;
   hideGroups: boolean;
   hideSkillsPlugins: boolean;
   hideMuseCode: boolean;
@@ -18,7 +17,6 @@ export interface CompactNavPrefs {
 }
 
 export const DEFAULT_COMPACT_NAV_PREFS: CompactNavPrefs = {
-  minimalMode: false,
   hideGroups: false,
   hideSkillsPlugins: false,
   hideMuseCode: false,
@@ -28,8 +26,8 @@ export const DEFAULT_COMPACT_NAV_PREFS: CompactNavPrefs = {
 export function normalizeCompactNavPrefs(raw: unknown): CompactNavPrefs {
   if (!raw || typeof raw !== "object") return { ...DEFAULT_COMPACT_NAV_PREFS };
   const obj = raw as Record<string, unknown>;
+  // Legacy minimalMode is ignored: the expandable topbar drawer replaces it.
   return {
-    minimalMode: obj.minimalMode === true,
     hideGroups: obj.hideGroups === true,
     hideSkillsPlugins: obj.hideSkillsPlugins === true,
     hideMuseCode: obj.hideMuseCode === true,
@@ -41,7 +39,6 @@ export function isNavTabVisible(
   tab: "groups" | "skills_plugins" | "muse_code" | "muse_network",
   prefs: CompactNavPrefs
 ): boolean {
-  if (prefs.minimalMode) return false;
   if (tab === "groups") return !prefs.hideGroups;
   if (tab === "skills_plugins") return !prefs.hideSkillsPlugins;
   if (tab === "muse_code") return !prefs.hideMuseCode;

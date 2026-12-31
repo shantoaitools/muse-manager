@@ -23,6 +23,20 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, State};
 
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+const TRAY_ID: &str = "muse-manager-tray";
+
+fn build_tray_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+  let show_item = MenuItemBuilder::with_id("tray_toggle", "Show / Hide Muse Manager").build(app)?;
+  let upd_item = MenuItemBuilder::with_id("tray_update", "Check for Updates…").build(app)?;
+  let quit_item = MenuItemBuilder::with_id("tray_quit", "Quit Muse Manager").build(app)?;
+  MenuBuilder::new(app)
+    .item(&show_item)
+    .item(&upd_item)
+    .separator()
+    .item(&quit_item)
+    .build()
+}
+
 
 #[tauri::command]
 async fn muse_dispatch(
@@ -96,25 +110,41 @@ pub fn run() {
   }
   // Full Muse Manager version: upstream core + our release number (UPDATING.md).
   // Cargo/tauri stay at the numeric core; this is what UI + updater compare.
-  let app_version = "1.9.11.1".to_string();
+  let app_version = "1.9.13.1".to_string();
   let mgr = Arc::new(AppManager::new(&app_version));
 
-  tauri::Builder::default()
+  #[cfg(target_os = "linux")]
+  apply_linux_render_mode(mgr.effective_gpu_mode_sync());
+
+  let builder = tauri::Builder::default();
+  // Linux: a second launch focuses the running window instead of adding a second tray icon
+  // (Windows does the same with a named mutex in acquire_single_instance_or_wake_existing).
+  #[cfg(target_os = "linux")]
+  let builder = {
+    let mgr_wake = Arc::clone(&mgr);
+    builder.plugin(tauri_plugin_single_instance::init(move |app, _argv, _cwd| {
+      if let Some(win) = app.get_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+      }
+      let m = Arc::clone(&mgr_wake);
+      let a = app.clone();
+      tauri::async_runtime::spawn(async move {
+        m.recompute_bounds(&a).await;
+        m.schedule_layout_watchdog(&a);
+      });
+    }))
+  };
+
+  builder
     .plugin(tauri_plugin_notification::init())
     .manage(Arc::clone(&mgr))
     .setup(move |app| {
-      let show_item = MenuItemBuilder::with_id("tray_toggle", "Show / Hide Muse Manager").build(app)?;
-      let upd_item = MenuItemBuilder::with_id("tray_update", "Check for Updates…").build(app)?;
-      let quit_item = MenuItemBuilder::with_id("tray_quit", "Quit Muse Manager").build(app)?;
-      let tray_menu = MenuBuilder::new(app)
-        .item(&show_item)
-        .item(&upd_item)
-        .separator()
-        .item(&quit_item)
-        .build()?;
+      let tray_menu = build_tray_menu(app.handle())?;
 
       let mgr_tray = Arc::clone(&mgr);
-      let mut tray_builder = TrayIconBuilder::with_id("muse-manager-tray")
+      let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Muse Manager")
         .menu(&tray_menu)
         .on_menu_event(move |app_handle, ev| match ev.id().as_ref() {
@@ -128,7 +158,7 @@ pub fn run() {
           }
           "tray_quit" => {
             QUIT_REQUESTED.store(true, Ordering::SeqCst);
-            if let Some(tray) = app_handle.remove_tray_by_id("muse-manager-tray") {
+            if let Some(tray) = app_handle.remove_tray_by_id(TRAY_ID) {
               let _ = tray.set_visible(false);
             }
             app_handle.exit(0);
@@ -285,11 +315,32 @@ pub fn run() {
     .expect("error while building Muse Manager Windows app")
     .run(|app_handle, event| {
       if matches!(event, tauri::RunEvent::Exit) {
-        if let Some(tray) = app_handle.remove_tray_by_id("muse-manager-tray") {
+        if let Some(tray) = app_handle.remove_tray_by_id(TRAY_ID) {
           let _ = tray.set_visible(false);
         }
       }
     });
+}
+
+/// Linux: "software" rendering mode turns off WebKitGTK's DMA-BUF renderer and compositing,
+/// the usual fix for blank or black webviews on some GPU / Wayland driver combinations.
+/// The AppImage bundles its own WebKitGTK and graphics libraries, which do not match the host's
+/// GPU stack, so it turns off the DMA-BUF renderer by default (the .deb uses the system WebKitGTK).
+/// Must run before the first webview is created; variables the user already set win.
+#[cfg(target_os = "linux")]
+fn apply_linux_render_mode(mode: &str) {
+  let keys: &[&str] = if mode == "software" {
+    &["WEBKIT_DISABLE_DMABUF_RENDERER", "WEBKIT_DISABLE_COMPOSITING_MODE"]
+  } else if std::env::var_os("APPIMAGE").is_some() {
+    &["WEBKIT_DISABLE_DMABUF_RENDERER"]
+  } else {
+    &[]
+  };
+  for key in keys {
+    if std::env::var_os(key).is_none() {
+      std::env::set_var(key, "1");
+    }
+  }
 }
 
 #[cfg(target_os = "windows")]
