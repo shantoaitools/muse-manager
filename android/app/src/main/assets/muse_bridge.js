@@ -4,7 +4,7 @@
   // English-only matchers: these detect muse.ai labels and safety prompts in
   // English only. On a non-English muse.ai UI they simply will not match, so
   // auto-approve will not click (fails safe).
-  const ACCOUNT_SAFETY_RE = /(?:log\s*out|sign\s*out|delete\s*account|cancel\s*account|close\s*account|permanently\s*delete|permanent\s*deletion|deactivate|disable|cancel\s*subscription|payment|purchase|billing|checkout|subscribe|charge|transfer|top\s*up|recharge|add\s*funds|change\s*e-?mail|\bban(?:ned|ning)?\b|(?:link|bind|add)\s*(?:a\s*)?(?:bank|debit|credit)\s*card|credit\s*card)/i;
+  const ACCOUNT_SAFETY_RE = /(?:log\s*out|sign\s*out|delete\s*account|cancel\s*account|close\s*account|permanently\s*delete|permanent\s*deletion|deactivate|disable|cancel\s*subscription|payment|purchase|billing|checkout|subscribe|charge|transfer\s+(?:money|funds|payment)|top\s*up|recharge|add\s*funds|change\s*e-?mail|reset\s+password|change\s+password|\bban(?:ned|ning)?\b|(?:link|bind|add)\s*(?:a\s*)?(?:bank|debit|credit)\s*card|credit\s*card)/i;
   const BASE_DANGER_RE = /(?:delete|remove|clear|empty|overwrite|drop|wipe|format|reset|disconnect|revoke|undo|password|credential|secret|token|api\s*key|sudo|rm\s+-rf)/i;
   const MODAL_DESTRUCTIVE_RE = /(?:delete|remove|clear\s+(?:all|chat|history|data)|clear|empty|format|reset|disconnect|revoke|undo|destroy|erase|wipe)/i;
   const PROMPT_RE = /(?:allow\s*muse|direct\s*connection|always\s*allow|allow\s*all|allow\s*once|permission\s*request|request(?:ing)?\s*permission|approval\s*required|needs\s*your\s*approval|do\s+you\s+(?:want|wish)\s+to\s+allow|would\s+you\s+like\s+to\s+allow|(?:authorize|grant)\s*access|confirm\s+(?:tool|command|action|execution|permission|access)|run\s+(?:command|tool|script)|execute\s+(?:command|tool)|(?:call|invoke)\s+(?:a\s+)?tool|allow.{0,24}(?:open|connect|access|execute|run|read|write|call|send|create|modify|use))/i;
@@ -13,6 +13,7 @@
   const WEAK_BTN_RE = /^(?:confirm|run|execute|accept)$/i;
   const STRONG_REJECT_RE = /^(?:deny|decline|reject|don't allow|do not allow|don't approve|do not approve)[^，。！？]{0,12}$/i;
   const REJECT_BTN_RE = /^(?:(?:deny|decline|reject|don't allow|do not allow|don't approve|do not approve|skip)[^，。！？]{0,12}|dismiss|block|cancel|never|not\s*now|(?:maybe\s*)?later)$/i;
+  const NETWORK_PRIVACY_RE = /(?:connect\s+(?:your\s+)?muse\s+with|accept\s+(?:network\s+)?invite|share\s+(?:with|to)\s+(?:friends?|contacts?|others?|family|colleagues?)|send\s+(?:your\s+)?(?:calendar|schedule|personal|private)\s+(?:info|data|details)|invite\s+(?:a\s+)?(?:friend|contact|external))/i;
   const LOGIN_WALL_RE = /(?:continue\s*with\s*meta|log\s*in\s*with\s*meta|log\s*in\s*or\s*create\s*an\s*account|log\s*in\s*or\s*sign\s*up|continue\s*with\s*email)/i;
 
   if (window.__museAndroidBridgeInit) return;
@@ -109,6 +110,39 @@
     } catch (_) {}
   }
 
+
+  // Only the card header/title and buttons describe the requested action.
+  // Large tool payloads (e.g. GitHub push file contents) are ignored for
+  // both size and safety-word checks.
+  function approvalHeaderText(box) {
+    if (!box) return "";
+    const parts = [];
+    const pushPart = (value) => {
+      const t = String(value || "").replace(/\s+/g, " ").trim();
+      if (t && t.length <= 240 && !parts.includes(t)) parts.push(t);
+    };
+    pushPart(box.getAttribute && box.getAttribute("aria-label"));
+    pushPart(box.getAttribute && box.getAttribute("title"));
+    const headings = box.querySelectorAll ? box.querySelectorAll('h1, h2, h3, h4, [role="heading"], [data-testid*="title" i], [class*="title" i], [class*="header" i]') : [];
+    for (const el of Array.from(headings).slice(0, 8)) {
+      if (el.closest && el.closest("pre, code, [contenteditable]")) continue;
+      pushPart(el.textContent);
+      if (parts.join(" ").length >= 600) break;
+    }
+    if (parts.length === 0) {
+      try {
+        const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode()) && parts.length < 4) {
+          const parent = node.parentElement;
+          if (!parent || (parent.closest && parent.closest('button, [role="button"], pre, code, textarea, select, [contenteditable], [class*="payload" i], [class*="diff" i]'))) continue;
+          pushPart(node.textContent);
+        }
+      } catch (_) {}
+    }
+    return parts.join(" ").slice(0, 900);
+  }
+
   function findApprovalCandidate() {
     const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => !isBtnDisabled(b) && isVisible(b));
     const tail = btns.slice(-80);
@@ -129,14 +163,16 @@
       let container = btn.parentElement;
       let depth = 0;
       let matchedText = "";
+      let matchedContainer = null;
       let siblingBtns = [];
       let isDialogScope = false;
       while (container && depth < 8 && container !== document.body) {
         const sBtns = Array.from(container.querySelectorAll('button, [role="button"]')).filter((b) => !isBtnDisabled(b) && isVisible(b));
         if (sBtns.length <= 12 && sBtns.some((b) => REJECT_BTN_RE.test(getBtnLabel(b)))) {
-          const cText = (container.innerText || container.textContent || "").trim();
-          if (cText.length >= 10 && cText.length <= 4500 && PROMPT_RE.test(cText)) {
+          const cText = approvalHeaderText(container);
+          if (cText && (PROMPT_RE.test(cText) || sBtns.some((b) => ALWAYS_BTN_RE.test(getBtnLabel(b)) || ONCE_BTN_RE.test(getBtnLabel(b))))) {
             matchedText = cText;
+            matchedContainer = container;
             siblingBtns = sBtns;
             isDialogScope = Boolean(
               container.closest && container.closest('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="confirm" i], [class*="modal" i]')
@@ -150,10 +186,11 @@
       if (!matchedText) continue;
       const hasStrongRej = siblingBtns.some((b) => STRONG_REJECT_RE.test(getBtnLabel(b)));
       if (isWeak && !hasStrongRej) continue;
-      if (ACCOUNT_SAFETY_RE.test(matchedText)) continue;
+      if (ACCOUNT_SAFETY_RE.test(matchedText) || NETWORK_PRIVACY_RE.test(matchedText)) continue;
       if (BASE_DANGER_RE.test(txt)) continue;
-      if ((isDialogScope || isWeak) && MODAL_DESTRUCTIVE_RE.test(matchedText)) continue;
-      if (!allowAll && DESTRUCTIVE_CMD_RE.test(matchedText)) continue;
+      if (MODAL_DESTRUCTIVE_RE.test(matchedText)) continue;
+      const isCommandAction = /\b(?:run|execute)\b.{0,40}\b(?:command|script|shell|terminal)\b|\b(?:shell|terminal)\s+command\b/i.test(matchedText);
+      if (!allowAll && isCommandAction && DESTRUCTIVE_CMD_RE.test(String((matchedContainer && matchedContainer.textContent) || "").slice(0, 20000))) continue;
 
       const alwaysBtn = siblingBtns.find((b) => ALWAYS_BTN_RE.test(getBtnLabel(b)));
       const onceBtn = siblingBtns.find((b) => ONCE_BTN_RE.test(getBtnLabel(b)));

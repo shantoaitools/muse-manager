@@ -5995,7 +5995,7 @@ function renderAccountsStage(): string {
                 <button class="btn" id="btn-empty-legacy">${ICO.upload} Migrate Legacy Backup</button>
               </div>
               <div class="hint-text" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <span>Current version v${esc(snapshot?.appVersion || "1.9.13.2")}</span>
+                <span>Current version v${esc(snapshot?.appVersion || "1.9.13.3")}</span>
                 <span>·</span>
                 <button class="btn xs ghost" id="btn-empty-check-update" style="padding:1px 6px">Check for Updates</button>
                 <span>·</span>

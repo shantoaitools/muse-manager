@@ -29,6 +29,13 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
+    version: "1.9.13.3",
+    headline: "What's New in v1.9.13.3",
+    items: [
+      { id: "auto-approve-large-cards", badge: "FIXES", title: "Auto-Approve Handles Large Tool Cards", desc: "Large approval cards such as GitHub file pushes are now judged by the card title and buttons only, so long file contents no longer block auto-approve. Delete, payment, password, sign-out and similar high-risk actions still require your own tap.", actionLabel: "Got it" },
+    ],
+  },
+  {
     version: "1.9.13.2",
     headline: "What's New in v1.9.13.2",
     items: [

@@ -48,7 +48,7 @@ class UpdateAndRoutingTest {
 
     @Test
     fun parseTagFromLatestReleaseRedirect() {
-        assertEquals("v1.9.13.2", WebDavSync.parseTagFromReleaseUrl("https://github.com/shantoaitools/muse-manager/releases/tag/v1.9.13.2"))
+        assertEquals("v1.9.13.3", WebDavSync.parseTagFromReleaseUrl("https://github.com/shantoaitools/muse-manager/releases/tag/v1.9.13.3"))
         assertNull(WebDavSync.parseTagFromReleaseUrl("https://github.com/shantoaitools/muse-manager/releases/latest"))
         assertNull(WebDavSync.parseTagFromReleaseUrl("https://github.com/other/repo/releases/tag/v1.0.0"))
         assertNull(WebDavSync.parseTagFromReleaseUrl(""))
