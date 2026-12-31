@@ -26,6 +26,7 @@ import { formatRemainingExpiry } from "../shared/quota";
 import {
   buildQuotaHoverTooltip,
   buildRedactedDiagnostics,
+  inferAccountLoginStage,
   formatProxyCheckBadge,
   type DiagnosticsErrorEntry,
   type ProxyCheckCacheEntry,
@@ -304,6 +305,7 @@ async function openSplitView(preferredSecondaryId?: string): Promise<void> {
   }
   const res = await api.setSplitView(targetId, splitRatio);
   splitSecondaryAccountId = res.secondaryAccountId || targetId;
+  unreadAccountIds.delete(splitSecondaryAccountId);
   if (typeof res.ratio === "number" && res.ratio > 0) splitRatio = res.ratio;
   render();
 }
@@ -1398,15 +1400,33 @@ function refreshGroupTelemetryTimers(): void {
   });
 }
 window.setInterval(refreshGroupTelemetryTimers, 1000);
+const NAV_DRAWER_COLLAPSED_KEY = "muse_nav_drawer_collapsed_v1";
+let navDrawerExpanded = (() => {
+  try {
+    return localStorage.getItem(NAV_DRAWER_COLLAPSED_KEY) !== "1";
+  } catch {
+    return true;
+  }
+})();
+function setNavDrawerExpanded(open: boolean): void {
+  navDrawerExpanded = open;
+  try {
+    localStorage.setItem(NAV_DRAWER_COLLAPSED_KEY, open ? "0" : "1");
+  } catch {
+    // ignore storage errors
+  }
+  const drawer = document.getElementById("topbar-nav-drawer");
+  if (drawer) drawer.classList.toggle("expanded", open);
+}
 document.addEventListener("click", (ev) => {
-  if (!topbarToolsMenuOpen) return;
   const target = ev.target as HTMLElement | null;
+  if (!topbarToolsMenuOpen) return;
   if (target?.closest?.(".topbar-tools-wrap")) return;
   setTopbarToolsMenuOpen(false);
 });
 document.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape" && topbarToolsMenuOpen) {
-    setTopbarToolsMenuOpen(false);
+  if (ev.key === "Escape") {
+    if (topbarToolsMenuOpen) setTopbarToolsMenuOpen(false);
   }
 });
 const LOCAL_BRIDGE_HANDLED_KEY = "muse_local_bridge_handled_v1";
@@ -2208,6 +2228,8 @@ function ensureVisibleSection(snap: ManagerSnapshot | null = snapshot): void {
     if (!isNavTabVisible(sec, loadCompactNavPrefs())) {
       void runAction(() => api.setSection("accounts"));
     }
+  } else if (sec === "network" && !isNavTabVisible("muse_network", loadCompactNavPrefs())) {
+    void runAction(() => api.setSection("accounts"));
   }
 }
 
@@ -2449,7 +2471,8 @@ function renderSidebarDownloadPill(): string {
   if (summary.done.length > 0) {
     const latest = summary.done[0];
     return `
-      <button class="dl-pill done" id="btn-open-downloads-modal" title="View recent downloads">
+      <button class="dl-pill done" id="btn-open-downloads-modal" title="Saved ${summary.done.length} file(s): ${esc(latest.filename)} (click to view)">
+        <span class="dl-pill-rail-ring" aria-hidden="true">✓</span>
         <span class="dl-pill-dot"></span>
         <span class="dl-pill-count">Saved ${summary.done.length}</span>
         <span class="dl-pill-meta">${esc(latest.filename)}</span>
@@ -2553,11 +2576,14 @@ function renderTopBar(): string {
         ${updateBtnHtml}
       </div>
 
-      <nav class="topbar-nav" data-no-drag="1">
+      <nav class="topbar-nav ${navDrawerExpanded ? "expanded" : ""}" id="topbar-nav-drawer" data-no-drag="1">
         ${(() => {
           const navPrefs = loadCompactNavPrefs();
+          const isMainSec = sec === "accounts" || sec === "groups" || sec === "network" || sec === "skills_plugins" || sec === "muse_code";
+          const chevSvg = `<span class="nav-drawer-chev" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="7 8 3 12 7 16"/><polyline points="17 8 21 12 17 16"/></svg></span>`;
+          const collapseSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 8 8 12 4 16"/><polyline points="20 8 16 12 20 16"/></svg>`;
           return `
-        <button class="nav-pill ${sec === "accounts" ? "active" : ""}" data-nav="accounts">
+        <button class="nav-pill ${sec === "accounts" ? "active" : !isMainSec ? "drawer-fallback" : ""}" data-nav="accounts" title="${"Accounts workspace (use >< on the right to collapse)"}">
           ${ICO.layers}
           <span>${t("navAccounts")}</span>
           ${
@@ -2567,42 +2593,48 @@ function renderTopBar(): string {
                 ? `<span class="nav-count">${snapshot.accounts.length}</span>`
                 : ""
           }
+          ${chevSvg}
         </button>
         ${
           isNavTabVisible("groups", navPrefs)
-            ? `<button class="nav-pill ${sec === "groups" ? "active" : ""}" data-nav="groups">
+            ? `<button class="nav-pill ${sec === "groups" ? "active" : ""}" data-nav="groups" title="AI Group Chat · click to switch (or expand when collapsed)">
                 ${ICO.groups}
                 <span>${t("navGroups")}</span>
                 ${snapshot.groupChats.length > 0 ? `<span class="nav-count">${snapshot.groupChats.length}</span>` : ""}
+                ${chevSvg}
               </button>`
             : ""
         }
         ${
           isNavTabVisible("muse_network", navPrefs)
-            ? `<button class="nav-pill ${sec === "network" ? "active" : ""}" data-nav="network">
+            ? `<button class="nav-pill ${sec === "network" ? "active" : ""}" data-nav="network" title="Muse Network · click to switch (or expand when collapsed)">
                 ${ICO.globe}
                 <span>Muse Network</span>
                 ${(snapshot.networkProjects?.length ?? 0) > 0 ? `<span class="nav-count">${snapshot.networkProjects!.length}</span>` : ""}
+                ${chevSvg}
               </button>`
             : ""
         }
         ${
           isNavTabVisible("skills_plugins", navPrefs)
-            ? `<button class="nav-pill ${sec === "skills_plugins" ? "active" : ""}" data-nav="skills_plugins">
+            ? `<button class="nav-pill ${sec === "skills_plugins" ? "active" : ""}" data-nav="skills_plugins" title="Skills & Plugins · click to switch (or expand when collapsed)">
                 ${ICO.puzzle}
                 <span>${t("navSkills")}</span>
+                ${chevSvg}
               </button>`
             : ""
         }
         ${
           isNavTabVisible("muse_code", navPrefs)
-            ? `<button class="nav-pill ${sec === "muse_code" ? "active" : ""}" data-nav="muse_code">
+            ? `<button class="nav-pill ${sec === "muse_code" ? "active" : ""}" data-nav="muse_code" title="Muse Code · click to switch (or expand when collapsed)">
                 ${ICO.terminal}
                 <span>Muse Code</span>
                 ${(snapshot.museCodeProviders?.length ?? 0) > 0 ? `<span class="nav-count">${snapshot.museCodeProviders!.length}</span>` : ""}
+                ${chevSvg}
               </button>`
             : ""
         }
+        <button type="button" class="nav-drawer-collapse-btn" id="btn-nav-drawer-collapse" title="Collapse module bar" aria-label="Collapse module bar">${collapseSvg}</button>
           `;
         })()}
       </nav>
@@ -2634,7 +2666,7 @@ function renderTopBar(): string {
             </button>
             <button type="button" class="tools-menu-item" id="btn-toggle-mini-mode">
               <span class="tools-menu-ico">${ICO.miniWin}</span>
-              <span class="tools-menu-label">${t("miniModeTitle")}</span>
+              <span class="tools-menu-label">${usesCtrlShortcuts() ? t("miniModeTitle").replace("⌘", "Ctrl+") : t("miniModeTitle")}</span>
             </button>
             <button type="button" class="tools-menu-item ${snapshot.relayState?.running ? "active" : ""}" id="btn-open-relay-modal">
               <span class="tools-menu-ico">${ICO.phone}</span>
@@ -2671,8 +2703,8 @@ let draggedAccountId: string | null = null;
 function formatAccountShortcutBadge(idx: number): string {
   if (idx < 9) return `${modKeyLabel()}${idx + 1}`;
   if (idx === 9) return `${modKeyLabel()}0`;
-  if (idx < 19) return `${isWinPlatform() ? "Ctrl+Alt+" : "⌥⌘"}${idx - 9}`;
-  if (idx === 19) return `${isWinPlatform() ? "Ctrl+Alt+" : "⌥⌘"}0`;
+  if (idx < 19) return `${usesCtrlShortcuts() ? "Ctrl+Alt+" : "⌥⌘"}${idx - 9}`;
+  if (idx === 19) return `${usesCtrlShortcuts() ? "Ctrl+Alt+" : "⌥⌘"}0`;
   return `#${idx + 1}`;
 }
 
@@ -3022,11 +3054,22 @@ function isWinPlatform(): boolean {
   return snapshot?.platform === "win32";
 }
 
+function isLinuxPlatform(): boolean {
+  return snapshot?.platform === "linux";
+}
+
+/** Windows and Linux use Ctrl-based shortcuts; macOS uses ⌘. */
+function usesCtrlShortcuts(): boolean {
+  return isWinPlatform() || isLinuxPlatform();
+}
+
+
 function modKeyLabel(): string {
-  return isWinPlatform() ? "Ctrl+" : "⌘";
+  return usesCtrlShortcuts() ? "Ctrl+" : "⌘";
 }
 
 function revealInFolderLabel(): string {
+  if (isLinuxPlatform()) return "Reveal in File Manager";
   return isWinPlatform() ? "Reveal in Explorer" : "Reveal in Finder";
 }
 
@@ -5944,7 +5987,7 @@ function renderAccountsStage(): string {
           <div class="atelier-card">
             <div class="atelier-left">
               <div class="atelier-emblem">${BRAND_LOGO_SVG}</div>
-              <div class="atelier-kicker">MUSE MANAGER · ${isWinPlatform() ? "WINDOWS NATIVE" : "MACOS NATIVE"}</div>
+              <div class="atelier-kicker">MUSE MANAGER · ${isWinPlatform() ? "WINDOWS NATIVE" : isLinuxPlatform() ? "LINUX NATIVE" : "MACOS NATIVE"}</div>
               <h2>In one desktop app,<br/>Command Multiple Muse Accounts</h2>
               <p>No more repeated logins or cookie mix-ups. Every Meta Muse account runs in its own isolated container with dedicated proxy, live quota tracking, multi-account group chat, and SKILL.md support.</p>
               <div class="atelier-actions">
@@ -5952,7 +5995,7 @@ function renderAccountsStage(): string {
                 <button class="btn" id="btn-empty-legacy">${ICO.upload} Migrate Legacy Backup</button>
               </div>
               <div class="hint-text" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <span>Current version v${esc(snapshot?.appVersion || "1.9.11.1")}</span>
+                <span>Current version v${esc(snapshot?.appVersion || "1.9.13.1")}</span>
                 <span>·</span>
                 <button class="btn xs ghost" id="btn-empty-check-update" style="padding:1px 6px">Check for Updates</button>
                 <span>·</span>
@@ -6021,6 +6064,26 @@ function renderAccountsStage(): string {
         </div>
         <span class="subbar-title">${esc(acc.alias)}</span>
         ${acc.proxyUrl ? `<span class="badge muted">${esc(maskProxyUrl(acc.proxyUrl))}</span>` : ""}
+        ${(() => {
+          const accErr = (snapshot.accountErrors || []).find((e) => e.accountId === acc.id);
+          const isWarmCur = snapshot.warmAccountIds.includes(acc.id);
+          const pCheck = loadProxyChecks()[acc.id];
+          const stage = inferAccountLoginStage({
+            authState: acc.authState,
+            errorMessage: accErr?.message,
+            proxyCheckOk: pCheck?.ok ?? null,
+            hasProxy: Boolean(acc.proxyUrl && acc.proxyUrl.trim()),
+            isWarm: isWarmCur,
+          });
+          if (stage === "ready") return "";
+          const s1 = stage === "proxy_error" ? `<b class="err">${"①Proxy err"}</b>` : `<b class="ok">${"①Net✓"}</b>`;
+          const s2 = stage === "proxy_error" ? `<span>${"②Page"}</span>` : stage === "page_error" ? `<b class="err">${"②Page err"}</b>` : stage === "loading" ? `<b class="warn">${"②Loading"}</b>` : `<b class="ok">${"②Page✓"}</b>`;
+          const s3 = stage === "awaiting_login" ? `<b class="warn">${"③Sign in"}</b>` : `<span>${"③Session"}</span>`;
+          const actionHint = stage === "proxy_error"
+            ? "Click to check or edit this account's proxy"
+            : "Click to reload page and re-check login state";
+          return `<button class="login-diag-pill ${stage === "proxy_error" || stage === "page_error" ? "has-err" : ""}" id="btn-login-stage-diag" data-diag-stage="${stage}" title="${esc(accErr?.message ? `${accErr.message} · ${actionHint}` : actionHint)}">${s1}<span class="sep">›</span>${s2}<span class="sep">›</span>${s3}</button>`;
+        })()}
         ${
           (snapshot.accountErrors || []).some((e) => e.accountId === acc.id)
             ? `<button class="btn xs danger" id="btn-recover-active-container" title="${esc((snapshot.accountErrors || []).find((e) => e.accountId === acc.id)?.message || "")}">${ICO.refresh} Recover Container</button>`
@@ -8555,7 +8618,7 @@ function renderSettingsStage(): string {
           <div class="canvas-header">
             <div>
               <h1>${t("settingsTitle")}</h1>
-              <p>Muse Manager v${esc(snapshot.appVersion)} · ${isWinPlatform() ? "Native Windows Tauri + WebView2" : "Native macOS AppKit + WKWebView"}</p>
+              <p>Muse Manager v${esc(snapshot.appVersion)} · ${isWinPlatform() ? "Native Windows Tauri + WebView2" : isLinuxPlatform() ? "Native Linux Tauri + WebKitGTK" : "Native macOS AppKit + WKWebView"}</p>
             </div>
             <div class="field-row">
               <button class="btn sm ${upd?.hasUpdate || isUpdating ? "primary" : ""}" id="btn-open-update-modal-settings">
@@ -8600,22 +8663,17 @@ function renderSettingsStage(): string {
                 <div class="panel-card-title">Compact UI & Navigation</div>
                 <div class="toggle-row">
                   <div>
-                    <strong>Minimal Mode (Accounts Only)</strong>
-                    <small>Hide Groups, Muse Network, Skills/Plugins, and Muse Code from the top bar for a distraction-free account view.</small>
+                    <strong>Topbar Module Drawer</strong>
+                    <small>Use the &gt;&lt; button in the top bar to collapse the module bar to a single pill; click it to expand again. Choose which modules appear below.</small>
                   </div>
-                  <input type="checkbox" class="switch" id="set-minimal-mode" ${navPrefs.minimalMode ? "checked" : ""} />
                 </div>
-                ${
-                  !navPrefs.minimalMode
-                    ? `<div class="compact-nav-checks">
-                        <span class="compact-nav-label">Visible topbar modules:</span>
-                        <label class="compact-nav-check"><input type="checkbox" id="set-show-groups" ${!navPrefs.hideGroups ? "checked" : ""} /> Groups</label>
-                        <label class="compact-nav-check"><input type="checkbox" id="set-show-muse-network" ${!navPrefs.hideMuseNetwork ? "checked" : ""} /> Muse Network</label>
-                        <label class="compact-nav-check"><input type="checkbox" id="set-show-skills" ${!navPrefs.hideSkillsPlugins ? "checked" : ""} /> Skills & Plugins</label>
-                        <label class="compact-nav-check"><input type="checkbox" id="set-show-muse-code" ${!navPrefs.hideMuseCode ? "checked" : ""} /> Muse Code</label>
-                      </div>`
-                    : ""
-                }
+                <div class="compact-nav-checks">
+                  <span class="compact-nav-label">Visible topbar modules:</span>
+                  <label class="compact-nav-check"><input type="checkbox" id="set-show-groups" ${!navPrefs.hideGroups ? "checked" : ""} /> Groups</label>
+                  <label class="compact-nav-check"><input type="checkbox" id="set-show-muse-network" ${!navPrefs.hideMuseNetwork ? "checked" : ""} /> Muse Network</label>
+                  <label class="compact-nav-check"><input type="checkbox" id="set-show-skills" ${!navPrefs.hideSkillsPlugins ? "checked" : ""} /> Skills & Plugins</label>
+                  <label class="compact-nav-check"><input type="checkbox" id="set-show-muse-code" ${!navPrefs.hideMuseCode ? "checked" : ""} /> Muse Code</label>
+                </div>
               </div>
 
               <div class="panel-card">
@@ -8726,7 +8784,10 @@ function renderSettingsStage(): string {
               </div>
               <input type="checkbox" class="switch" id="set-tray" ${st.minimizeToTray ? "checked" : ""} />
             </div>
-            <div class="toggle-row">
+            ${
+              isLinuxPlatform()
+                ? "" /* Linux: no system-wide hotkey (GNOME on Wayland does not let apps register one). */
+                : `            <div class="toggle-row">
               <div>
                 <strong>Global Quick-Send Hotkey</strong>
                 <small>Click input and press a modifier+key combo to customize.</small>
@@ -8742,7 +8803,8 @@ function renderSettingsStage(): string {
                 />
                 <button class="btn xs ghost" id="btn-reset-quick-send-hotkey" type="button">Reset</button>
               </div>
-            </div>
+            </div>`
+            }
             <div class="toggle-row">
               <div>
                 <strong>Background Quota & Keep-Alive Interval</strong>
@@ -8781,7 +8843,18 @@ function renderSettingsStage(): string {
                       <option value="hardware" ${st.windowsGpuMode === "hardware" ? "selected" : ""}>Force Hardware (D3D11)</option>
                     </select>
                   </div>`
-                : ""
+                : isLinuxPlatform()
+                  ? `<div class="toggle-row">
+                    <div>
+                      <strong>${"Linux Rendering Compatibility (WebKitGTK blank pages)"}</strong>
+                      <small>${"If pages stay blank on some GPU drivers or Wayland sessions, switch to Compatibility Mode and restart (disables DMA-BUF rendering and compositing)."}</small>
+                    </div>
+                    <select id="set-win-gpu-mode" class="select" style="width:210px">
+                      <option value="auto" ${st.windowsGpuMode !== "software" ? "selected" : ""}>${"Auto (Default)"}</option>
+                      <option value="software" ${st.windowsGpuMode === "software" ? "selected" : ""}>${"Compatibility Mode"}</option>
+                    </select>
+                  </div>`
+                  : ""
             }
             <div class="toggle-row">
               <div>
@@ -9632,7 +9705,17 @@ function renderModal(): string {
               <input id="m-grp-name" class="input" placeholder="e.g. Code Review Squad / Muse Room" value="${esc(modal.name)}" />
             </div>
             <div class="field">
-              <label>Select Members (ordered by check sequence; #1 acts as Commander)</label>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+                <label style="margin:0">Select Members (ordered by check sequence; #1 acts as Commander)</label>
+                ${
+                  allCandidates.length > 0
+                    ? `<div style="display:flex;gap:6px;flex-shrink:0">
+                         <button type="button" class="btn xs ghost" id="btn-grp-select-all">${"Select All"}</button>
+                         <button type="button" class="btn xs ghost" id="btn-grp-clear-all">${"Clear"}</button>
+                       </div>`
+                    : ""
+                }
+              </div>
               <div class="member-check-list">
                 ${
                   allCandidates.length === 0
@@ -10834,6 +10917,7 @@ function render(): void {
   const prevSidebarScroll = document.querySelector(".sidebar-body")?.scrollTop ?? 0;
   const prevStageScroll = document.querySelector(".stage-body")?.scrollTop ?? 0;
   const prevModalScroll = document.querySelector(".modal-body")?.scrollTop ?? 0;
+  const prevMemberCheckScroll = document.querySelector(".member-check-list")?.scrollTop ?? 0;
 
   let stageHtml = "";
   if (miniMode) stageHtml = `<main class="stage"></main>`;
@@ -10958,6 +11042,8 @@ function render(): void {
   if (nextStage && prevStageScroll > 0) nextStage.scrollTop = prevStageScroll;
   const nextModal = document.querySelector(".modal-body");
   if (nextModal && prevModalScroll > 0) nextModal.scrollTop = prevModalScroll;
+  const nextMemberCheck = document.querySelector(".member-check-list");
+  if (nextMemberCheck && prevMemberCheckScroll > 0) nextMemberCheck.scrollTop = prevMemberCheckScroll;
   const feed = document.getElementById("chat-feed");
   if (feed) {
     if (prevFeedGroupId && feed.dataset.groupId === prevFeedGroupId && !prevFeedWasNearBottom) {
@@ -11351,10 +11437,26 @@ function bindGroupFeedEvents(): void {
 }
 
 function bindEvents(): void {
+  document.getElementById("btn-nav-drawer-collapse")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    setNavDrawerExpanded(false);
+  });
+
   bindNetworkEvents();
   document.querySelectorAll<HTMLElement>("[data-nav]").forEach((el) => {
-    el.onclick = () => {
+    el.onclick = (ev) => {
       const sec = el.dataset.nav as AppSection;
+      const inDrawer = Boolean(el.closest("#topbar-nav-drawer"));
+      if (inDrawer) {
+        ev.stopPropagation();
+        if (!navDrawerExpanded) {
+          setNavDrawerExpanded(true);
+          return;
+        }
+        if (snapshot?.activeSection === sec) {
+          return;
+        }
+      }
       const wasToolsOpen = topbarToolsMenuOpen;
       setTopbarToolsMenuOpen(false, true);
       if (sec !== "sync") {
@@ -11782,6 +11884,12 @@ function bindEvents(): void {
     saveSidebarRailMode(sidebarRailMode);
     render();
     reportStageLayout({ sidebarWidth: sidebarRailMode ? 68 : 284 });
+    requestAnimationFrame(() => {
+      document.querySelector(".sidebar-body .acc-card.active")?.scrollIntoView({
+        block: "center",
+        behavior: "instant" as ScrollBehavior,
+      });
+    });
   });
 
   const accSidebar = document.getElementById("accounts-sidebar");
@@ -11925,6 +12033,28 @@ function bindEvents(): void {
   document.getElementById("btn-recover-active-container")?.addEventListener("click", () => {
     void runAction(() => api.reloadActiveMuse(), "Recovering active container…");
   });
+  document.getElementById("btn-login-stage-diag")?.addEventListener("click", () => {
+    const acc = getActiveAccount();
+    if (!acc) return;
+    const stg = (document.getElementById("btn-login-stage-diag") as HTMLElement | null)?.dataset.diagStage;
+    if (stg === "proxy_error") {
+      void openModal({
+        kind: "account",
+        editingId: acc.id,
+        alias: acc.alias,
+        email: acc.email || "",
+        note: acc.note,
+        tags: (acc.tags || []).join(", "),
+        proxyUrl: acc.proxyUrl || "",
+        timezone: acc.timezone || "",
+        cookieText: "",
+        proxyTestMsg: "",
+      });
+    } else {
+      void runAction(() => api.reloadActiveMuse(), "Reloading page & re-checking session…");
+    }
+  });
+
   document.getElementById("btn-open-quick-send-subbar")?.addEventListener("click", () => {
     void openModal({
       kind: "quick_send",
@@ -12025,8 +12155,7 @@ function bindEvents(): void {
         if (act === "open_pipeline") {
           void openModal({ kind: "pipeline" });
         } else if (act === "open_groups") {
-          const prefs = loadCompactNavPrefs();
-          if (isNavTabVisible("groups", prefs)) {
+          if (isNavTabVisible("groups", loadCompactNavPrefs())) {
             void openModal(null).then(() => runAction(() => api.setSection("groups")));
           } else {
             void openModal(null).then(() => runAction(() => api.setSection("accounts")));
@@ -12034,8 +12163,7 @@ function bindEvents(): void {
         } else if (act === "open_relay") {
           void openModal(null).then(() => document.getElementById("btn-open-relay-modal")?.click());
         } else if (act === "open_muse_code") {
-          const prefs = loadCompactNavPrefs();
-          if (isNavTabVisible("muse_code", prefs)) {
+          if (isNavTabVisible("muse_code", loadCompactNavPrefs())) {
             void openModal(null).then(() => runAction(() => api.setSection("muse_code")));
           } else {
             void openModal(null).then(() => runAction(() => api.setSection("accounts")));
@@ -13380,12 +13508,6 @@ function bindEvents(): void {
     });
   });
 
-  document.getElementById("set-minimal-mode")?.addEventListener("change", (e) => {
-    const minimalMode = (e.target as HTMLInputElement).checked;
-    saveCompactNavPrefs({ minimalMode });
-    showToast(minimalMode ? "Minimal mode enabled" : "Full navigation restored");
-    render();
-  });
   document.getElementById("set-show-groups")?.addEventListener("change", (e) => {
     saveCompactNavPrefs({ hideGroups: !(e.target as HTMLInputElement).checked });
     render();
@@ -13502,7 +13624,9 @@ function bindEvents(): void {
     const mode = (e.target as HTMLSelectElement).value as "auto" | "software" | "hardware";
     void runAction(
       () => api.updateSettings({ windowsGpuMode: mode }),
-      "Windows rendering mode saved — restart app to apply"
+      isLinuxPlatform()
+        ? "Linux rendering mode saved — restart app to apply"
+        : "Windows rendering mode saved — restart app to apply"
     );
   });
   document.getElementById("btn-pick-download-dir")?.addEventListener("click", () => {
@@ -14460,6 +14584,23 @@ function bindEvents(): void {
       const curNameInput = (document.getElementById("m-grp-name") as HTMLInputElement | null)?.value;
       if (typeof curNameInput === "string") m.name = curNameInput;
     };
+    document.getElementById("btn-grp-select-all")?.addEventListener("click", () => {
+      syncNameDraft();
+      let next = m.members.slice();
+      document.querySelectorAll<HTMLInputElement>("[data-grp-member]").forEach((cb) => {
+        const raw = cb.dataset.grpMember;
+        if (!raw) return;
+        const [kind, id] = raw.split(":") as [MemberKind, string];
+        next = toggleOrderedMember(next, { kind, id }, true);
+      });
+      m.members = next;
+      render();
+    });
+    document.getElementById("btn-grp-clear-all")?.addEventListener("click", () => {
+      syncNameDraft();
+      m.members = [];
+      render();
+    });
     document.querySelectorAll<HTMLInputElement>("[data-grp-member]").forEach((cb) => {
       cb.addEventListener("change", () => {
         syncNameDraft();
@@ -15322,7 +15463,7 @@ function setupNativeWindowInteractions(): void {
       }
       return;
     }
-    if (isWinPlatform() && snapshot && snapshot.accounts.length > 0 && !modal) {
+    if (usesCtrlShortcuts() && snapshot && snapshot.accounts.length > 0 && !modal) {
       const digitMatch = /^Digit([0-9])$/.exec(e.code || "");
       const digitChar = digitMatch ? digitMatch[1] : e.key >= "0" && e.key <= "9" ? e.key : null;
       if (digitChar !== null && !e.shiftKey) {
@@ -15424,6 +15565,9 @@ function patchDownloadProgressInPlace(next: ManagerSnapshot): boolean {
 let lastPendingAuthIds = new Set<string>();
 const unreadAccountIds = new Set<string>();
 const lastBotStatusByAccount = new Map<string, string>();
+const lastVideoLimitHitIds = new Set<string>();
+const seenDownloadStates = new Map<string, string>();
+let downloadsInitialized = false;
 let lastPendingChimeAt = 0;
 
 function playPendingAuthChime(): void {
@@ -15483,11 +15627,42 @@ async function init(): Promise<void> {
       playPendingAuthChime();
     }
 
+    // Surface clear toast feedback when downloads finish or fail (so tiny instant downloads never feel silent).
+    const nextDownloads = next.downloads || [];
+    if (downloadsInitialized) {
+      for (const d of nextDownloads) {
+        const prevSt = seenDownloadStates.get(d.id);
+        if (d.status === "done" && prevSt !== "done") {
+          showToast(`Downloaded: ${d.filename}`, false);
+        } else if (d.status === "error" && prevSt !== "error") {
+          showToast(`Download failed: ${d.filename}`, true);
+        }
+      }
+    }
+    seenDownloadStates.clear();
+    for (const d of nextDownloads) seenDownloadStates.set(d.id, d.status);
+    downloadsInitialized = true;
+
     // Track per-account unread replies when a background account finishes working
+    // and auto-mark single-account video quota cooldown on false -> true edge transitions.
     const nextBotStatusMap = new Map<string, string>();
+    const nextVideoLimitHitIds = new Set<string>();
+    let liveVcMap: VideoCooldownMap | null = null;
     for (const b of next.accountBotStates || []) {
       nextBotStatusMap.set(b.accountId, b.status);
+      if (b.videoLimitHit) {
+        nextVideoLimitHitIds.add(b.accountId);
+        if (!lastVideoLimitHitIds.has(b.accountId)) {
+          if (!liveVcMap) liveVcMap = loadVideoCooldowns();
+          if (!isVideoCooldownActive(b.accountId, liveVcMap)) {
+            markAccountVideoCooldown(b.accountId, "auto_quota_limit");
+            liveVcMap = loadVideoCooldowns();
+          }
+        }
+      }
     }
+    lastVideoLimitHitIds.clear();
+    for (const id of nextVideoLimitHitIds) lastVideoLimitHitIds.add(id);
     const validAccIds = new Set(next.accounts.map((a) => a.id));
     for (const id of Array.from(unreadAccountIds)) {
       if (!validAccIds.has(id)) unreadAccountIds.delete(id);
@@ -15542,6 +15717,8 @@ async function init(): Promise<void> {
     maybeAutoPromptUpdate(next);
   });
   snapshot = await api.getSnapshot();
+  for (const d of snapshot.downloads || []) seenDownloadStates.set(d.id, d.status);
+  downloadsInitialized = true;
   scanSnapshotForRestrictions(snapshot);
   ensureVisibleSection(snapshot);
   document.documentElement.dataset.platform = snapshot.platform || "darwin";
