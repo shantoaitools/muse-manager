@@ -328,6 +328,7 @@ struct InnerState {
   account_errors: HashMap<String, String>,
   account_bot_states: HashMap<String, String>,
   account_auto_approve_counts: HashMap<String, u32>,
+  account_video_limit_hits: HashSet<String>,
   last_notified_at_ms: HashMap<String, i64>,
   syncing_account_ids: HashSet<String>,
   typed_email_hints: HashMap<String, String>,
@@ -369,6 +370,8 @@ struct InnerState {
   proxy_relays: HashMap<String, ProxyRelay>,
   window_bounds_save_seq: u64,
   window_bounds_dirty: bool,
+  sidebar_anim_gen: Arc<std::sync::atomic::AtomicU64>,
+  sidebar_left_x10: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct PendingDownloadEntry {
@@ -554,6 +557,7 @@ impl AppManager {
         account_errors: HashMap::new(),
         account_bot_states: HashMap::new(),
         account_auto_approve_counts: HashMap::new(),
+        account_video_limit_hits: HashSet::new(),
         last_notified_at_ms: HashMap::new(),
         syncing_account_ids: HashSet::new(),
         typed_email_hints: HashMap::new(),
@@ -584,6 +588,8 @@ impl AppManager {
         proxy_relays: HashMap::new(),
         window_bounds_save_seq: 0,
         window_bounds_dirty: false,
+        sidebar_anim_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        sidebar_left_x10: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
       }),
     }
   }
@@ -729,7 +735,14 @@ impl AppManager {
       serde_json::to_string_pretty(&st.store.site_adapter_overrides).unwrap_or_default()
     };
     ManagerSnapshot {
-      platform: if cfg!(windows) { "win32" } else { "darwin" }.into(),
+      platform: if cfg!(windows) {
+        "win32"
+      } else if cfg!(target_os = "linux") {
+        "linux"
+      } else {
+        "darwin"
+      }
+      .into(),
       app_version: st.update_state.current_version.clone(),
       active_section: st.active_section.clone(),
       accounts: st.store.accounts.clone(),
@@ -753,11 +766,15 @@ impl AppManager {
         for k in st.account_auto_approve_counts.keys() {
           all_ids.insert(k.clone());
         }
+        for k in &st.account_video_limit_hits {
+          all_ids.insert(k.clone());
+        }
         all_ids
           .into_iter()
           .map(|k| AccountBotState {
             status: st.account_bot_states.get(&k).cloned().unwrap_or_else(|| "idle".into()),
             auto_approve_count: st.account_auto_approve_counts.get(&k).copied(),
+            video_limit_hit: if st.account_video_limit_hits.contains(&k) { Some(true) } else { None },
             account_id: k,
           })
           .collect()
@@ -903,6 +920,11 @@ impl AppManager {
       st.active_section == "accounts" && !st.modal_open && st.active_account_id.is_some();
     let (left_w, top_inset, stage_w, stage_h) =
       Self::stage_bounds_for_window(app, st.sidebar_collapsed, st.mini_mode, st.measured_layout);
+    st.sidebar_anim_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    st.sidebar_left_x10.store(
+      (left_w * 10.0).round().max(0.0) as u64,
+      std::sync::atomic::Ordering::Relaxed,
+    );
     let split_active = show_stage
       && !st.mini_mode
       && st.split_secondary_account_id.as_deref().is_some_and(|sid| {
@@ -1009,6 +1031,124 @@ impl AppManager {
         }
       }
     }
+  }
+
+  fn apply_sidebar_layout_smooth(app: &AppHandle, st: &mut InnerState) {
+    let Some(main_win) = app.get_window("main") else {
+      return;
+    };
+    if main_win.is_minimized().unwrap_or(false) {
+      return;
+    }
+    let show_stage =
+      st.active_section == "accounts" && !st.modal_open && st.active_account_id.is_some();
+    let prev_x10 = st.sidebar_left_x10.load(std::sync::atomic::Ordering::Relaxed);
+    let (target_left, top_inset, stage_w, stage_h) =
+      Self::stage_bounds_for_window(app, st.sidebar_collapsed, st.mini_mode, st.measured_layout);
+    if !show_stage || st.mini_mode || prev_x10 == u64::MAX {
+      Self::apply_layout_locked(app, st);
+      return;
+    }
+    let start_left = (prev_x10 as f64) / 10.0;
+    if (start_left - target_left).abs() < 2.0 {
+      Self::apply_layout_locked(app, st);
+      return;
+    }
+    let split_active = st.split_secondary_account_id.as_deref().is_some_and(|sid| {
+      st.active_account_id.as_deref() != Some(sid)
+        && st.store.accounts.iter().any(|a| a.id == sid)
+    });
+    let primary_label = st
+      .active_account_id
+      .as_deref()
+      .and_then(|id| st.warm_pool.get(id))
+      .filter(|e| e.is_foreground)
+      .map(|e| e.webview_label.clone());
+    let secondary_label = if split_active {
+      st.split_secondary_account_id
+        .as_deref()
+        .and_then(|id| st.warm_pool.get(id))
+        .filter(|e| e.is_foreground)
+        .map(|e| e.webview_label.clone())
+    } else {
+      None
+    };
+    let Some(primary_label) = primary_label else {
+      Self::apply_layout_locked(app, st);
+      return;
+    };
+    let win_w = target_left + stage_w;
+    let split_ratio = st.split_ratio.clamp(0.28, 0.72);
+    let (pane_top, pane_h) = if split_active {
+      let split_header_h =
+        SPLIT_HEADER_HEIGHT * (top_inset / (TOP_BAR_HEIGHT + ACCOUNT_SUBBAR_HEIGHT)).clamp(0.5, 2.5);
+      (top_inset + split_header_h, (stage_h - split_header_h).max(160.0))
+    } else {
+      (top_inset, stage_h)
+    };
+    let my_gen = st
+      .sidebar_anim_gen
+      .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+      + 1;
+    let anim_gen = Arc::clone(&st.sidebar_anim_gen);
+    let left_x10 = Arc::clone(&st.sidebar_left_x10);
+    let app_handle = app.clone();
+
+    // 60fps cubic ease-out interpolation (~192ms, matching CSS 0.2s cubic-bezier(0.22, 1, 0.36, 1))
+    // so WebView2 glides in lockstep with the sidebar without blank gaps or clipping.
+    tokio::spawn(async move {
+      const STEPS: u32 = 12;
+      const FRAME_MS: u64 = 16;
+      for step in 1..=STEPS {
+        let t = (step as f64) / (STEPS as f64);
+        let ease = 1.0 - (1.0 - t).powi(3);
+        let cur_left = if step == STEPS {
+          target_left
+        } else {
+          start_left + (target_left - start_left) * ease
+        };
+        {
+          let mgr = app_handle.state::<Arc<AppManager>>();
+          let _guard = mgr.inner.lock().await;
+          if anim_gen.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+            break;
+          }
+          left_x10.store(
+            (cur_left * 10.0).round().max(0.0) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+          );
+          let cur_stage_w = (win_w - cur_left).max(200.0);
+          if split_active {
+            let usable_w = (cur_stage_w - SPLIT_DIVIDER_WIDTH).max(240.0);
+            let lw = (usable_w * split_ratio).round();
+            let rw = (usable_w - lw).max(120.0);
+            let rx = cur_left + lw + SPLIT_DIVIDER_WIDTH;
+            if let Some(pwv) = app_handle.get_webview(&primary_label) {
+              let _ = pwv.set_bounds(tauri::Rect {
+                position: LogicalPosition::new(cur_left, pane_top).into(),
+                size: LogicalSize::new(lw, pane_h).into(),
+              });
+            }
+            if let Some(ref sl) = secondary_label {
+              if let Some(swv) = app_handle.get_webview(sl) {
+                let _ = swv.set_bounds(tauri::Rect {
+                  position: LogicalPosition::new(rx, pane_top).into(),
+                  size: LogicalSize::new(rw, pane_h).into(),
+                });
+              }
+            }
+          } else if let Some(pwv) = app_handle.get_webview(&primary_label) {
+            let _ = pwv.set_bounds(tauri::Rect {
+              position: LogicalPosition::new(cur_left, pane_top).into(),
+              size: LogicalSize::new(cur_stage_w, pane_h).into(),
+            });
+          }
+        }
+        if step < STEPS {
+          tokio::time::sleep(Duration::from_millis(FRAME_MS)).await;
+        }
+      }
+    });
   }
 
   pub async fn recompute_bounds(&self, app: &AppHandle) {
@@ -1870,6 +2010,49 @@ impl AppManager {
     Self::resolve_effective_gpu_mode(&saved)
   }
 
+  /// Whether `window.open` / `target="_blank"` stays in an in-app WebView2 popup (Muse domains and OAuth flows only);
+  /// all other external links (GitHub, docs, file downloads) open in the system default browser.
+  fn is_in_app_popup_url(url: &Url) -> bool {
+    let scheme = url.scheme();
+    if scheme == "about" {
+      return true;
+    }
+    if scheme != "https" && scheme != "http" {
+      return false;
+    }
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if host == "muse.ai" || host.ends_with(".muse.ai") {
+      return true;
+    }
+    let sso_hosts = [
+      "accounts.google.com",
+      "login.microsoftonline.com",
+      "login.live.com",
+      "appleid.apple.com",
+      "idmsa.apple.com",
+      "meta.com",
+      "www.meta.com",
+      "facebook.com",
+      "www.facebook.com",
+    ];
+    if sso_hosts.iter().any(|h| host == *h || host.ends_with(&format!(".{h}"))) {
+      return true;
+    }
+    let full = url.as_str().to_ascii_lowercase();
+    let path = url.path().to_ascii_lowercase();
+    path.starts_with("/oauth")
+      || path.contains("/oauth/")
+      || path.starts_with("/authorize")
+      || path.starts_with("/auth/")
+      || path.starts_with("/login")
+      || path.starts_with("/signin")
+      || path.starts_with("/connect")
+      || full.contains("client_id=")
+      || full.contains("redirect_uri=")
+      || full.contains("response_type=")
+      || full.contains("oauth_token=")
+  }
+
   /// Compose account WebView2 startup args so proxy, GPU mode and the default disables all apply
   fn build_account_browser_args_with_gpu(proxy: Option<&Url>, gpu_mode: &str) -> String {
     let mut args = String::from(
@@ -2063,10 +2246,12 @@ impl AppManager {
     .focused(foreground)
     .additional_browser_args(&browser_args)
     .on_new_window(|url, _features| {
-      let scheme = url.scheme();
-      if scheme == "https" || scheme == "http" || scheme == "about" {
+      if Self::is_in_app_popup_url(&url) {
         tauri::webview::NewWindowResponse::Allow
       } else {
+        if is_safe_external_http_url(url.as_str()) {
+          let _ = open::that(url.as_str());
+        }
         tauri::webview::NewWindowResponse::Deny
       }
     })
@@ -2117,6 +2302,36 @@ impl AppManager {
         LogicalSize::new(stage_w, stage_h),
       )
       .map_err(|e| format!("Failed to create the account view: {e}"))?;
+
+    // Windows WebView2: Chromium's DownloadRequestLimiter silently blocks the 2nd+
+    // programmatic download in the same session when the MultipleAutomaticDownloads
+    // permission prompt is suppressed. Explicitly allow only that permission kind.
+    #[cfg(windows)]
+    {
+      let _ = wv.with_webview(|platform_wv| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+          COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+          COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION,
+          COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+        };
+        use webview2_com::PermissionRequestedEventHandler;
+        if let Ok(core) = platform_wv.controller().CoreWebView2() {
+          let handler = PermissionRequestedEventHandler::create(Box::new(|_, args| {
+            if let Some(args) = args {
+              let mut kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+              if args.PermissionKind(&mut kind).is_ok()
+                && kind == COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS
+              {
+                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+              }
+            }
+            Ok(())
+          }));
+          let mut token: i64 = 0;
+          let _ = core.add_PermissionRequested(&handler, &mut token);
+        }
+      });
+    }
 
     if !foreground {
       let _ = wv.hide();
@@ -2570,6 +2785,16 @@ impl AppManager {
       if let Some(cnt) = obj.get("autoApproveCount").and_then(|v| v.as_u64()).map(|n| n as u32) {
         if st.account_auto_approve_counts.get(account_id).copied() != Some(cnt) {
           st.account_auto_approve_counts.insert(account_id.into(), cnt);
+          changed = true;
+        }
+      }
+      if let Some(v_hit) = obj.get("videoLimitHit").and_then(|v| v.as_bool()) {
+        let had = st.account_video_limit_hits.contains(account_id);
+        if v_hit && !had {
+          st.account_video_limit_hits.insert(account_id.into());
+          changed = true;
+        } else if !v_hit && had {
+          st.account_video_limit_hits.remove(account_id);
           changed = true;
         }
       }
@@ -3134,7 +3359,7 @@ impl AppManager {
         {
           let mut st = self.inner.lock().await;
           st.sidebar_collapsed = collapsed;
-          Self::apply_layout_locked(app, &mut st);
+          Self::apply_sidebar_layout_smooth(app, &mut st);
         }
         Ok(Value::Bool(true))
       }
@@ -3151,14 +3376,42 @@ impl AppManager {
           let prev = st.measured_layout;
           // Keep the last good value for anything the current view can't
           // measure (collapsed sidebar, mini mode, non-account section).
+          let prev_sw = prev.and_then(|p| p.sidebar_width);
+          let next_sw = num("sidebarWidth").or(prev_sw);
+          let prev_st = prev.and_then(|p| p.stage_top);
+          let next_st = num("stageTop").or(prev_st);
+          let prev_tb = prev.and_then(|p| p.top_bar_height);
+          let next_tb = num("topBarHeight").or(prev_tb);
+          let prev_vw = prev.map(|p| p.viewport_width);
+          let prev_vh = prev.map(|p| p.viewport_height);
+          let viewport_changed = prev_vw.map(|v| (v - vw).abs() > 1.0).unwrap_or(true)
+            || prev_vh.map(|v| (v - vh).abs() > 1.0).unwrap_or(true);
+          let sidebar_changed = match (prev_sw, next_sw) {
+            (Some(a), Some(b)) => (a - b).abs() > 1.5,
+            _ => false,
+          };
+          let stage_top_changed = match (prev_st, next_st) {
+            (Some(a), Some(b)) => (a - b).abs() > 1.0,
+            (None, Some(_)) => true,
+            _ => false,
+          };
+          let top_bar_changed = match (prev_tb, next_tb) {
+            (Some(a), Some(b)) => (a - b).abs() > 1.0,
+            (None, Some(_)) => true,
+            _ => false,
+          };
           st.measured_layout = Some(MeasuredStageLayout {
-            sidebar_width: num("sidebarWidth").or(prev.and_then(|p| p.sidebar_width)),
-            stage_top: num("stageTop").or(prev.and_then(|p| p.stage_top)),
-            top_bar_height: num("topBarHeight").or(prev.and_then(|p| p.top_bar_height)),
+            sidebar_width: next_sw,
+            stage_top: next_st,
+            top_bar_height: next_tb,
             viewport_width: vw,
             viewport_height: vh,
           });
-          Self::apply_layout_locked(app, &mut st);
+          if sidebar_changed && !viewport_changed && !stage_top_changed && !top_bar_changed {
+            Self::apply_sidebar_layout_smooth(app, &mut st);
+          } else if viewport_changed || stage_top_changed || top_bar_changed {
+            Self::apply_layout_locked(app, &mut st);
+          }
         }
         Ok(Value::Bool(true))
       }
@@ -4010,8 +4263,18 @@ impl AppManager {
         if !p.is_empty() && PathBuf::from(p).exists() {
           #[cfg(windows)]
           {
+            use std::os::windows::process::CommandExt;
+            let norm = PathBuf::from(p)
+              .canonicalize()
+              .ok()
+              .map(|cp| {
+                let s = cp.to_string_lossy().into_owned();
+                s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+              })
+              .unwrap_or_else(|| p.replace('/', "\\"));
+            let safe = norm.replace('"', "");
             let _ = std::process::Command::new("explorer")
-              .arg(format!("/select,{p}"))
+              .raw_arg(format!("/select,\"{safe}\""))
               .spawn();
           }
           #[cfg(not(windows))]
@@ -4192,7 +4455,7 @@ impl AppManager {
       }
 
       "pickRelayVaultFolder" => {
-        let picked = tokio::task::spawn_blocking(|| {
+        let picked = tokio::task::spawn_blocking(move || {
           rfd::FileDialog::new()
             .set_title("Select the shared memory vault sync directory")
             .pick_folder()
@@ -4805,7 +5068,7 @@ impl AppManager {
       }
 
       "pickLocalBridgeDir" => {
-        let picked = tokio::task::spawn_blocking(|| {
+        let picked = tokio::task::spawn_blocking(move || {
           rfd::FileDialog::new()
             .set_title("Select an allowlist directory that the Muse Local Computer Bridge may access")
             .pick_folder()
@@ -9636,14 +9899,35 @@ impl AppManager {
     }
 
     let job_id = format!("job_{}", &uuid::Uuid::new_v4().to_string()[..8]);
-    let send_js = muse_scripts::build_group_send_js(&adapter, &job_id, &prompts.combined_web_prompt, attachments);
+    // Rebuilt per attempt: the binding is captured while polling, so a retry must use the current thread.
+    let build_group_send_js = |recover_only: bool, recover_last_text: &str, bound_url: Option<&str>| -> String {
+      let req_tid = if is_muse_target {
+        Some(
+          bound_url
+            .and_then(crate::group_thread::group_thread_id_from_url)
+            .unwrap_or_default(),
+        )
+      } else {
+        None
+      };
+      muse_scripts::build_group_send_js_with_recovery(
+        &adapter,
+        &job_id,
+        &prompts.combined_web_prompt,
+        attachments,
+        recover_only,
+        recover_last_text,
+        req_tid.as_deref(),
+      )
+    };
 
     let mut send_obj = Value::Null;
     for attempt in 0..20 {
       if self.is_message_turn_cancelled(group_id, msg_id, run_gen, expected_msg_gen, cancel).await {
         return None;
       }
-      if let Some(v) = Self::eval_json(&wv, &send_js).await {
+      let attempt_send_js = build_group_send_js(false, "", bound_thread_url.as_deref());
+      if let Some(v) = Self::eval_json(&wv, &attempt_send_js).await {
         let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
         let st = v.get("status").and_then(|s| s.as_str()).unwrap_or("error").to_string();
         send_obj = v;
@@ -9828,14 +10112,7 @@ impl AppManager {
                   }
                   tokio::time::sleep(Duration::from_millis(350)).await;
                 }
-                let rec_js = muse_scripts::build_group_send_js_with_recovery(
-                  &adapter,
-                  &job_id,
-                  &prompts.combined_web_prompt,
-                  attachments,
-                  true,
-                  &last_real,
-                );
+                let rec_js = build_group_send_js(true, &last_real, bound_thread_url.as_deref());
                 let _ = Self::eval_json(&wv, &rec_js).await;
               }
             }
@@ -9900,17 +10177,11 @@ impl AppManager {
               tokio::time::sleep(Duration::from_millis(350)).await;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let rec_js = muse_scripts::build_group_send_js_with_recovery(
-              &adapter,
-              &job_id,
-              &prompts.combined_web_prompt,
-              attachments,
-              true,
-              &last_real,
-            );
+            let rec_js = build_group_send_js(true, &last_real, bound_thread_url.as_deref());
             let rec_res = Self::eval_json(&wv, &rec_js).await.unwrap_or(Value::Null);
             if rec_res.get("status").and_then(|s| s.as_str()) == Some("recover_anchor_not_found") {
-              let _ = Self::eval_json(&wv, &send_js).await;
+              let retry_js = build_group_send_js(false, "", bound_thread_url.as_deref());
+              let _ = Self::eval_json(&wv, &retry_js).await;
             }
           }
           continue;
@@ -9947,7 +10218,8 @@ impl AppManager {
         );
         if retry_act == "retry_send" {
           send_retries += 1;
-          let _ = Self::eval_json(&wv, &send_js).await;
+          let retry_js = build_group_send_js(false, "", bound_thread_url.as_deref());
+          let _ = Self::eval_json(&wv, &retry_js).await;
           continue;
         } else if retry_act == "error_still_unsent" {
           self.update_msg_checked(
