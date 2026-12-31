@@ -1,16 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  BUSINESS_TEAM_TEMPLATES,
   EXPERT_TEMPLATES,
   WORKFLOW_TEMPLATES,
   addAudit,
   completionForExpert,
+  currentTaskForExpert,
   computeNextRun,
   createNetworkOpsState,
   dateRangePreset,
   dueSchedules,
   exportOpsReport,
   filterExperts,
+  missingBusinessTeamTemplates,
   normalizeNetworkOpsState,
   opsHealth,
 } from "../shared/network-ops";
@@ -176,6 +179,92 @@ test("expert templates: at least 15, unique, fully described", () => {
     assert.ok(workflow.name.trim() && workflow.description.trim());
     assert.ok(workflow.steps.length >= 3);
   }
+});
+
+test("business team templates: the exact 15 screenshot experts", () => {
+  assert.deepEqual(BUSINESS_TEAM_TEMPLATES.map((t) => t.name), [
+    "Sales & Offer Expert",
+    "PA (Personal Assistant)",
+    "POS Expert",
+    "SEO Expert",
+    "Ads Expert",
+    "Tracking Expert",
+    "Daily Audit Expert",
+    "Customer Care Expert",
+    "HR Expert",
+    "Shopify Store Expert",
+    "Creative Expert",
+    "UI/UX Expert",
+    "Automation Expert",
+    "Website & Hosting Expert",
+    "CRO Expert",
+  ]);
+  assert.equal(new Set(BUSINESS_TEAM_TEMPLATES.map((t) => t.id)).size, 15);
+  for (const template of BUSINESS_TEAM_TEMPLATES) {
+    assert.ok(template.responsibility.trim().length > 20, template.id);
+    assert.ok(template.department.trim() && template.icon.trim(), template.id);
+  }
+});
+
+test("missingBusinessTeamTemplates skips experts already present by name or title", () => {
+  assert.equal(missingBusinessTeamTemplates([]).length, 15);
+  const missing = missingBusinessTeamTemplates([
+    { name: "seo expert", title: "SEO" },
+    { name: "Someone", title: "CRO Expert" },
+    { name: "Unrelated", title: "Other" },
+  ]);
+  assert.equal(missing.length, 13);
+  assert.ok(!missing.some((t) => t.id === "seo-expert" || t.id === "cro-expert"));
+  const all = BUSINESS_TEAM_TEMPLATES.map((t) => ({ name: t.name, title: t.title }));
+  assert.deepEqual(missingBusinessTeamTemplates(all), []);
+});
+
+test("currentTaskForExpert prefers running, then newest pending, else null", () => {
+  const state = normalizeNetworkOpsState(
+    {
+      experts: [{ id: "expert-1", name: "Ada", accountId: "acc-1" }],
+      records: [
+        { id: "r1", expertId: "expert-1", title: "Old pending", status: "pending", createdAtMs: NOW - 5000 },
+        { id: "r2", expertId: "expert-1", title: "Running now", status: "running", createdAtMs: NOW - 9000 },
+        { id: "r3", expertId: "expert-1", title: "New pending", status: "pending", createdAtMs: NOW - 1000 },
+        { id: "r4", expertId: "expert-1", title: "Finished", status: "done", createdAtMs: NOW },
+        { id: "r5", expertId: "someone-else", title: "Not mine", status: "running", createdAtMs: NOW },
+      ],
+    },
+    NOW
+  );
+  assert.deepEqual(currentTaskForExpert(state, "expert-1"), {
+    title: "Running now",
+    status: "running",
+  });
+  const pendingOnly = normalizeNetworkOpsState(
+    {
+      experts: [{ id: "expert-1", name: "Ada", accountId: "acc-1" }],
+      records: [
+        { id: "r1", expertId: "expert-1", title: "Old pending", status: "pending", createdAtMs: NOW - 5000 },
+        { id: "r3", accountId: "acc-1", title: "New pending", status: "pending", createdAtMs: NOW - 1000 },
+      ],
+    },
+    NOW
+  );
+  assert.deepEqual(currentTaskForExpert(pendingOnly, pendingOnly.experts[0]), {
+    title: "New pending",
+    status: "pending",
+  });
+  assert.equal(currentTaskForExpert(stateWith(), "expert-1"), null);
+  // Live project task assigned to the expert's account counts too.
+  const project: NetworkProject = {
+    ...createNetworkProject("Launch", "Ship it", NOW, "project-9"),
+    updatedAtMs: NOW,
+    tasks: [
+      { id: "t1", title: "Project running", instructions: "", assigneeAccountId: "acc-1", dependsOn: [], status: "running", result: "", error: "", skillIds: [] },
+      { id: "t2", title: "Other account", instructions: "", assigneeAccountId: "acc-2", dependsOn: [], status: "running", result: "", error: "", skillIds: [] },
+    ],
+  };
+  assert.deepEqual(currentTaskForExpert(pendingOnly, "expert-1", [project]), {
+    title: "Project running",
+    status: "running",
+  });
 });
 
 test("completionForExpert: no records means percent null, not zero", () => {

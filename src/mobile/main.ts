@@ -2268,7 +2268,7 @@ function opsExpertMatchesQuery(expert: OpsRecord): boolean {
     .some((v) => v.includes(query));
 }
 
-function opsCompletionPercent(expert: OpsRecord): number {
+function opsCompletionPercent(expert: OpsRecord): number | null {
   const state = ensureOpsState();
   const { fromMs, toMs } = opsDateRange();
   const fromApi = opsTry(() =>
@@ -2287,9 +2287,29 @@ function opsCompletionPercent(expert: OpsRecord): number {
   const records = opsArr(state.records).filter(
     (r) => opsStr(r.expertId) === opsStr(expert.id) && opsInDateRange(r)
   );
-  if (!records.length) return 0;
+  if (!records.length) return null;
   const done = records.filter((r) => opsStr(r.status) === "done").length;
   return Math.round((done / records.length) * 100);
+}
+
+function opsCurrentTask(expert: OpsRecord): { title: string; status: string } | null {
+  const state = ensureOpsState();
+  const fromApi = opsTry(() =>
+    opsApi.currentTaskForExpert?.(state, opsStr(expert.id), networkProject ? [networkProject] : null)
+  ) as OpsRecord | null;
+  if (fromApi && typeof fromApi === "object" && opsStr(fromApi.title)) {
+    return { title: opsStr(fromApi.title), status: opsStr(fromApi.status || "pending") };
+  }
+  const mine = opsArr(state.records)
+    .filter((r) => (opsStr(r.expertId) === opsStr(expert.id) ||
+      (!opsStr(r.expertId) && opsStr(expert.accountId) && opsStr(r.accountId) === opsStr(expert.accountId))) &&
+      (opsStr(r.status) === "running" || opsStr(r.status) === "pending"))
+    .sort((a, b) => (opsStr(a.status) === opsStr(b.status)
+      ? opsRecordMs(b) - opsRecordMs(a)
+      : opsStr(a.status) === "running" ? -1 : 1));
+  return mine.length
+    ? { title: opsStr(mine[0].title || "Untitled task"), status: opsStr(mine[0].status) }
+    : null;
 }
 
 function opsHealthInfo(): { score: number | null; label: string; reasons: string[] } {
@@ -2563,6 +2583,7 @@ function renderOpsCommand(): string {
 function renderOpsExpertCard(expert: OpsRecord): string {
   const paused = opsExpertPaused(expert);
   const percent = opsCompletionPercent(expert);
+  const current = opsCurrentTask(expert);
   const account = snapshot?.accounts.find((a) => a.id === opsStr(expert.accountId));
   return `
     <article class="network-task-card">
@@ -2575,9 +2596,10 @@ function renderOpsExpertCard(expert: OpsRecord): string {
         ${expert.department ? `<span>${esc(opsStr(expert.department))}</span>` : ""}
         <span>${esc(opsExpertBusinessLabel(expert))}</span>
         <span>${account ? `Account: ${esc(account.alias)}` : "No account assigned"}</span>
-        <span>${percent}% complete</span>
+        <span>${percent === null ? "No work record" : `Recorded tasks completed ${percent}%`}</span>
       </div>
-      ${opsProgressBar(percent)}
+      <div class="ops-muted">Current task: ${current ? `${esc(current.title)} (${esc(current.status)})` : "No pending task on record"}</div>
+      ${opsProgressBar(percent ?? 0)}
       ${expert.responsibility ? `<div class="network-task-instructions">${esc(opsStr(expert.responsibility))}</div>` : ""}
       ${paused && expert.pauseReason ? `<div class="ops-muted">Pause reason: ${esc(opsStr(expert.pauseReason))}</div>` : ""}
       <div class="ops-actions">
@@ -2600,7 +2622,9 @@ function renderOpsTeam(): string {
         value="${esc(opsExpertQuery)}" aria-label="Search experts" />
       <div class="ops-actions" style="margin-top:10px">
         <button class="btn sm primary" id="btn-ops-expert-new">+ Custom Expert</button>
+        <button class="btn sm" id="btn-ops-team-create">Create 15-expert team</button>
       </div>
+      <p class="ops-muted" style="margin-top:10px">15-expert business team: Sales &amp; Offer, PA, POS, SEO, Ads, Tracking, Daily Audit, Customer Care, HR, Shopify Store, Creative, UI/UX, Automation, Website &amp; Hosting, CRO.</p>
       <div class="network-editor-label" style="margin-top:12px">Expert templates</div>
       <div class="ops-actions">
         ${templates
@@ -2765,7 +2789,7 @@ function renderOpsChief(): string {
       <h2>Chief of Staff</h2>
       ${chief ? `
         <p><strong>${esc(opsStr(chief.name))}</strong> · ${esc(opsStr(chief.title || "Chief of Staff"))} ·
-          ${opsExpertPaused(chief) ? "paused" : "active"} · ${opsCompletionPercent(chief)}% complete</p>
+          ${opsExpertPaused(chief) ? "paused" : "active"} · ${opsCompletionPercent(chief) === null ? "no work record" : `${opsCompletionPercent(chief)}% complete`}</p>
         ${chief.responsibility ? `<p>${esc(opsStr(chief.responsibility))}</p>` : ""}
         <div class="ops-actions">
           <button class="btn sm primary" data-ops-instruct="${esc(opsStr(chief.id))}" ${opsExpertPaused(chief) ? "disabled" : ""}>Give Instruction</button>
@@ -2834,7 +2858,7 @@ function opsBuildLocalReport(): string {
     "",
     "## Experts",
     ...opsExpertsFiltered().map((e) =>
-      `- ${opsStr(e.name)} (${opsStr(e.role)}) — ${opsCompletionPercent(e)}%${opsExpertPaused(e) ? " [paused]" : ""}`
+      `- ${opsStr(e.name)} (${opsStr(e.role)}) — ${opsCompletionPercent(e) === null ? "no work record" : `${opsCompletionPercent(e)}%`}${opsExpertPaused(e) ? " [paused]" : ""}`
     ),
     "",
     "## Decisions",
@@ -2908,8 +2932,8 @@ function renderOpsReports(): string {
       <h2>Expert Completion</h2>
       ${experts.length ? experts.map((expert) => `
         <div class="ops-row"><span class="ops-row-main">${esc(opsStr(expert.name))}</span>
-          <span>${opsCompletionPercent(expert)}%</span></div>
-        ${opsProgressBar(opsCompletionPercent(expert))}`).join("") :
+          <span>${opsCompletionPercent(expert) === null ? "No work record" : `${opsCompletionPercent(expert)}%`}</span></div>
+        ${opsProgressBar(opsCompletionPercent(expert) ?? 0)}`).join("") :
         `<p style="margin-bottom:0">No experts in this view.</p>`}
     </div>`;
 }
@@ -3125,6 +3149,52 @@ function opsCreateExpertFromTemplate(template: OpsRecord): void {
       : `${expert.name} added. Assign an account with Edit.`,
     5000
   );
+}
+
+function opsCreateBusinessTeam(): void {
+  const state = ensureOpsState();
+  const templates = opsArr(opsApi.BUSINESS_TEAM_TEMPLATES);
+  if (!templates.length) { showToast("Team templates are not available in this build.", 5000); return; }
+  const fromApi = opsTry(() => opsApi.missingBusinessTeamTemplates?.(state.experts));
+  const missing = Array.isArray(fromApi)
+    ? opsArr(fromApi)
+    : templates.filter((t) => !state.experts.some((e: OpsRecord) =>
+        opsStr(e.name).toLowerCase() === opsStr(t.name).toLowerCase() ||
+        opsStr(e.title).toLowerCase() === opsStr(t.title).toLowerCase()));
+  if (!missing.length) { showToast("The full 15-expert team already exists."); return; }
+  const signedIn = opsSignedInAccounts();
+  if (!window.confirm(
+    `Create ${missing.length} expert(s) for the 15-expert business team?\n\n` +
+    missing.map((t) => opsStr(t.name)).join("\n") +
+    (signedIn.length
+      ? `\n\nAccounts are assigned round-robin across ${signedIn.length} signed-in account(s); reassign later with Edit.`
+      : "\n\nNo signed-in account yet — experts are created unassigned.")
+  )) return;
+  const now = Date.now();
+  const created = missing.map((template, i) => ({
+    id: newNetworkId(),
+    name: opsStr(template.name || template.title || "Expert"),
+    title: opsStr(template.title || template.name || "Expert"),
+    icon: opsStr(template.icon),
+    accountId: signedIn.length ? signedIn[i % signedIn.length].id : "",
+    responsibility: opsStr(template.responsibility),
+    skillIds: [],
+    department: opsStr(template.department),
+    businessIds: [opsDefaultBusinessId()],
+    shared: false,
+    paused: false,
+    pauseReason: "",
+    pausedAtMs: null,
+    memory: "",
+    permissions: [],
+    role: ["worker", "integrator", "coordinator"].includes(opsStr(template.role))
+      ? opsStr(template.role)
+      : "worker",
+    createdAtMs: now,
+  }));
+  state.experts = [...state.experts, ...created];
+  saveOps(`15-expert team created: ${created.length} expert(s) added`);
+  showToast(`${created.length} expert(s) created — the 15-expert team is ready.`, 5000);
 }
 
 function opsCreateCustomExpert(): void {
@@ -3674,6 +3744,7 @@ function bindOpsEvents(): void {
     });
   });
   document.getElementById("btn-ops-expert-new")?.addEventListener("click", opsCreateCustomExpert);
+  document.getElementById("btn-ops-team-create")?.addEventListener("click", opsCreateBusinessTeam);
   document.getElementById("btn-ops-chief-add")?.addEventListener("click", () => {
     const template =
       opsTemplates("expert").find((t) => /chief/i.test(opsTemplateName(t))) ||
