@@ -1,11 +1,11 @@
 {
-  "lastSyncDate": "2026-12-31",
-  "lastSyncNote": "Merged upstream v1.9.12+v1.9.13+post-release fixes (main 6ffdf87) preserving all Muse Manager customizations; Traditional Chinese (zh-TW) and Bahasa Indonesia (id-ID) dropped (English-only), topbar drawer replaces Minimal Mode with Muse Network toggle retained, Linux build kept with Muse Manager branding.",
+  "lastSyncDate": "2027-01-01",
+  "lastSyncNote": "Merged upstream v1.9.14 (main 8ecbbe3) plus the unreleased 1.9.13.4 changes (15-expert templates, Current task line) into 1.9.14.1, preserving all Muse Manager customizations; upstream Chinese strings and docs/zh pages dropped (English-only).",
   "ourRepo": "shantoaitools/muse-manager",
-  "ourVersion": "1.9.13.4",
-  "releaseTag": "v1.9.13.4",
-  "upstreamBaseCommit": "6ffdf873876f0b5a15040a1dd4b989d133983c3b",
-  "upstreamBaseVersion": "1.9.13",
+  "ourVersion": "1.9.14.1",
+  "releaseTag": "v1.9.14.1",
+  "upstreamBaseCommit": "8ecbbe395a9d09e64993f2a8e7d8032a88aa9283",
+  "upstreamBaseVersion": "1.9.14",
   "upstreamRepo": "lucaisgrowing/muse-switcher",
-  "versionScheme": "<upstream core>.<n>, e.g. 1.9.13.1, 1.9.13.2, 1.9.13.3, 1.9.13.4; next upstream core resets to .1. Ordering: 1.9.13 < 1.9.13.1 < 1.9.13.2 < 1.9.13.3 < 1.9.13.4. Legacy -custom.<n> still parses for updates from old installs. See UPDATING.md."
+  "versionScheme": "<upstream core>.<n>, e.g. 1.9.14.1, 1.9.14.2; next upstream core resets to .1. Ordering: 1.9.13.3 < 1.9.14 < 1.9.14.1 < 1.9.14.2. Legacy -custom.<n> still parses for updates from old installs. See UPDATING.md."
 }
