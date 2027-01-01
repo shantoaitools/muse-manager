@@ -29,9 +29,10 @@ export interface WhatsNewRelease {
  */
 export const WHATS_NEW_RELEASES: readonly WhatsNewRelease[] = [
   {
-    version: "1.9.13.4",
-    headline: "What's New in v1.9.13.4",
+    version: "1.9.14.1",
+    headline: "What's New in v1.9.14.1",
     items: [
+      { id: "upstream-1914", badge: "UPDATE", title: "Upstream v1.9.14 Merged", desc: "Fail-closed per-account proxy relay with WebRTC leak protection, hardened OpenAI-compatible external API streaming and usage accounting, Android dark-mode bold-text fixes, and download-toast polish — with all Muse Manager customizations preserved and English only.", actionLabel: "Nice" },
       { id: "business-team-templates", badge: "NEW", title: "One-Click 15-Expert Business Team", desc: "Team Directory can now create the full 15-expert business team in one click: Sales & Offer, PA, POS, SEO, Ads, Tracking, Daily Audit, Customer Care, HR, Shopify Store, Creative, UI/UX, Automation, Website & Hosting and CRO. Experts you already have are skipped, and accounts are assigned round-robin across your signed-in accounts.", actionLabel: "Nice" },
       { id: "expert-current-task", badge: "NEW", title: "Current Task on Expert Cards", desc: "Every expert card now shows its current task (or \"No pending task on record\"), and experts with no finished work yet show \"No work record\" instead of 0%.", actionLabel: "Got it" },
     ],

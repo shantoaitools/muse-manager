@@ -1,6 +1,6 @@
 [package]
 name = "muse-manager"
-version = "1.9.13"
+version = "1.9.14"
 description = "Muse Manager — a lightweight native Windows client for Meta Muse (muse.ai): isolated multi-account switching, multi-account group collaboration, and plugin/Skill management"
 authors = ["lucaisgrowing"]
 edition = "2021"

@@ -5785,10 +5785,21 @@ function bindNetworkEvents(): void {
   });
 }
 
+function isSlimRailCollapsed(): boolean {
+  return Boolean(
+    snapshot &&
+      snapshot.activeSection === "accounts" &&
+      snapshot.accounts.length > 0 &&
+      sidebarRailMode &&
+      !sidebarCollapsed &&
+      !railHoverExpanded
+  );
+}
+
 function renderSidebar(): string {
   if (!snapshot || !sectionHasSidebar(snapshot.activeSection)) return "";
 
-  const hideSidebarNotice = sidebarCollapsed || miniMode;
+  const hideSidebarNotice = sidebarCollapsed || miniMode || isSlimRailCollapsed();
   const showSnapshotNotice = snapshot.notice && snapshot.notice !== dismissedSnapshotNotice;
   const noticeHtml = hideSidebarNotice
     ? ""
@@ -6027,7 +6038,7 @@ function renderAccountsStage(): string {
                 <button class="btn" id="btn-empty-legacy">${ICO.upload} Migrate Legacy Backup</button>
               </div>
               <div class="hint-text" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <span>Current version v${esc(snapshot?.appVersion || "1.9.13.4")}</span>
+                <span>Current version v${esc(snapshot?.appVersion || "1.9.14.1")}</span>
                 <span>·</span>
                 <button class="btn xs ghost" id="btn-empty-check-update" style="padding:1px 6px">Check for Updates</button>
                 <span>·</span>
@@ -10962,7 +10973,8 @@ function render(): void {
   else if (snapshot.activeSection === "sync") stageHtml = renderSyncStage();
   else stageHtml = renderSettingsStage();
 
-  const showFloatingNotice = sectionHasSidebar(snapshot.activeSection) && (sidebarCollapsed || miniMode);
+  const showFloatingNotice =
+    sectionHasSidebar(snapshot.activeSection) && (sidebarCollapsed || miniMode || isSlimRailCollapsed());
   const floatingNoticeHtml = showFloatingNotice
     ? (() => {
         const inner = renderSubViewNotice();
@@ -15661,13 +15673,20 @@ async function init(): Promise<void> {
 
     // Surface clear toast feedback when downloads finish or fail (so tiny instant downloads never feel silent).
     const nextDownloads = next.downloads || [];
+    let pendingDownloadToast: { text: string; isError: boolean } | null = null;
     if (downloadsInitialized) {
       for (const d of nextDownloads) {
         const prevSt = seenDownloadStates.get(d.id);
         if (d.status === "done" && prevSt !== "done") {
-          showToast(`Downloaded: ${d.filename}`, false);
+          pendingDownloadToast = {
+            text: `Downloaded: ${d.filename}`,
+            isError: false,
+          };
         } else if (d.status === "error" && prevSt !== "error") {
-          showToast(`Download failed: ${d.filename}`, true);
+          pendingDownloadToast = {
+            text: `Download failed: ${d.filename}`,
+            isError: true,
+          };
         }
       }
     }
@@ -15728,6 +15747,7 @@ async function init(): Promise<void> {
     document.documentElement.dataset.platform = next.platform || "darwin";
     if (patchUpdateProgressInPlace(next) || patchDownloadProgressInPlace(next)) {
       snapshot = next;
+      if (pendingDownloadToast) showToast(pendingDownloadToast.text, pendingDownloadToast.isError);
       return;
     }
     const prevSnap = snapshot;
@@ -15745,6 +15765,7 @@ async function init(): Promise<void> {
         return;
       }
     }
+    if (pendingDownloadToast) showToast(pendingDownloadToast.text, pendingDownloadToast.isError);
     render();
     maybeAutoPromptUpdate(next);
   });

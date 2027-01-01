@@ -22,10 +22,10 @@ test("whats-new matches normalized version tags and shows once per release", () 
   assert.equal(shouldAutoShowWhatsNew("1.9.3", "v1.9.3"), false);
   assert.equal(shouldAutoShowWhatsNew("9.9.9", null), false);
 
-  assert.equal(getLatestWhatsNew().version, "1.9.13.4");
+  assert.equal(getLatestWhatsNew().version, "1.9.14.1");
   assert.ok(getLatestWhatsNew().items.some((item) => item.id === "business-team-templates"));
-  assert.equal(shouldAutoShowWhatsNew("1.9.13.4", "1.9.13.3"), true);
-  assert.equal(shouldAutoShowWhatsNew("1.9.13.4", "v1.9.13.4"), false);
+  assert.equal(shouldAutoShowWhatsNew("1.9.14.1", "1.9.13.3"), true);
+  assert.equal(shouldAutoShowWhatsNew("1.9.14.1", "v1.9.14.1"), false);
   assert.ok(getWhatsNewForVersion("1.9.11.1")!.items.some((item) => item.id === "taskbar-logo-refresh"));
   assert.equal(shouldAutoShowWhatsNew("1.9.9-custom.1", "1.9.9"), true);
   assert.equal(shouldAutoShowWhatsNew("1.9.9-custom.1", "v1.9.9-custom.1"), false);
